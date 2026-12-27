@@ -88,12 +88,14 @@ pub struct Mesh {
     pub closed: Arc<AtomicBool>,
     /// The memory that reading the rest of the file may take.
     pub room: Room,
+    /// The most triangles that are taken.
+    pub most: usize,
 }
 
 impl Mesh {
     pub fn face(&mut self, points: &[Point], ids: &[usize]) -> Result<()> {
         ensure!(!self.closed.load(Relaxed), "closed");
-        ensure!(self.triangles.len() + ids.len().saturating_sub(2) <= MAX, TooLarge);
+        ensure!(self.triangles.len() + ids.len().saturating_sub(2) <= self.most, TooLarge);
         for edge in ids.get(1..).unwrap_or_default().windows(2) {
             let point = |i| points.get(i).copied().context("index");
             self.triangles.push([point(ids[0])?, point(edge[0])?, point(edge[1])?]);
@@ -153,6 +155,12 @@ impl Mesh {
         std::thread::scope(|s| { for _ in 1..self.sources.len().min(4) { s.spawn(work); } work(); });
     }
 
+    /// The memory it takes, its pictures included.
+    pub fn bytes(&self) -> usize {
+        let smooth = self.smooth.get().map_or(0, Vec::len);
+        self.triangles.len()*36 + (self.normals.len()+smooth)*12 + self.uv.len()*24 + self.textures.iter().filter_map(|t| t.get()?.as_ref()).map(Texture::bytes).sum::<usize>()
+    }
+
     /// The number of a new material. (Past 65,535 of them the rest look as if they had none.)
     pub fn add(&mut self, m: Material) -> u16 {
         if self.materials.len() > u16::MAX as usize { return 0; }
@@ -160,8 +168,9 @@ impl Mesh {
         (self.materials.len()-1) as u16
     }
 
-    pub fn read(path: &Path, ext: &str, bytes: &[u8], closed: Arc<AtomicBool>) -> Result<Self> {
-        let mut mesh = Self { closed, materials: vec![Material::default()], ..Self::default() };
+    /// `most`: triangles, [`MAX`] at most.
+    pub fn read(path: &Path, ext: &str, bytes: &[u8], closed: Arc<AtomicBool>, most: usize) -> Result<Self> {
+        let mut mesh = Self { closed, most, materials: vec![Material::default()], ..Self::default() };
         match ext {
             "abc" => super::ogawa::read(bytes,&mut mesh)?,
             "ply" => super::ply::read(bytes,&mut mesh)?,
@@ -290,7 +299,7 @@ impl Mesh {
 
     fn stl(&mut self, data: &[u8]) -> Result<()> {
         if data.len() >= 84 && u32_at(data,80)? as usize * 50 + 84 == data.len() {
-            ensure!((data.len()-84)/50 <= MAX, TooLarge);
+            ensure!((data.len()-84)/50 <= self.most, TooLarge);
             for facet in data[84..].chunks_exact(50) {
                 self.triangles.push([xyz(facet,12)?, xyz(facet,24)?, xyz(facet,36)?]);
             }

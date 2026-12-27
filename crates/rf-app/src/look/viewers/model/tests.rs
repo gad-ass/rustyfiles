@@ -1,6 +1,6 @@
 use super::{Mesh, Camera, raster, thumbnail, Path};
 
-fn read(path: &Path, ext: &str, bytes: &[u8]) -> anyhow::Result<Mesh> { Mesh::read(path,ext,bytes,Default::default()) }
+fn read(path: &Path, ext: &str, bytes: &[u8]) -> anyhow::Result<Mesh> { Mesh::read(path,ext,bytes,Default::default(),super::mesh::MAX) }
 /// Triangles as they are, in a picture as wide as the model is.
 fn of(triangles: Vec<super::mesh::Triangle>) -> Mesh { Mesh { triangles, reach: [0.877,0.657], ..Default::default() } }
 fn draw(mesh: &Mesh, cam: Camera) -> rf_win::thumbs::Bgra { raster::draw(mesh,cam,800,600,false,&Default::default(),&mut Default::default()).image }
@@ -306,7 +306,7 @@ fn model_lists_share_one_limit() {
     assert!(room.list::<u32>(20).is_ok() && room.list::<u32>(6).is_err() && room.list::<u32>(5).is_ok() && room.take(1).is_err());
     assert!(Room::default().list::<u32>(usize::MAX/2).is_err());
     // one cube fits, and any number of them after each other; not its lists all at once
-    let cube = |parts: &[(i64, i64, &str)], bytes| { let mut m = Mesh { room: Room::of(bytes), ..Mesh::default() }; super::fbx::read(Path::new("x"), fbx(parts).as_bytes(), &mut m).map(|_| m.triangles.len()) };
+    let cube = |parts: &[(i64, i64, &str)], bytes| { let mut m = Mesh { room: Room::of(bytes), most: super::mesh::MAX, ..Mesh::default() }; super::fbx::read(Path::new("x"), fbx(parts).as_bytes(), &mut m).map(|_| m.triangles.len()) };
     assert_eq!(cube(&[(2,0,"")],928).unwrap(),12);
     assert!(cube(&[(2,0,"")],500).is_err());
     let many: Vec<_> = (2..100).map(|i| (i,0,"")).collect();
@@ -315,7 +315,7 @@ fn model_lists_share_one_limit() {
 
 #[test]
 fn model_fbx_objects_count_and_not_their_names() {
-    let read = |text: &str| Mesh::read(Path::new("x"),"fbx",text.as_bytes(),Default::default()).map(|m| m.triangles.len());
+    let read = |text: &str| Mesh::read(Path::new("x"),"fbx",text.as_bytes(),Default::default(),super::mesh::MAX).map(|m| m.triangles.len());
     let one = |more: &str| fbx(&[(2,0,"")]).replacen("Objects: {",&format!("Objects: {{{more}"),1);
     assert_eq!(read(&one(&"Model: 9 {}\n".repeat(100))).unwrap(),12);
     assert!(read(&one(&"Model: 9 {}\n".repeat(super::mesh::PARTS))).is_err());
@@ -413,7 +413,7 @@ fn model_reading_stops_when_the_preview_is_closed() {
     assert!(super::read_all(&[1u8; 9][..],0,9,&closed).is_err());
     // (before the first triangle too: a file can hold a lot that comes before it, or no triangle at all)
     for (ext, text) in [("obj",obj(&CUBE,&SIDES,false)),("fbx","Objects: {}".into()),("gltf",r#"{"meshes":[{"primitives":[{"mode":1}]}]}"#.into())] {
-        let e = Mesh::read(Path::new("x"),ext,text.as_bytes(),closed.clone()).err().unwrap();
+        let e = Mesh::read(Path::new("x"),ext,text.as_bytes(),closed.clone(),super::mesh::MAX).err().unwrap();
         assert_eq!(e.to_string(),"closed","{ext}");
     }
     assert_eq!(super::read_all(&[1u8; 9][..],0,7,&Default::default()).unwrap(),[1; 7]);
@@ -725,7 +725,7 @@ fn model_fbx_corners_say_no_more_than_there_are() {
 fn model_fbx_layers_that_do_not_fit_cost_only_the_looks() {
     use super::room::Room;
     let text = fbx(&[(2,0,"")]).replacen("PolygonVertexIndex",&format!("LayerElementNormal: 0 {{\nMappingInformationType: \"AllSame\"\nReferenceInformationType: \"Direct\"\nNormals: *3 {{ a: 0,1,0{} }}\n}}\nPolygonVertexIndex",",0".repeat(60)),1);
-    let read = |bytes| { let mut m = Mesh { room: Room::of(bytes), ..Mesh::default() }; super::fbx::read(Path::new("x"), text.as_bytes(),&mut m).map(|_| m.normals.len()) };
+    let read = |bytes| { let mut m = Mesh { room: Room::of(bytes), most: super::mesh::MAX, ..Mesh::default() }; super::fbx::read(Path::new("x"), text.as_bytes(),&mut m).map(|_| m.normals.len()) };
     assert_eq!(read(1328).unwrap(),12);
     assert_eq!(read(978).unwrap(),0);
     assert!(read(300).is_err());
@@ -1018,4 +1018,30 @@ fn model_splats_that_all_fill_the_window_have_a_limit() {
     assert!(!s.draw(FRONT,600,600,0.1,&Default::default()).incomplete);
     // nobody looks any more
     assert!(s.draw(FRONT,600,600,1.,&true.into()).image.data.iter().all(|&v| v == 0));
+}
+
+#[test]
+fn model_quality_changes_the_looks_and_not_the_place() {
+    use crate::look::config::ModelQuality;
+    let file = super::measure::sample().unwrap();
+    let of = |q: ModelQuality| {
+        let quality = raster::Quality::from(q);
+        let mesh = Mesh::read(Path::new("a.glb"),"glb",&file,Default::default(),quality.triangles).unwrap();
+        mesh.finish(&quality);
+        let picture = raster::draw(&mesh,Camera::default(),400,300,true,&quality,&mut Default::default());
+        let there: Vec<bool> = picture.image.data.chunks_exact(4).map(|p| p[3] > 127).collect();
+        let light = picture.image.data.chunks_exact(4).filter(|p| p[3] == 255).map(|p| (p[0] as f64+p[1] as f64+p[2] as f64)/3.);
+        let (sum, n) = light.fold((0.,0.),|(s,n),v| (s+v,n+1.));
+        (there, sum/n, mesh.bytes())
+    };
+    let [fast, balanced, high] = ModelQuality::ALL.map(of);
+    for other in [&fast, &high] {
+        let moved = other.0.iter().zip(&balanced.0).filter(|(a,b)| a != b).count();
+        assert!(moved < 400*300/200, "{moved} pixels");
+        assert!((other.1-balanced.1).abs() < 6., "{} and {}", other.1, balanced.1);
+    }
+    assert!(fast.2 < balanced.2 && balanced.2 < high.2);
+    // more triangles than the setting allows, and numbers that only a damaged settings file has
+    assert!(Mesh::read(Path::new("a.glb"),"glb",&file,Default::default(),100_000).err().unwrap().is::<super::mesh::TooLarge>());
+    for n in [0,3,u32::MAX] { let q = raster::Quality::from(ModelQuality { edges: n, texture: n, soft: true, triangles: n }); assert!((1_000_000..=super::mesh::MAX).contains(&q.triangles)); }
 }

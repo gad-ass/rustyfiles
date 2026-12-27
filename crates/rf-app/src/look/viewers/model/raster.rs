@@ -1,7 +1,8 @@
 //! An orthographic depth buffer, filled by several threads. Which triangle is seen where is found first; the light is worked out
 //! afterwards, once for each pixel, so its cost depends on the window and not on the model.
 use super::texture;
-use super::mesh::{Alpha, Mesh, PLAIN, Point, unpack};
+use super::mesh::{Alpha, MAX, Mesh, PLAIN, Point, unpack};
+use crate::look::config::ModelQuality;
 use rf_win::thumbs::Bgra;
 use std::sync::{Mutex, atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering::Relaxed}};
 
@@ -85,10 +86,20 @@ pub struct Quality {
     pub texture: u32,
     /// Rounded shapes for files that have none, and less light in grooves.
     pub smooth: bool,
+    /// A model with more of them is not shown.
+    pub triangles: usize,
+}
+
+impl From<ModelQuality> for Quality {
+    fn from(q: ModelQuality) -> Self {
+        // (the settings file can hold any number)
+        let texture = if q.texture == 0 { u32::MAX } else { q.texture };
+        Self { samples: q.edges as usize, texture, smooth: q.soft, triangles: (q.triangles as usize).saturating_mul(1_000_000).clamp(1_000_000, MAX) }
+    }
 }
 
 impl Default for Quality {
-    fn default() -> Self { Self { samples: 4, texture: 2048, smooth: true } }
+    fn default() -> Self { ModelQuality::BALANCED.into() }
 }
 
 pub fn draw(mesh: &Mesh, cam: Camera, width: usize, height: usize, still: bool, quality: &Quality, canvas: &mut Canvas) -> Picture {

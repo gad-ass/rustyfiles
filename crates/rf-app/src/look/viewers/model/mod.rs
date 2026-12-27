@@ -12,6 +12,7 @@ mod ogawa;
 mod ply;
 mod cloud;
 mod splat;
+pub(crate) mod measure;
 #[cfg(test)]
 mod tests;
 
@@ -71,7 +72,7 @@ fn is_cloud(ext: &str, head: &[u8]) -> bool {
     match ext { "ply" => cloud::is_cloud(head), "las" => head.starts_with(b"LASF"), "pcd" => head.windows(6).any(|w| w == b"FIELDS"), "xyz" | "pts" => cloud::is_list(head), _ => false }
 }
 
-fn read(path: &Path, ext: &str, closed: Arc<AtomicBool>) -> anyhow::Result<Asset> {
+fn read(path: &Path, ext: &str, closed: Arc<AtomicBool>, most: usize) -> anyhow::Result<Asset> {
     use std::io::{BufRead, BufReader};
     let file = std::fs::File::open(path)?;
     let size = file.metadata()?.len();
@@ -94,7 +95,7 @@ fn read(path: &Path, ext: &str, closed: Arc<AtomicBool>) -> anyhow::Result<Asset
     if is_cloud(ext, input.fill_buf()?) { return Ok(Asset::Cloud(Cloud::open(path,ext,&closed,None)?)); }
     anyhow::ensure!(size <= FILE, TooLarge);
     let bytes = read_all(input,size,FILE,&closed)?;
-    Ok(Asset::Geometry(Mesh::read(path,ext,&bytes,closed)?))
+    Ok(Asset::Geometry(Mesh::read(path,ext,&bytes,closed,most)?))
 }
 
 #[derive(Default)]
@@ -113,10 +114,11 @@ impl Viewer for ModelViewer {
     }
     fn prepare(&mut self, f: &Probe, cx: &mut App) -> Prepared {
         let (path, ext) = (f.path.clone(), f.ext.clone());
+        let quality = Quality::from(crate::look::config::get(cx).model_quality());
         self.0 = Some(cx.new(|cx| {
             let closed = Arc::new(AtomicBool::new(false));
             let stop = closed.clone();
-            let work = cx.background_spawn({ let (path, ext) = (path.clone(), ext.clone()); async move { read(&path,&ext,stop) } });
+            let work = cx.background_spawn({ let (path, ext) = (path.clone(), ext.clone()); async move { read(&path,&ext,stop,quality.triangles) } });
             let stop = closed.clone();
             cx.spawn(async move |this: WeakEntity<Model>, cx| {
                 let result = work.await;
@@ -127,7 +129,6 @@ impl Viewer for ModelViewer {
                             let mesh = Arc::new(mesh);
                             v.thing = Some(Thing::Mesh(mesh.clone()));
                             v.draw(cx);
-                            let quality = v.quality;
                             let work = cx.background_spawn(async move { mesh.finish(&quality).then_some(Thing::Mesh(mesh)) });
                             v.finish(work, cx);
                         }
@@ -163,7 +164,7 @@ impl Viewer for ModelViewer {
                 closed.store(true,Relaxed);
                 if let Some(image) = v.image.take() { cx.drop_image(image,None); }
             }).detach();
-            Model { status: t!("Yükleniyor…").into(), part: 1., closed: ends, ..Default::default() }
+            Model { status: t!("Yükleniyor…").into(), part: 1., quality, closed: ends, ..Default::default() }
         }));
         let mut p = Prepared::new((860.,660.), super::file_name(&f.path));
         p.drag_by_body = false;

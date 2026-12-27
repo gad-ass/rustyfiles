@@ -49,6 +49,8 @@ impl Texture {
         Some(Self { levels, cutout, alpha })
     }
 
+    pub fn bytes(&self) -> usize { self.levels.iter().map(|l| l.data.len()).sum() }
+
     /// The level for a triangle that shows `area` of the picture (1: the whole of it) on that many pixels. One that is smaller
     /// than a pixel counts as one: in a smaller level it would take the colour of what lies around it, which behind leaves is often black.
     pub fn level(&self, area: f32, pixels: f32) -> &Bgra {
