@@ -123,6 +123,9 @@ impl Mesh {
 
     fn usda(&mut self, text: &str) -> Result<()> {
         // Local mesh geometry only. Never resolve references or execute layer plugins.
+        // (the layer says at its start which axis points up)
+        let start = text.split("def ").next().unwrap_or_default();
+        let z_up = start.split_once("upAxis").and_then(|(_, v)| v.split('"').nth(1)) == Some("Z");
         for part in text.split("def Mesh").skip(1) {
             let list = |key: &str| -> Result<Vec<&str>> {
                 let (_, rhs) = part.split_once(key).context("attribute")?;
@@ -134,7 +137,8 @@ impl Mesh {
             };
             let mut pts = Vec::new();
             for v in list("point3f[] points")?.chunks_exact(3) {
-                pts.push([v[0].parse()?, v[1].parse()?, v[2].parse()?]);
+                let [x,y,z]: Point = [v[0].parse()?, v[1].parse()?, v[2].parse()?];
+                pts.push(if z_up { [x,z,-y] } else { [x,y,z] });
             }
             let ids = list("faceVertexIndices")?.into_iter().map(str::parse::<usize>).collect::<Result<Vec<_>,_>>()?;
             let mut start: usize = 0;

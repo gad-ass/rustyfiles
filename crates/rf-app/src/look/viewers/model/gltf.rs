@@ -24,6 +24,22 @@ fn base64(s: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// A name in an address: `%20` is a space.
+fn plain(uri: &str) -> String {
+    let b = uri.as_bytes();
+    let (mut out, mut i) = (Vec::new(), 0);
+    while i < b.len() {
+        let code = (b[i] == b'%').then(|| b.get(i+1..i+3)).flatten().and_then(|h| u8::from_str_radix(std::str::from_utf8(h).ok()?,16).ok());
+        out.push(code.unwrap_or(b[i]));
+        i += if code.is_some() { 3 } else { 1 };
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// About the most memory a JSON text takes once it is read: a list of a few letters takes hundreds of bytes. (Measured, for the shapes
+/// that take the most.)
+fn cost(json: &[u8]) -> usize { json.iter().map(|b| match b { b'{' => 250, b'[' | b':' => 340, b',' => 240, _ => 0 }).sum() }
+
 fn num(v: &Value) -> Result<usize> { Ok(v.as_u64().context("number")?.try_into()?) }
 
 fn accessor<'a>(doc: &Value, data: &'a [u8], id: &Value, pos: bool) -> Result<(usize, impl Iterator<Item=&'a [u8]>)> {
@@ -53,15 +69,17 @@ pub fn read(path: &Path, data: &[u8], mesh: &mut Mesh) -> Result<()> {
         ensure!(u32_at(data,end+4)? == 0x004e4942);
         (json, data.get(end+8..).context("bin")?)
     } else { (data, &[][..]) };
-    ensure!(json.len() <= 32<<20);
+    ensure!(json.len() <= 32<<20 && cost(json) <= 1<<30, "too much text");
     let doc: Value = serde_json::from_slice(json)?;
     let owned;
     let bytes = if let Some(uri) = doc["buffers"][0]["uri"].as_str() {
         owned = if uri.starts_with("data:") {
             base64(uri.split_once(";base64,").context("data uri")?.1)?
         } else {
-            ensure!(!uri.contains(['/', '\\', ':']) && uri.to_ascii_lowercase().ends_with(".bin"));
-            let side = path.with_file_name(uri);
+            // (looked at as it will be opened: `%2F` is a slash too)
+            let name = plain(uri);
+            ensure!(!name.contains(['/', '\\', ':', '\0']) && name.to_ascii_lowercase().ends_with(".bin"));
+            let side = path.with_file_name(name);
             let meta = side.symlink_metadata()?;
             ensure!(meta.is_file() && meta.len() <= 128 << 20);
             use std::io::Read;

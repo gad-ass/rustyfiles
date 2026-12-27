@@ -97,3 +97,38 @@ fn model_ogawa_reads_first_mesh_sample() {
     file[8..16].copy_from_slice(&root.to_le_bytes());
     assert_eq!(Mesh::read(Path::new("test.abc"),"abc",&file).unwrap().0.len(),1);
 }
+
+#[test]
+fn model_gltf_finds_its_file_beside_it_and_nowhere_else() {
+    let dir = std::env::temp_dir().join(format!("rf-model-side-{}",std::process::id()));
+    std::fs::create_dir_all(dir.join("in")).unwrap();
+    let bytes: Vec<u8> = [0f32,0.,0.,1.,0.,0.,0.,1.,0.].iter().flat_map(|n| n.to_le_bytes()).collect();
+    std::fs::write(dir.join("in").join("a part.bin"),&bytes).unwrap();
+    std::fs::write(dir.join("other.bin"),&bytes).unwrap();
+    let read = |uri: &str| {
+        let doc = format!(r#"{{"buffers":[{{"byteLength":36,"uri":"{uri}"}}],"bufferViews":[{{"buffer":0,"byteLength":36}}],
+            "accessors":[{{"bufferView":0,"componentType":5126,"type":"VEC3","count":3}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}}}}]}}]}}"#);
+        Mesh::read(&dir.join("in").join("m.gltf"),"gltf",doc.as_bytes()).is_ok()
+    };
+    let found = [read("a part.bin"), read("a%20part.bin")];
+    let outside = [read("../other.bin"), read("..%2Fother.bin"), read("..%5cother.bin"), read("C%3Aother.bin")];
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!((found,outside),([true; 2],[false; 4]));
+}
+
+#[test]
+fn model_gltf_text_has_a_limit() {
+    // a triangle, and empty lists that nothing asks for
+    let read = |n: usize| Mesh::read(Path::new("m"),"gltf",format!(r#"{{"extras":[{}[]],"buffers":[{{"byteLength":36,"uri":"data:;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAA"}}],"bufferViews":[{{"buffer":0,"byteLength":36}}],
+        "accessors":[{{"bufferView":0,"componentType":5126,"type":"VEC3","count":3}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}}}}]}}]}}"#,"[],".repeat(n)).as_bytes()).is_ok();
+    assert_eq!([read(1000),read(2_000_000)],[true,false]);
+}
+
+#[test]
+fn model_usd_says_which_axis_is_up() {
+    let read = |head: &str| Mesh::read(Path::new("m"),"usda",format!("#usda 1.0\n({head})\ndef Mesh \"m\" {{ point3f[] points = [(0,0,0),(1,0,0),(0,0,2)]\n\
+        int[] faceVertexCounts = [3]\nint[] faceVertexIndices = [0,1,2] }}").as_bytes()).unwrap().0;
+    let tall = |t: &[[[f32; 3]; 3]], k: usize| t.iter().flatten().map(|p| p[k]).fold(f32::MIN,f32::max) - t.iter().flatten().map(|p| p[k]).fold(f32::MAX,f32::min);
+    assert_eq!(tall(&read("upAxis = \"Z\""),1),1.);
+    assert_eq!(tall(&read("upAxis = \"Y\""),1),0.);
+}

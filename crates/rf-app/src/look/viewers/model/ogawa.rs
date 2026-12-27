@@ -48,6 +48,8 @@ pub fn read(file: &[u8], mesh: &mut Mesh) -> Result<()> {
     let mut stack = vec![word(&file[8..]).context("root")?];
     let mut seen = std::collections::HashSet::new();
     let mut budget = MAX*4;
+    // Many meshes can name the same long lists: what is read counts, not what the file holds.
+    let mut bytes = MAX*96;
     while let Some(at) = stack.pop() {
         if !seen.insert(at) { continue; }
         let Some(group) = block(file,at,false) else { continue };
@@ -63,6 +65,7 @@ pub fn read(file: &[u8], mesh: &mut Mesh) -> Result<()> {
         let indices = sample(b".faceIndices")?;
         let counts = sample(b".faceCounts")?;
         ensure!(coords.len() <= MAX*36 && indices.len() <= MAX*12);
+        bytes = bytes.checked_sub(coords.len() + indices.len() + counts.len()).context("too many points")?;
         let pts = coords.chunks_exact(12).map(|p| xyz(p,0)).collect::<Result<Vec<_>>>()?;
         let ids = indices.chunks_exact(4).map(|b| u32_at(b,0).map(|i| i as usize)).collect::<Result<Vec<_>>>()?;
         let mut start = 0usize;
