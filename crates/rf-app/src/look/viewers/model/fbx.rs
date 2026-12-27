@@ -397,13 +397,13 @@ fn draw(doc: &Doc, geometry: &Node, places: &[Place], budget: &mut usize, mesh: 
     if places.is_empty() { return Ok(()); }
     let (Some(vertices), Some(polygons)) = (doc.child(geometry,"Vertices")?, doc.child(geometry,"PolygonVertexIndex")?) else { return Ok(()) };
     // (what is read here is thrown away with the geometry)
-    let before = mesh.2;
-    let (points, corners) = (doc.numbers(&vertices, &mut mesh.2, |v| v)?, doc.numbers(&polygons, &mut mesh.2, |v| v as i32)?);
-    let room = mesh.2;
+    let before = mesh.room;
+    let (points, corners) = (doc.numbers(&vertices, &mut mesh.room, |v| v)?, doc.numbers(&polygons, &mut mesh.room, |v| v as i32)?);
+    let room = mesh.room;
     for place in places {
-        mesh.2 = room;
+        mesh.room = room;
         *budget = budget.checked_sub(points.len()/3 + corners.len()).ok_or(TooLarge)?;
-        let mut all: Vec<Point> = mesh.2.list(points.len()/3)?;
+        let mut all: Vec<Point> = mesh.room.list(points.len()/3)?;
         all.extend(points.chunks_exact(3).map(|p| place.point([p[0],p[1],p[2]]).map(|v| v as f32)));
         let mut face = Vec::new();
         for &i in &corners {
@@ -416,7 +416,7 @@ fn draw(doc: &Doc, geometry: &Node, places: &[Place], budget: &mut usize, mesh: 
             }
         }
     }
-    mesh.2 = before;
+    mesh.room = before;
     Ok(())
 }
 
@@ -441,7 +441,7 @@ fn stand<'a>(part: Key<'a>, root: Place, models: &HashMap<Key<'a>, Model>, paren
 }
 
 pub fn read(bytes: &[u8], mesh: &mut Mesh) -> Result<()> {
-    let closed = mesh.1.clone();
+    let closed = mesh.closed.clone();
     let (doc, all) = Doc::open(bytes,&closed)?;
     let mut root = Place::HERE;
     // what the file says about every part that says nothing else
@@ -488,7 +488,7 @@ pub fn read(bytes: &[u8], mesh: &mut Mesh) -> Result<()> {
                 if let [kind, child, parent, ..] = doc.fields(&link,3)?[..] && kind.is("OO")
                     && let (Some(child), Some(parent)) = (child.key(), parent.key()) && models.contains_key(&parent) {
                     // (with the tables made from them below)
-                    mesh.2.take(384)?;
+                    mesh.room.take(384)?;
                     links.push((child,parent));
                 }
             },
@@ -518,7 +518,7 @@ pub fn read(bytes: &[u8], mesh: &mut Mesh) -> Result<()> {
             }
             draw(&doc, geometry, &places, &mut budget, mesh)?;
         }
-        if !mesh.0.is_empty() { return Ok(()); }
+        if !mesh.triangles.is_empty() { return Ok(()); }
     }
     // geometry that no part shows: better as it is than nothing
     for (_, geometry) in &geometries { draw(&doc, geometry, &[root], &mut budget, mesh)?; }

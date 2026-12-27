@@ -144,7 +144,7 @@ pub fn read(path: &Path, data: &[u8], mesh: &mut Mesh) -> Result<()> {
         (json, data.get(end+8..).context("bin")?)
     } else { (data, &[][..]) };
     ensure!(json.len() <= 32<<20, TooLarge);
-    mesh.2.take(cost(json))?;
+    mesh.room.take(cost(json))?;
     let doc: Value = serde_json::from_slice(json)?;
     let owned;
     let bytes = if let Some(uri) = doc["buffers"][0]["uri"].as_str() {
@@ -157,28 +157,28 @@ pub fn read(path: &Path, data: &[u8], mesh: &mut Mesh) -> Result<()> {
             let side = inside(path,&name).context("side file")?;
             let meta = side.symlink_metadata()?;
             ensure!(meta.len() <= FILE, TooLarge);
-            read_all(std::fs::File::open(side)?,meta.len(),FILE,&mesh.1)?
+            read_all(std::fs::File::open(side)?,meta.len(),FILE,&mesh.closed)?
         };
         owned.as_slice()
     } else { bin };
     let (mut budget, mut parts) = (12*MAX, PARTS);
-    let room = mesh.2;
+    let room = mesh.room;
     for (id, place) in scene(&doc)? {
         for p in doc["meshes"][id]["primitives"].as_array().context("primitives")? {
-            ensure!(!mesh.1.load(Relaxed), "closed");
+            ensure!(!mesh.closed.load(Relaxed), "closed");
             parts = parts.checked_sub(1).ok_or(TooLarge)?;
             if p["mode"].as_u64().unwrap_or(4) != 4 { continue; }
             let (_, positions) = accessor(&doc, bytes, &p["attributes"]["POSITION"], true)?;
             budget = budget.checked_sub(positions.size_hint().0).ok_or(TooLarge)?;
             // (the lists of the part before are gone)
-            mesh.2 = room;
-            let mut points = mesh.2.list(positions.size_hint().0)?;
+            mesh.room = room;
+            let mut points = mesh.room.list(positions.size_hint().0)?;
             for b in positions { points.push(place.point(xyz(b,0)?.map(f64::from)).map(|v| v as f32)); }
             let mut ids: Vec<usize>;
-            if p["indices"].is_null() { ids = mesh.2.list(points.len())?; ids.extend(0..points.len()); } else {
+            if p["indices"].is_null() { ids = mesh.room.list(points.len())?; ids.extend(0..points.len()); } else {
                 let (size, indices) = accessor(&doc, bytes, &p["indices"], false)?;
                 budget = budget.checked_sub(indices.size_hint().0).ok_or(TooLarge)?;
-                ids = mesh.2.list(indices.size_hint().0)?;
+                ids = mesh.room.list(indices.size_hint().0)?;
                 ids.extend(indices.map(|b| match size {
                     1 => b[0] as usize, 2 => u16::from_le_bytes([b[0],b[1]]) as usize,
                     _ => u32::from_le_bytes([b[0],b[1],b[2],b[3]]) as usize,

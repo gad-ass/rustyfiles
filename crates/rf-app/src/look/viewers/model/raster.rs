@@ -47,7 +47,8 @@ pub fn draw(mesh: &Mesh, cam: Camera, width: usize, height: usize, fine: bool) -
     let k = if fine { 2 } else { 1 };
     let (w, h) = (width.max(1)*k, height.max(1)*k);
     let turn = Turn::new(cam);
-    let scale = w.min(h*4/3) as f32 * 0.525 * cam.zoom;
+    // As large as it can be without leaving the picture while it is turned around: the size must not jump with every movement.
+    let scale = 0.46 * (w as f32/mesh.reach[0].max(0.01)).min(h as f32/mesh.reach[1].max(0.01)) * cam.zoom;
     // Depth in the upper half, the triangle's number + 1 in the lower: the larger of two values is the nearer one, whichever thread
     // comes first, so the threads need no lock and the picture does not depend on their order. 0 is the background.
     let mut seen: Vec<AtomicU64> = Vec::new();
@@ -56,9 +57,9 @@ pub fn draw(mesh: &Mesh, cam: Camera, width: usize, height: usize, fine: bool) -
     let (next, work, incomplete) = (AtomicUsize::new(0), AtomicI64::new(WORK), AtomicBool::new(false));
     let fill = || loop {
         let from = next.fetch_add(SHARE, Relaxed);
-        if from >= mesh.0.len() { break; }
+        if from >= mesh.triangles.len() { break; }
         let mut done = 0;
-        for (i, tri) in mesh.0[from..mesh.0.len().min(from+SHARE)].iter().enumerate() {
+        for (i, tri) in mesh.triangles[from..mesh.triangles.len().min(from+SHARE)].iter().enumerate() {
             let tri = tri.map(|p| {
                 let [x,y,z] = turn.point(p);
                 [w as f32*0.5 + x*scale, h as f32*0.5 - y*scale, z]
@@ -69,7 +70,7 @@ pub fn draw(mesh: &Mesh, cam: Camera, width: usize, height: usize, fine: bool) -
         if work.fetch_sub(done, Relaxed) < 0 { incomplete.store(true, Relaxed); return; }
     };
     // (few triangles are drawn sooner than a thread starts)
-    if mesh.0.len() < SHARE { fill(); } else {
+    if mesh.triangles.len() < SHARE { fill(); } else {
         std::thread::scope(|s| { for _ in 1..threads { s.spawn(fill); } fill(); });
     }
 
@@ -87,7 +88,7 @@ pub fn draw(mesh: &Mesh, cam: Camera, width: usize, height: usize, fine: bool) -
                     for at in (0..k*k).map(|i| (y+i/k)*w + x*k + i%k) {
                         let id = seen[at].load(Relaxed) as u32;
                         if id == 0 { continue; }
-                        if id != last.0 { last = (id, if cam.wire { [248,205,122] } else { light(&mesh.0[id as usize-1], turn) }); }
+                        if id != last.0 { last = (id, if cam.wire { [248,205,122] } else { light(&mesh.triangles[id as usize-1], turn) }); }
                         for (s, c) in sum.iter_mut().zip(last.1) { *s += c as u32; }
                         hit += 1;
                     }

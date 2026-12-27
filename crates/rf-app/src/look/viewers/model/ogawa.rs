@@ -52,12 +52,12 @@ pub fn read(file: &[u8], mesh: &mut Mesh) -> Result<()> {
     // Many meshes can name the same long lists: what is read counts, not what the file holds.
     let mut bytes = MAX*96;
     while let Some(at) = stack.pop() {
-        ensure!(!mesh.1.load(Relaxed), "closed");
+        ensure!(!mesh.closed.load(Relaxed), "closed");
         if !seen.insert(at) { continue; }
         let Some(group) = block(file,at,false) else { continue };
         budget = budget.checked_sub(group.len()/8).context("groups")?;
         // (what is still to be looked at, and what was)
-        mesh.2.take(group.len()/8*64)?;
+        mesh.room.take(group.len()/8*64)?;
         for child in group.chunks_exact(8).filter_map(word).filter(|&x| x != 0 && x & DATA == 0) {
             stack.push(child);
         }
@@ -71,10 +71,10 @@ pub fn read(file: &[u8], mesh: &mut Mesh) -> Result<()> {
         ensure!(coords.len() <= MAX*36 && indices.len() <= MAX*12, TooLarge);
         bytes = bytes.checked_sub(coords.len() + indices.len() + counts.len()).ok_or(TooLarge)?;
         // (these two lists are thrown away with the mesh)
-        let before = mesh.2;
-        let mut pts = mesh.2.list(coords.len()/12)?;
+        let before = mesh.room;
+        let mut pts = mesh.room.list(coords.len()/12)?;
         for p in coords.chunks_exact(12) { pts.push(xyz(p,0)?); }
-        let mut ids = mesh.2.list(indices.len()/4)?;
+        let mut ids = mesh.room.list(indices.len()/4)?;
         for b in indices.chunks_exact(4) { ids.push(u32_at(b,0)? as usize); }
         let mut start = 0usize;
         for n in counts.chunks_exact(4) {
@@ -82,7 +82,7 @@ pub fn read(file: &[u8], mesh: &mut Mesh) -> Result<()> {
             mesh.face(&pts, ids.get(start..end).context("indices")?)?;
             start = end;
         }
-        mesh.2 = before;
+        mesh.room = before;
     }
     Ok(())
 }

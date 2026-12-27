@@ -1,6 +1,6 @@
 use anyhow::{Result, ensure, bail, Context};
 use std::{path::Path, sync::{Arc, atomic::{AtomicBool, Ordering::Relaxed}}};
-use super::{fbx, gltf, room::Room};
+use super::{fbx, gltf, raster::Camera, room::Room};
 
 pub type Point = [f32; 3];
 pub type Triangle = [Point; 3];
@@ -18,21 +18,29 @@ impl std::fmt::Display for TooLarge {
 impl std::error::Error for TooLarge {}
 
 #[derive(Default)]
-pub struct Mesh(pub Vec<Triangle>, /** set when the preview was closed */ pub Arc<AtomicBool>, /** what reading the file may still take */ pub Room);
+pub struct Mesh {
+    pub triangles: Vec<Triangle>,
+    /// How far the model comes from the middle of the picture while it turns once around, to the side and up or down.
+    pub reach: [f32; 2],
+    /// Set when the preview was closed.
+    pub closed: Arc<AtomicBool>,
+    /// The memory that reading the rest of the file may take.
+    pub room: Room,
+}
 
 impl Mesh {
     pub fn face(&mut self, points: &[Point], ids: &[usize]) -> Result<()> {
-        ensure!(!self.1.load(Relaxed), "closed");
-        ensure!(self.0.len() + ids.len().saturating_sub(2) <= MAX, TooLarge);
+        ensure!(!self.closed.load(Relaxed), "closed");
+        ensure!(self.triangles.len() + ids.len().saturating_sub(2) <= MAX, TooLarge);
         for edge in ids.get(1..).unwrap_or_default().windows(2) {
             let point = |i| points.get(i).copied().context("index");
-            self.0.push([point(ids[0])?, point(edge[0])?, point(edge[1])?]);
+            self.triangles.push([point(ids[0])?, point(edge[0])?, point(edge[1])?]);
         }
         Ok(())
     }
 
     pub fn read(path: &Path, ext: &str, bytes: &[u8], closed: Arc<AtomicBool>) -> Result<Self> {
-        let mut mesh = Self(Vec::new(), closed, Room::default());
+        let mut mesh = Self { closed, ..Self::default() };
         match ext {
             "abc" => super::ogawa::read(bytes,&mut mesh)?,
             "ply" => mesh.ply(std::str::from_utf8(bytes)?)?,
@@ -40,7 +48,7 @@ impl Mesh {
             "stl" => {
                 mesh.stl(bytes)?;
                 // The format does not say which way is up; for the printers and CAD programs that write it, it is z.
-                for p in mesh.0.iter_mut().flatten() { *p = [p[0], p[2], -p[1]]; }
+                for p in mesh.triangles.iter_mut().flatten() { *p = [p[0], p[2], -p[1]]; }
             }
             "gltf" | "glb" => gltf::read(path, bytes, &mut mesh)?,
             "fbx" => fbx::read(bytes, &mut mesh)?,
@@ -48,10 +56,18 @@ impl Mesh {
             _ => bail!("format"),
         }
         // a broken corner costs its triangle, not the whole model
-        mesh.0.retain(|t| t.iter().flatten().all(|v| v.abs() < 1e25));
-        let (centre, extent) = frame(&mesh.0).context("size")?;
-        for p in mesh.0.iter_mut().flatten() {
-            for k in 0..3 { p[k] = (p[k] - centre[k]) / extent; }
+        mesh.triangles.retain(|t| t.iter().flatten().all(|v| v.abs() < 1e25));
+        let (centre, extent, looked_at) = frame(&mesh.triangles).context("size")?;
+        let (up, side) = Camera::default().pitch.sin_cos();
+        for t in &mut mesh.triangles {
+            let counts = looked_at(t);
+            for p in t {
+                for k in 0..3 { p[k] = (p[k] - centre[k]) / extent; }
+                if counts {
+                    let round = p[0].hypot(p[2]);
+                    mesh.reach = [mesh.reach[0].max(round), mesh.reach[1].max(p[1].abs()*side + round*up)];
+                }
+            }
         }
         Ok(mesh)
     }
@@ -110,7 +126,7 @@ impl Mesh {
         if data.len() >= 84 && u32_at(data,80)? as usize * 50 + 84 == data.len() {
             ensure!((data.len()-84)/50 <= MAX, TooLarge);
             for facet in data[84..].chunks_exact(50) {
-                self.0.push([xyz(facet,12)?, xyz(facet,24)?, xyz(facet,36)?]);
+                self.triangles.push([xyz(facet,12)?, xyz(facet,24)?, xyz(facet,36)?]);
             }
         } else {
             let mut tri = Vec::new();
@@ -133,10 +149,10 @@ impl Mesh {
         // (the layer says at its start which axis points up)
         let start = text.split("def ").next().unwrap_or_default();
         let z_up = start.split_once("upAxis").and_then(|(_, v)| v.split('"').nth(1)) == Some("Z");
-        let room = self.2;
+        let room = self.room;
         for part in text.split("def Mesh").skip(1) {
             // (the lists of the mesh before are gone)
-            self.2 = room;
+            self.room = room;
             let list = |key: &str| -> Result<_> {
                 let (_, rhs) = part.split_once(key).context("attribute")?;
                 let (_, rhs) = rhs.split_once('[').context("array")?;
@@ -147,16 +163,16 @@ impl Mesh {
             let (mut pts, mut ids) = (Vec::new(), Vec::new());
             let mut values = list("point3f[] points")?;
             while let (Some(x), Some(y), Some(z)) = (values.next(), values.next(), values.next()) {
-                ensure!(!self.1.load(Relaxed), "closed");
+                ensure!(!self.closed.load(Relaxed), "closed");
                 ensure!(pts.len() < MAX, TooLarge);
-                self.2.take(36)?;
+                self.room.take(36)?;
                 let [x,y,z]: Point = [x.parse()?, y.parse()?, z.parse()?];
                 pts.push(if z_up { [x,z,-y] } else { [x,y,z] });
             }
             for id in list("faceVertexIndices")? {
-                ensure!(!self.1.load(Relaxed), "closed");
+                ensure!(!self.closed.load(Relaxed), "closed");
                 ensure!(ids.len() < MAX*3, TooLarge);
-                self.2.take(24)?;
+                self.room.take(24)?;
                 ids.push(id.parse::<usize>()?);
             }
             let mut start: usize = 0;
@@ -178,13 +194,14 @@ fn bounds(points: impl Iterator<Item=Point>) -> (Point, Point) {
 
 /// The middle and the size of what the picture shows at first. A few triangles far away from everything else (a part left at the
 /// origin, one broken point) are still drawn, but they do not turn the model into a dot.
-fn frame(triangles: &[Triangle]) -> Option<(Point, f32)> {
+/// The last value says of a triangle whether it was looked at.
+fn frame(triangles: &[Triangle]) -> Option<(Point, f32, impl Fn(&Triangle) -> bool + use<>)> {
     const BINS: usize = 1024;
-    let middle = |t: &Triangle| -> Point { std::array::from_fn(|k| t[0][k]/3. + t[1][k]/3. + t[2][k]/3.) };
+    fn middle(t: &Triangle) -> Point { std::array::from_fn(|k| t[0][k]/3. + t[1][k]/3. + t[2][k]/3.) }
+    fn inside(t: &Triangle, lo: Point, hi: Point) -> bool { let m = middle(t); (0..3).all(|k| m[k] >= lo[k] && m[k] <= hi[k]) }
     let size = |(lo, hi): (Point, Point)| (0..3).map(|k| hi[k]-lo[k]).fold(0f32, f32::max);
     // what is looked at: triangles with their middle in this box
     let (mut lo, mut hi) = ([f32::MIN; 3], [f32::MAX; 3]);
-    let inside = |t: &&Triangle, lo: Point, hi: Point| { let m = middle(t); (0..3).all(|k| m[k] >= lo[k] && m[k] <= hi[k]) };
     for _ in 0..8 {
         let (from, to) = bounds(triangles.iter().filter(|t| inside(t,lo,hi)).map(middle));
         let mut bins = vec![[0u32; 3]; BINS];
@@ -213,9 +230,10 @@ fn frame(triangles: &[Triangle]) -> Option<(Point, f32)> {
         let Some(next) = cut else { break };
         (lo, hi) = next;
     }
-    let (lo, hi) = bounds(triangles.iter().filter(|t| inside(t,lo,hi)).flatten().copied());
+    let looked_at = move |t: &Triangle| inside(t,lo,hi);
+    let (lo, hi) = bounds(triangles.iter().filter(|t| looked_at(t)).flatten().copied());
     let extent = size((lo, hi));
-    (extent > 0. && extent.is_finite()).then(|| (std::array::from_fn(|k| lo[k]/2.+hi[k]/2.), extent))
+    (extent > 0. && extent.is_finite()).then(|| (std::array::from_fn(|k| lo[k]/2.+hi[k]/2.), extent, looked_at))
 }
 
 fn point<'a>(it: &mut impl Iterator<Item=&'a str>) -> Result<Point> {

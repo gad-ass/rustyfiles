@@ -100,7 +100,7 @@ impl Viewer for ModelViewer {
                 let _ = this.update(cx, |v, cx| {
                     match result {
                         Ok(Asset::Geometry(mesh)) => {
-                            v.status = format!("{} {}", mesh.0.len(), t!("üçgen"));
+                            v.status = format!("{} {}", mesh.triangles.len(), t!("üçgen"));
                             v.mesh = Some(Arc::new(mesh));
                             v.draw(cx);
                         }
