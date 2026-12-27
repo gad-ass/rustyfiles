@@ -1,5 +1,7 @@
 //! DirectLook geometry previews (#2764). Read data only, never launch a DCC or run scene scripts.
 mod mesh;
+mod place;
+mod room;
 mod fbx;
 mod gltf;
 mod raster;

@@ -54,6 +54,8 @@ pub fn read(file: &[u8], mesh: &mut Mesh) -> Result<()> {
         if !seen.insert(at) { continue; }
         let Some(group) = block(file,at,false) else { continue };
         budget = budget.checked_sub(group.len()/8).context("groups")?;
+        // (what is still to be looked at, and what was)
+        mesh.1.take(group.len()/8*64)?;
         for child in group.chunks_exact(8).filter_map(word).filter(|&x| x != 0 && x & DATA == 0) {
             stack.push(child);
         }
@@ -66,14 +68,19 @@ pub fn read(file: &[u8], mesh: &mut Mesh) -> Result<()> {
         let counts = sample(b".faceCounts")?;
         ensure!(coords.len() <= MAX*36 && indices.len() <= MAX*12);
         bytes = bytes.checked_sub(coords.len() + indices.len() + counts.len()).context("too many points")?;
-        let pts = coords.chunks_exact(12).map(|p| xyz(p,0)).collect::<Result<Vec<_>>>()?;
-        let ids = indices.chunks_exact(4).map(|b| u32_at(b,0).map(|i| i as usize)).collect::<Result<Vec<_>>>()?;
+        // (these two lists are thrown away with the mesh)
+        let before = mesh.1;
+        let mut pts = mesh.1.list(coords.len()/12)?;
+        for p in coords.chunks_exact(12) { pts.push(xyz(p,0)?); }
+        let mut ids = mesh.1.list(indices.len()/4)?;
+        for b in indices.chunks_exact(4) { ids.push(u32_at(b,0)? as usize); }
         let mut start = 0usize;
         for n in counts.chunks_exact(4) {
             let end = start.checked_add(u32_at(n,0)? as usize).context("face")?;
             mesh.face(&pts, ids.get(start..end).context("indices")?)?;
             start = end;
         }
+        mesh.1 = before;
     }
     Ok(())
 }

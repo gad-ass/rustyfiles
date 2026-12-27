@@ -38,7 +38,7 @@ fn model_leaves_other_files_with_the_same_ending() {
 
 #[test]
 fn model_fbx_and_usd_geometry() {
-    let fbx = b"Vertices: *9 { a: 0,0,0,1,0,0,0,1,0 }\nPolygonVertexIndex: *3 { a: 0,1,-3 }";
+    let fbx = b"Objects: {\nGeometry: 1, \"Geometry::m\", \"Mesh\" {\nVertices: *9 { a: 0,0,0,1,0,0,0,1,0 }\nPolygonVertexIndex: *3 { a: 0,1,-3 }\n}\n}";
     let usd = b"def Mesh \"m\" { point3f[] points = [(0,0,0),(1,0,0),(0,1,0)]\nint[] faceVertexCounts = [3]\nint[] faceVertexIndices = [0,1,2] }";
     let ply = b"ply\nformat ascii 1.0\nelement vertex 3\nelement face 1\nend_header\n0 0 0\n1 0 0\n0 1 0\n3 0 1 2";
     for (ext, bytes) in [("fbx",&fbx[..]),("usda",&usd[..]),("ply",&ply[..])] {
@@ -138,4 +138,170 @@ fn model_usd_says_which_axis_is_up() {
     let tall = |t: &[[[f32; 3]; 3]], k: usize| t.iter().flatten().map(|p| p[k]).fold(f32::MIN,f32::max) - t.iter().flatten().map(|p| p[k]).fold(f32::MAX,f32::min);
     assert_eq!(tall(&read("upAxis = \"Z\""),1),1.);
     assert_eq!(tall(&read("upAxis = \"Y\""),1),0.);
+}
+
+const CUBE: [[f64; 3]; 8] = [[0.,0.,0.],[1.,0.,0.],[1.,1.,0.],[0.,1.,0.],[0.,0.,1.],[1.,0.,1.],[1.,1.,1.],[0.,1.,1.]];
+const SIDES: [[usize; 4]; 6] = [[3,2,1,0],[4,5,6,7],[0,1,5,4],[2,3,7,6],[1,2,6,5],[3,0,4,7]];
+
+fn obj(points: &[[f64; 3]], sides: &[[usize; 4]], turned: bool) -> String {
+    let mut out: String = points.iter().map(|[x,y,z]| format!("v {x} {y} {z}\n")).collect();
+    for s in sides {
+        let mut s = s.map(|i| i+1);
+        if turned { s.reverse(); }
+        out += &format!("f {} {} {} {}\n", s[0], s[1], s[2], s[3]);
+    }
+    out
+}
+
+fn mesh(ext: &str, text: &str) -> Mesh { Mesh::read(Path::new("test"),ext,text.as_bytes()).unwrap() }
+
+/// A cube as FBX 7 text. `parts`: number, parent (0: the scene), properties. Every part shows the same cube.
+fn fbx(parts: &[(i64, i64, &str)]) -> String {
+    let list = |v: Vec<String>| format!("*{} {{ a: {} }}", v.len(), v.join(","));
+    let points = list(CUBE.iter().flatten().map(|v| v.to_string()).collect());
+    let sides = list(SIDES.iter().flat_map(|s| [s[0] as i64, s[1] as i64, s[2] as i64, !(s[3] as i64)]).map(|v| v.to_string()).collect());
+    let mut objects = format!("Geometry: 1, \"Geometry::cube\", \"Mesh\" {{\nVertices: {points}\nPolygonVertexIndex: {sides}\n}}\n");
+    let mut links = String::new();
+    for (id, parent, properties) in parts {
+        objects += &format!("Model: {id}, \"Model::part\", \"Mesh\" {{\nProperties70: {{\n{properties}\n}}\n}}\n");
+        links += &format!("C: \"OO\",{id},{parent}\nC: \"OO\",1,{id}\n");
+    }
+    format!("; a comment\nObjects: {{\n{objects}}}\nConnections: {{\n{links}}}\n")
+}
+
+fn box_of(m: &Mesh) -> [[f32; 2]; 3] {
+    std::array::from_fn(|k| m.0.iter().flatten().fold([f32::MAX,f32::MIN],|[lo,hi],p| [lo.min(p[k]),hi.max(p[k])]))
+}
+
+fn close(a: [[f32; 2]; 3], b: [[f32; 2]; 3]) -> bool { a.as_flattened().iter().zip(b.as_flattened()).all(|(a,b)| (a-b).abs() < 1e-3) }
+
+fn same_picture(a: &Mesh, b: &Mesh) -> bool {
+    let (a, b) = (raster::draw(a,Camera::default()).data, raster::draw(b,Camera::default()).data);
+    // (a pixel on an edge may fall to the neighbour)
+    a.chunks_exact(4).zip(b.chunks_exact(4)).filter(|(a,b)| a.iter().zip(*b).any(|(a,b)| a.abs_diff(*b) > 2)).count() < 800
+}
+
+#[test]
+fn model_faces_are_lit_from_both_sides() {
+    assert!(same_picture(&mesh("obj",&obj(&CUBE,&SIDES,false)), &mesh("obj",&obj(&CUBE,&SIDES,true))));
+    let plane = mesh("obj",&obj(&CUBE,&SIDES[..1],false));
+    for yaw in [0.4, 0.4+std::f32::consts::PI] {
+        let picture = raster::draw(&plane,Camera { yaw, ..Default::default() }).data;
+        let seen: Vec<_> = picture.chunks_exact(4).filter(|p| p[3] != 0).collect();
+        assert!(seen.len() > 50_000 && seen.iter().all(|p| p[0] > 60));
+    }
+}
+
+#[test]
+fn model_parts_stand_where_their_parents_put_them() {
+    // a cube at the origin, and one twice as big, 10 along x of a parent that is turned a quarter around z: 10 along y
+    let turned = r#"P: "Lcl Rotation", "Lcl Rotation", "", "A",0,0,90"#;
+    let moved = "P: \"Lcl Translation\", \"Lcl Translation\", \"\", \"A\",10,0,0\nP: \"Lcl Scaling\", \"Lcl Scaling\", \"\", \"A\",2,2,2";
+    let m = mesh("fbx",&fbx(&[(2,0,turned),(3,2,moved)]));
+    assert_eq!(m.0.len(),24);
+    // x from -2 to 0, y from 0 to 12, z from 0 to 2: 12 is the size of the picture
+    let want = [[-1./12.,1./12.],[-0.5,0.5],[-1./12.,1./12.]];
+    assert!(close(box_of(&m),want),"{:?}",box_of(&m));
+
+    let gltf = |nodes: &str| format!(r#"{{"scenes":[{{"nodes":[0]}}],"nodes":[{nodes}],
+        "meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}}}}]}}],
+        "accessors":[{{"bufferView":0,"componentType":5126,"type":"VEC3","count":3}}],"bufferViews":[{{"buffer":0,"byteLength":36}}],
+        "buffers":[{{"byteLength":36,"uri":"data:;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAA"}}]}}"#);
+    // the same as above with a triangle (0,0,0) (1,0,0) (0,1,0); the turn as a quaternion, then as a matrix
+    let child = r#"{"mesh":0,"translation":[10,0,0],"scale":[2,2,2]}"#;
+    for turn in [r#""rotation":[0,0,0.70710678,0.70710678]"#, r#""matrix":[0,1,0,0,-1,0,0,0,0,0,1,0,0,0,0,1]"#] {
+        let m = mesh("gltf",&gltf(&format!(r#"{{"mesh":0,"children":[1],{turn}}},{child}"#)));
+        assert_eq!(m.0.len(),2);
+        assert!(close(box_of(&m),[[-1./12.,1./12.],[-0.5,0.5],[0.,0.]]),"{:?}",box_of(&m));
+    }
+    // round in a circle
+    let circle = gltf(r#"{"mesh":0,"children":[1]},{"children":[0]}"#);
+    assert!(Mesh::read(Path::new("x"),"gltf",circle.as_bytes()).is_err());
+    assert!(Mesh::read(Path::new("x"),"fbx",fbx(&[(2,3,""),(3,2,"")]).as_bytes()).is_err());
+}
+
+#[test]
+fn model_fbx_from_blender_stands_upright() {
+    // Blender's usual FBX names y as up, but keeps z up in the points and turns the object that shows them
+    let list = |points: &[[f64; 3]]| points.iter().flatten().map(|v| v.to_string()).collect::<Vec<_>>().join(",");
+    let head = "GlobalSettings: {\nProperties70: {\nP: \"UpAxis\", \"int\", \"Integer\", \"\",1\n}\n}\n";
+    let turned = fbx(&[(2,0,r#"P: "Lcl Rotation", "Lcl Rotation", "", "A",-90,0,0"#)]).replace(&list(&CUBE),&list(&CUBE.map(|[x,y,z]| [x,y,z*2.])));
+    let m = mesh("fbx",&format!("{head}{turned}"));
+    assert!(close(box_of(&m),[[-0.25,0.25],[-0.5,0.5],[-0.25,0.25]]),"{:?}",box_of(&m));
+}
+
+#[test]
+fn model_mirrored_part_looks_like_its_mirror_image() {
+    let points = [[0.,0.,0.],[3.,0.,0.],[3.,1.,0.],[0.,2.,0.],[0.,0.,1.],[3.,0.,1.],[3.,1.,1.],[0.,2.,1.]];
+    let mirrored = points.map(|[x,y,z]: [f64; 3]| [-x,y,z]);
+    let plain = mesh("obj",&obj(&mirrored,&SIDES,false));
+    let cube = CUBE.iter().flatten().map(|v| v.to_string()).collect::<Vec<_>>().join(",");
+    let own = points.iter().flatten().map(|v| v.to_string()).collect::<Vec<_>>().join(",");
+    let scaled = fbx(&[(2,0,r#"P: "Lcl Scaling", "Lcl Scaling", "", "A",-1,1,1"#)]).replace(&cube,&own);
+    assert!(same_picture(&mesh("fbx",&scaled),&plain));
+}
+
+#[test]
+fn model_hidden_parts_are_left_out() {
+    let far = r#"P: "Lcl Translation", "Lcl Translation", "", "A",5,0,0"#;
+    let hidden = r#"P: "Visibility", "Visibility", "", "A",0"#;
+    assert_eq!(mesh("fbx",&fbx(&[(2,0,""),(3,0,&format!("{far}\n{hidden}"))])).0.len(),12);
+    // with nothing else to show, it is shown
+    assert_eq!(mesh("fbx",&fbx(&[(2,0,hidden)])).0.len(),12);
+}
+
+#[test]
+fn model_stray_point_does_not_shrink_the_rest() {
+    let cube = obj(&CUBE,&SIDES,false);
+    for stray in ["v 9000 0 0\nv 9000 1 0\nv 9001 0 0\nf 9 10 11","v 9000 5000 0\nf 1 2 9","v nan 0 0\nf 1 2 9"] {
+        let m = mesh("obj",&format!("{cube}{stray}\n"));
+        assert!(close(box_of(&Mesh(m.0[..12].to_vec(), m.1)),[[-0.5,0.5]; 3]),"{stray}");
+    }
+    // two things of a scene are no stray points
+    let two = mesh("fbx",&fbx(&[(2,0,""),(3,0,r#"P: "Lcl Translation", "Lcl Translation", "", "A",99,0,0"#)]));
+    assert!(close(box_of(&two),[[-0.5,0.5],[-0.005,0.005],[-0.005,0.005]]));
+}
+
+#[test]
+fn model_repeated_parts_have_a_limit() {
+    let read = |nodes: &str, primitives: &str| Mesh::read(Path::new("x"),"gltf",format!(r#"{{"scenes":[{{"nodes":[0]}}],"nodes":[{nodes}],
+        "meshes":[{{"primitives":[{primitives}]}}],"accessors":[{{"bufferView":0,"componentType":5126,"type":"VEC3","count":3}}],
+        "bufferViews":[{{"buffer":0,"byteLength":36}}],"buffers":[{{"byteLength":36,"uri":"data:;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAA"}}]}}"#).as_bytes());
+    let one = r#"{"attributes":{"POSITION":0}}"#;
+    assert_eq!(read(r#"{"children":[1,2]},{"mesh":0},{"mesh":0}"#,one).unwrap().0.len(),2);
+    // the same child named three times, and more parts (of lines, which are not drawn) than any model has
+    assert!(read(r#"{"children":[1,1,1]},{"mesh":0},{"mesh":0}"#,one).is_err());
+    assert!(read(r#"{"mesh":0}"#,&format!("{one}{}",r#",{"mode":1}"#.repeat(super::mesh::PARTS))).is_err());
+}
+
+#[test]
+fn model_fbx_text_may_stand_in_one_line() {
+    // (this took minutes when every node looked for the end of its line)
+    assert_eq!(mesh("fbx",&format!("{}{}","a:{}".repeat(400_000),fbx(&[(2,0,"")]))).0.len(),12);
+}
+
+#[test]
+fn model_lists_share_one_limit() {
+    use super::room::Room;
+    let mut room = Room::of(100);
+    assert!(room.list::<u32>(20).is_ok() && room.list::<u32>(6).is_err() && room.list::<u32>(5).is_ok() && room.take(1).is_err());
+    assert!(Room::default().list::<u32>(usize::MAX/2).is_err());
+    // one cube fits, and any number of them after each other; not its lists all at once
+    let cube = |parts: &[(i64, i64, &str)], bytes| { let mut m = Mesh(Vec::new(), Room::of(bytes)); super::fbx::read(fbx(parts).as_bytes(), &mut m).map(|_| m.0.len()) };
+    assert_eq!(cube(&[(2,0,"")],768).unwrap(),12);
+    assert!(cube(&[(2,0,"")],767).is_err());
+    let many: Vec<_> = (2..100).map(|i| (i,0,"")).collect();
+    assert_eq!(cube(&many,98*384+384).unwrap(),98*12);
+}
+
+#[test]
+fn model_fbx_objects_count_and_not_their_names() {
+    let read = |text: &str| Mesh::read(Path::new("x"),"fbx",text.as_bytes()).map(|m| m.0.len());
+    let one = |more: &str| fbx(&[(2,0,"")]).replacen("Objects: {",&format!("Objects: {{{more}"),1);
+    assert_eq!(read(&one(&"Model: 9 {}\n".repeat(100))).unwrap(),12);
+    assert!(read(&one(&"Model: 9 {}\n".repeat(super::mesh::PARTS))).is_err());
+    // a thousand geometries of one name, each named by a thousand links
+    let links = "C: \"OO\",1,2\n".repeat(1000);
+    let same = one(&"Geometry: 1 {}\n".repeat(1000)).replacen("Connections: {",&format!("Connections: {{{links}"),1);
+    assert!(read(&same).is_err());
 }

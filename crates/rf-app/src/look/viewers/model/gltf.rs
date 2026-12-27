@@ -1,8 +1,9 @@
-//! Uncompressed triangle primitives. A sidecar buffer must be a sibling, never a URL.
+//! Uncompressed triangle primitives, each where its node stands in the scene. A sidecar buffer must be a sibling, never a URL.
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 use std::path::Path;
-use super::mesh::{Mesh, MAX, xyz, u32_at};
+use super::mesh::{Mesh, MAX, PARTS, xyz, u32_at};
+use super::place::Place;
 
 fn base64(s: &str) -> Result<Vec<u8>> {
     let mut out = Vec::new();
@@ -61,6 +62,59 @@ fn accessor<'a>(doc: &Value, data: &'a [u8], id: &Value, pos: bool) -> Result<(u
     Ok((size, b.chunks(stride).take(count)))
 }
 
+/// Where a node stands in its parent: a matrix, or a shift, a turn (a quaternion) and a scale.
+fn place(node: &Value) -> Result<Place> {
+    fn list<const N: usize>(v: &Value, or: [f64; N]) -> Result<[f64; N]> {
+        let Some(v) = v.as_array() else { return Ok(or) };
+        ensure!(v.len() == N);
+        let mut out = or;
+        for (to, v) in out.iter_mut().zip(v) { *to = v.as_f64().context("number")?; }
+        Ok(out)
+    }
+    if !node["matrix"].is_null() {
+        let m = list(&node["matrix"], [0.; 16])?;
+        return Ok(Place { m: std::array::from_fn(|r| [m[r], m[4+r], m[8+r]]), t: [m[12],m[13],m[14]] });
+    }
+    let [x,y,z,w] = list(&node["rotation"], [0.,0.,0.,1.])?;
+    let turn = Place { m: [
+        [1.-2.*(y*y+z*z), 2.*(x*y-z*w), 2.*(x*z+y*w)],
+        [2.*(x*y+z*w), 1.-2.*(x*x+z*z), 2.*(y*z-x*w)],
+        [2.*(x*z-y*w), 2.*(y*z+x*w), 1.-2.*(x*x+y*y)],
+    ], t: list(&node["translation"], [0.; 3])? };
+    Ok(turn.of(&Place::scale(list(&node["scale"], [1.; 3])?)))
+}
+
+/// The meshes of the scene and their places. A mesh can stand in many of them.
+fn scene(doc: &Value) -> Result<Vec<(usize, Place)>> {
+    let mut shown = Vec::new();
+    let none = Vec::new();
+    let nodes = doc["nodes"].as_array().unwrap_or(&none);
+    let mut open: Vec<(usize, Place)> = Vec::new();
+    let listed = &doc["scenes"][num(&doc["scene"]).unwrap_or(0)]["nodes"];
+    // A node has one parent at most, so each is met once; in a damaged file they can go round in a circle, or one can be named
+    // again and again. They count before they are put on the list, or the list itself could grow without an end.
+    let mut left = nodes.len();
+    let mut take = |list: &Value| -> Result<Vec<usize>> {
+        let list = list.as_array().unwrap_or(&none);
+        left = left.checked_sub(list.len()).context("a node inside itself")?;
+        list.iter().map(num).collect()
+    };
+    open.extend(take(listed)?.into_iter().map(|id| (id, Place::HERE)));
+    while let Some((id, parent)) = open.pop() {
+        let node = nodes.get(id).context("node")?;
+        if node["extensions"]["KHR_node_visibility"]["visible"] == false { continue; }
+        let here = parent.of(&place(node)?);
+        if !node["mesh"].is_null() { shown.push((num(&node["mesh"])?, here)); }
+        open.extend(take(&node["children"])?.into_iter().map(|id| (id, here)));
+    }
+    // a file of meshes only, without a scene
+    if shown.is_empty() {
+        let meshes = doc["meshes"].as_array().context("meshes")?.len();
+        shown.extend((0..meshes).map(|i| (i, Place::HERE)));
+    }
+    Ok(shown)
+}
+
 pub fn read(path: &Path, data: &[u8], mesh: &mut Mesh) -> Result<()> {
     let (json, bin) = if data.starts_with(b"glTF") {
         ensure!(u32_at(data,4)? == 2 && u32_at(data,16)? == 0x4e4f534a);
@@ -69,7 +123,8 @@ pub fn read(path: &Path, data: &[u8], mesh: &mut Mesh) -> Result<()> {
         ensure!(u32_at(data,end+4)? == 0x004e4942);
         (json, data.get(end+8..).context("bin")?)
     } else { (data, &[][..]) };
-    ensure!(json.len() <= 32<<20 && cost(json) <= 1<<30, "too much text");
+    ensure!(json.len() <= 32<<20);
+    mesh.1.take(cost(json))?;
     let doc: Value = serde_json::from_slice(json)?;
     let owned;
     let bytes = if let Some(uri) = doc["buffers"][0]["uri"].as_str() {
@@ -89,20 +144,28 @@ pub fn read(path: &Path, data: &[u8], mesh: &mut Mesh) -> Result<()> {
         };
         owned.as_slice()
     } else { bin };
-    let mut budget = 6*MAX;
-    for item in doc["meshes"].as_array().context("meshes")? {
-        for p in item["primitives"].as_array().context("primitives")? {
+    let (mut budget, mut parts) = (12*MAX, PARTS);
+    let room = mesh.1;
+    for (id, place) in scene(&doc)? {
+        for p in doc["meshes"][id]["primitives"].as_array().context("primitives")? {
+            parts = parts.checked_sub(1).context("too many parts")?;
             if p["mode"].as_u64().unwrap_or(4) != 4 { continue; }
             let (_, positions) = accessor(&doc, bytes, &p["attributes"]["POSITION"], true)?;
             budget = budget.checked_sub(positions.size_hint().0).context("vertices")?;
-            let points = positions.map(|b| xyz(b,0)).collect::<Result<Vec<_>>>()?;
-            let ids = if p["indices"].is_null() { (0..points.len()).collect::<Vec<_>>() } else {
+            // (the lists of the part before are gone)
+            mesh.1 = room;
+            let mut points = mesh.1.list(positions.size_hint().0)?;
+            for b in positions { points.push(place.point(xyz(b,0)?.map(f64::from)).map(|v| v as f32)); }
+            let mut ids: Vec<usize>;
+            if p["indices"].is_null() { ids = mesh.1.list(points.len())?; ids.extend(0..points.len()); } else {
                 let (size, indices) = accessor(&doc, bytes, &p["indices"], false)?;
-                indices.map(|b| match size {
+                budget = budget.checked_sub(indices.size_hint().0).context("indices")?;
+                ids = mesh.1.list(indices.size_hint().0)?;
+                ids.extend(indices.map(|b| match size {
                     1 => b[0] as usize, 2 => u16::from_le_bytes([b[0],b[1]]) as usize,
                     _ => u32::from_le_bytes([b[0],b[1],b[2],b[3]]) as usize,
-                }).collect()
-            };
+                }));
+            }
             for tri in ids.chunks_exact(3) { mesh.face(&points,tri)?; }
         }
     }
