@@ -166,7 +166,12 @@ pub fn read(path: &Path, data: &[u8], mesh: &mut Mesh) -> Result<()> {
     let mut load = |mesh: &mut Mesh, image: &Value| -> Option<usize> {
         let source = if let Some(uri) = image["uri"].as_str() {
             if uri.starts_with("data:") { Source::bytes(base64(uri.split_once(";base64,")?.1).ok()?) }
-            else { Source::File(folder.get_or_insert_with(|| Folder::of(path)).find(&plain(uri))?) }
+            else {
+                let name = plain(uri);
+                // where the model says, as two folders can have a picture of the same name; and if it is not there, by its name alone
+                let named = if name.contains('/') { inside(path,&name) } else { None };
+                Source::File(named.or_else(|| folder.get_or_insert_with(|| Folder::of(path)).find(&name))?)
+            }
         } else {
             let view = &doc["bufferViews"][image["bufferView"].as_u64()? as usize];
             if view["buffer"] != 0 { return None; }

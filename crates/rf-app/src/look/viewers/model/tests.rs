@@ -582,6 +582,40 @@ fn model_glb_picture_inside_the_file() {
 }
 
 #[test]
+fn model_gltf_pictures_come_from_folders_inside_its_own_only() {
+    let files = Files::new("gltf");
+    for folder in ["model/data","model/skins/old","model/skins/new"] { std::fs::create_dir_all(files.0.join(folder)).unwrap(); }
+    // six corners, and where they are in the picture (counted from the top)
+    let bin: Vec<u8> = [0f32,0.,0., 1.,0.,0., 1.,1.,0., 0.,0.,0., 1.,1.,0., 0.,1.,0., 0.,1., 1.,1., 1.,0., 0.,1., 1.,0., 0.,0.].iter().flat_map(|n| n.to_le_bytes()).collect();
+    files.put("model/data/wall.bin",&bin);
+    files.put("model/skins/old/wall.bmp","nothing");
+    files.put("model/skins/new/wall.bmp",fields());
+    files.put("model/textures/other.bmp",fields());
+    files.put("outside.bmp",fields());
+    let open = |uri: &str| {
+        files.put("model/wall.gltf",format!(r#"{{"buffers":[{{"byteLength":120,"uri":"data/wall.bin"}}],"bufferViews":[{{"buffer":0,"byteLength":72}},{{"buffer":0,"byteOffset":72,"byteLength":48}}],
+            "accessors":[{{"bufferView":0,"componentType":5126,"type":"VEC3","count":6}},{{"bufferView":1,"componentType":5126,"type":"VEC2","count":6}}],
+            "images":[{{"uri":"{uri}"}}],"textures":[{{"source":0}}],"materials":[{{"pbrMetallicRoughness":{{"baseColorTexture":{{"index":0}}}}}}],
+            "meshes":[{{"primitives":[{{"attributes":{{"POSITION":0,"TEXCOORD_0":1}},"material":0}}]}}]}}"#));
+        files.open("model/wall.gltf")
+    };
+    // (the last one is in another folder than the model says)
+    for uri in ["skins/new/wall.bmp","./skins/new/wall.bmp","skins%2Fnew/wall.bmp","textures/other.bmp","lost/other.bmp"] { assert!(has_the_fields(&open(uri)), "{uri}"); }
+    // the one of the same name is no picture
+    assert!(!has_the_fields(&open("skins/old/wall.bmp")));
+    #[cfg(windows)]
+    {
+        rf_win::junction::point(&files.0.join("model/link"),&files.0).unwrap();
+        assert!(files.0.join("model/link/outside.bmp").is_file());
+    }
+    let full = files.0.join("outside.bmp").display().to_string().replace('\\',"/");
+    for uri in ["../outside.bmp","skins/../../outside.bmp","%2e%2e/outside.bmp","..%5coutside.bmp",full.as_str(),"//localhost/outside.bmp","link/outside.bmp"] {
+        let m = open(uri);
+        assert!(m.sources.is_empty() && m.triangles.len() == 2, "{uri}");
+    }
+}
+
+#[test]
 fn model_round_is_smooth_and_an_edge_stays() {
     let flat = |t: &super::mesh::Triangle| {
         let [u, v] = [1,2].map(|i| -> [f32; 3] { std::array::from_fn(|k| t[i][k]-t[0][k]) });
