@@ -1582,6 +1582,9 @@ pub struct Settings {
     pub dialog_windows_jump: bool,
     /// With it on, they go there by themselves as they open, too. Off by default: only with the keys.
     pub dialog_windows_jump_at_start: bool,
+    /// With `dialog_windows_jump` on, the one used last also goes along when the user goes to another folder, tab or pane in rustyfiles.
+    /// Off by default: a window that is open somewhere changes its folder.
+    pub dialog_windows_follow: bool,
     /// Built-in programs turned off again (lower-case names, issue 3325): the ones in
     /// `rf_dialog::proto::BUILT_IN_WINDOWS_APPS` that keep Windows' dialog by default, but that this user asked to get the rustyfiles
     /// picker back anyway. Empty by default, so every built-in starts on Windows' dialog (`picker::windows_app_lines`).
@@ -3123,6 +3126,7 @@ impl Default for Settings {
             dialog_windows_apps: Vec::new(),
             dialog_windows_jump: false,
             dialog_windows_jump_at_start: false,
+            dialog_windows_follow: false,
             dialog_windows_off: Vec::new(),
             window: None,
             window_display: None,
