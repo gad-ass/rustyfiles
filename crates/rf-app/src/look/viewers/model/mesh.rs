@@ -25,7 +25,11 @@ impl Mesh {
             "abc" => super::ogawa::read(bytes,&mut mesh)?,
             "ply" => mesh.ply(std::str::from_utf8(bytes)?)?,
             "obj" => mesh.obj(std::str::from_utf8(bytes)?)?,
-            "stl" => mesh.stl(bytes)?,
+            "stl" => {
+                mesh.stl(bytes)?;
+                // The format does not say which way is up; for the printers and CAD programs that write it, it is z.
+                for p in mesh.0.iter_mut().flatten() { *p = [p[0], p[2], -p[1]]; }
+            }
             "gltf" | "glb" => gltf::read(path, bytes, &mut mesh)?,
             "fbx" => fbx::read(bytes, &mut mesh)?,
             "usd" | "usda" => mesh.usda(std::str::from_utf8(bytes)?)?,

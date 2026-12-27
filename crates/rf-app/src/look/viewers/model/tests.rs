@@ -125,6 +125,13 @@ fn model_gltf_text_has_a_limit() {
 }
 
 #[test]
+fn model_stl_stands_upright() {
+    // 1 wide along x, 2 high along z
+    let m = Mesh::read(Path::new("m"),"stl",b"solid a\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 0 2\nendsolid").unwrap();
+    assert_eq!(m.0[0].map(|p| p[1]),[-0.5,-0.5,0.5]);
+}
+
+#[test]
 fn model_usd_says_which_axis_is_up() {
     let read = |head: &str| Mesh::read(Path::new("m"),"usda",format!("#usda 1.0\n({head})\ndef Mesh \"m\" {{ point3f[] points = [(0,0,0),(1,0,0),(0,0,2)]\n\
         int[] faceVertexCounts = [3]\nint[] faceVertexIndices = [0,1,2] }}").as_bytes()).unwrap().0;
