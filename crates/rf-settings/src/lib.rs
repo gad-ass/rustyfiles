@@ -1577,6 +1577,9 @@ pub struct Settings {
     /// Programs (lower-case names, "myapp.exe") whose Open / Save windows stay Windows' own (issue 371). Added with the dialog's
     /// own button, removed in Settings › Advanced; mirrored to the file the dialog DLL reads (`rf_dialog::proto::windows_apps_path`).
     pub dialog_windows_apps: Vec<String>,
+    /// The quick jump's keys (Ctrl+G) take Windows' own Open / Save windows, which those programs and some others keep, to the folder
+    /// that is open in rustyfiles. Off by default: while such a window is in front its program does not get the keys.
+    pub dialog_windows_jump: bool,
     /// Built-in programs turned off again (lower-case names, issue 3325): the ones in
     /// `rf_dialog::proto::BUILT_IN_WINDOWS_APPS` that keep Windows' dialog by default, but that this user asked to get the rustyfiles
     /// picker back anyway. Empty by default, so every built-in starts on Windows' dialog (`picker::windows_app_lines`).
@@ -3116,6 +3119,7 @@ impl Default for Settings {
             dialog_folders: Default::default(),
             dialog_last_folders: Default::default(),
             dialog_windows_apps: Vec::new(),
+            dialog_windows_jump: false,
             dialog_windows_off: Vec::new(),
             window: None,
             window_display: None,

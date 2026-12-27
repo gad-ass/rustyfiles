@@ -9506,6 +9506,22 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         },
         cx,
     ));
+    // The windows that stay Windows' own. Not under the switch above: it needs nothing of rustyfiles' dialog
+    #[cfg(windows)]
+    {
+        let (keys, on) = (crate::keymap_editor::pretty(&crate::dialog_jump::keys(s)), s.dialog_windows_jump);
+        out.push(card(
+            p,
+            L::FolderInput,
+            t!("Windows'un Aç / Kaydet pencerelerinde de açık klasöre git"),
+            Some(
+                t!("rustyfiles penceresini kullanmayan programlarda da: Windows'un Aç ya da Kaydet penceresindeyken {keys} pencereyi rustyfiles'ta açık olan klasöre götürür. Dosya adı kalır. Klasörleri gizlenmiş Kaydet pencerelerinde, adres çubuğu olmayan eski pencerelerde ve yönetici olarak çalışan programlarda işe yaramaz.")
+                    .replace("{keys}", &keys)
+                    .as_str(),
+            ),
+            switch("dialog-windows-jump", p, on, move |_, cx| settings::update(cx, |s| s.dialog_windows_jump = !on)),
+        ));
+    }
     // the apps whose Open / Save windows stay Windows' own (added with the dialog's own button, issue 371), in a card of their own
     // that opens: one card per program made the page long (the reporter: "a sub-section ... to keep the menu clean"). A program can
     // be added here too: one whose dialog fails to come up can't be added from the dialog (issue 371: FreeCAD). A list, so not a
