@@ -245,11 +245,15 @@ pub struct GlassEffects {
     /// Tone of the underlying `Style::Blur` bar in `0.0..=1.0` (`1.0` = dark Acrylic, `0.0` = light Acrylic; default `0.0`).
     /// Canonicalized to `0.0` when `blur_under == 0.0` so `Presented` equality never triggers redundant redraws.
     pub blur_under_dark: f32,
+    /// A plain colour laid over the finished glass, `[r, g, b, a]` in `0.0..=1.0` (default all zero: none, bit-for-bit unchanged). A
+    /// panel whose glass moves has its fill drawn here, so the fill and the glass always have the same outline: drawn by the window
+    /// itself it was a frame ahead of the glass, a second, see-through edge outside it.
+    pub veil: [f32; 4],
 }
 
 impl Default for GlassEffects {
     fn default() -> Self {
-        Self { rim_edges: [1.0; 4], clip_rect: None, opacity: 1.0, acrylic: 0.0, blur_under: 0.0, blur_under_dark: 0.0 }
+        Self { rim_edges: [1.0; 4], clip_rect: None, opacity: 1.0, acrylic: 0.0, blur_under: 0.0, blur_under_dark: 0.0, veil: [0.0; 4] }
     }
 }
 
@@ -265,7 +269,8 @@ impl GlassEffects {
         } else {
             0.0
         };
-        Self { rim_edges, clip_rect, opacity, acrylic, blur_under, blur_under_dark }
+        let veil = if self.veil.iter().all(|v| v.is_finite()) && self.veil[3] > 0.0 { self.veil.map(|v| v.clamp(0.0, 1.0)) } else { [0.0; 4] };
+        Self { rim_edges, clip_rect, opacity, acrylic, blur_under, blur_under_dark, veil }
     }
 }
 

@@ -49,6 +49,7 @@ cbuffer CB : register(b0)
                      // z: blur-bar underlay blend in 0..1 (default 0.0)  w: blur-bar underlay tone (1.0 = dark, 0.0 = light)
     float4 uEar;     // notch ears, CSS px, shape-centred: x = ear size (0 = none), y = y of the visible top edge the ears hang from
                      // z: 1 / the farthest the rim may read the backdrop from, CSS px (0 = no limit, see HoldBack)
+    float4 uVeil;    // a plain colour over the finished glass: rgb, a (0 = none)
 };
 
 static const float IOR = 1.5;                                  // refraction index, constant in all three modes
@@ -615,6 +616,7 @@ float4 PSGlass(float4 pos : SV_Position) : SV_Target
         float shade = exp(-dz * dz) * shadeGain * aa * shadeDir * edgeRim;
         c = lerp(c, float3(1, 1, 1), alpha);
         c = lerp(c, float3(0, 0, 0), shade);
+        c = lerp(c, uVeil.rgb, uVeil.a);
         col = c;
     }
 

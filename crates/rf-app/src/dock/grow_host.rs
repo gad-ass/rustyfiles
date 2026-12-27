@@ -21,7 +21,7 @@
 //!   in its place, and the island's window (that island only) is raised above the panel's and put back above it whenever the panel's
 //!   activation has lifted it ([`keep_island_above`], from the panel's own 50 ms watch), so the logo stays where it is, is pressed
 //!   where it is, and the eye sees ONE glass growing. The panel's wash (the dark or light tint over its glass, which the island's own
-//!   glass does not have) comes in with the growth ([`ViewFrame::wash_alpha`]), so there is no step in the tone at either end. The island's window is never activated and its region stays its own rectangle: a click on the logo
+//!   glass does not have) comes in with the growth (`Grow::veil`: the glass draws it itself, see there), so there is no step in the tone at either end. The island's window is never activated and its region stays its own rectangle: a click on the logo
 //!   reaches the logo, whatever the panel's region is.
 //! * THE ISLAND'S ROW STAYS (`Stays::RowAndField`, the Start panel): the logo and the search field in its place, as the bottom row of
 //!   the grown glass. The field WIDENS with the glass, up to the row's right padding or to the pinned apps
@@ -99,13 +99,22 @@ use rf_win::dock::hit;
 use rf_win::dock::island;
 use rf_win::dock::layout::{self, Rect};
 use rf_win::dock::panel::{PanelId, Side};
-use rf_win::glass::GlassOptions;
+use rf_win::glass::{GlassEffects, GlassOptions};
 
 use super::backdrop::{self, IslandGlass};
 use super::grow_head::{self, Layout};
 use super::host::{self, Kind};
 use crate::glass_watch::DOCK_PANEL_REACH;
 use crate::settings::Settings;
+
+/// How far the window's region stays behind a glass on its way home, ms. The region is cut at once and without smoothing, the glass is on
+/// the screen a frame or two after it was sent: cut to the glass's newest shape, the region went through the older one still seen and
+/// left steps along its corners.
+const REGION_LAG_MS: u64 = 50;
+
+/// How far the panel's search field stays behind the growing glass, ms: the panel's window is on the screen a frame or two before the glass
+/// sent with it, and the widening field stood out of the glass's right edge. Under [`DEADLINE_SLACK_MS`], whose frame is the field's last.
+const FIELD_LAG_MS: u64 = 24;
 
 /// The corner radius the system gives a large panel (8 px at 100 %): the panel's glass ends with it.
 const PANEL_RADIUS: f32 = 8.0;
@@ -169,6 +178,10 @@ struct Grow {
     hwnd: isize,
     island: Rc<RefCell<IslandGlass>>,
     dark: bool,
+    /// The panel's fill over a running glass, r g b a ([`Grow::veil`]).
+    fill: [f32; 4],
+    /// The glass ran at the last look: one that comes back later has forgotten the veil and is told again.
+    glass_up: bool,
     /// The monitor's scale: the panel window's logical px.
     scale: f32,
     /// How far the grown glass reaches below the panel's own rectangle (the gap and the island's row), device px.
@@ -187,8 +200,8 @@ struct Grow {
     /// The panel's window has asked to be told of its first frame, and has drawn it (see [`Grow::stands_in`]).
     asked: bool,
     drawn: bool,
-    /// The last shape and radius queued for the window, and its area (to send the smaller glass before the smaller region).
-    sent: Option<(FRect, f32)>,
+    /// The last shape, radius and veil queued for the window (the area of the shape says whether the glass or the region goes first).
+    sent: Option<(FRect, f32, [f32; 4])>,
     arm: Option<Task<()>>,
     deadline: Option<Task<()>>,
     /// The panel window's rectangle (device px, screen coordinates): the grown rectangle, and while the standing glass changes its
@@ -239,6 +252,12 @@ fn later(cx: &App, job: impl FnOnce() + 'static) {
         .detach();
 }
 
+/// The panel's fill over a running glass, r g b a.
+fn fill_of(dark: bool) -> [f32; 4] {
+    let c = Rgba::from(crate::glass_watch::dock_panel_fill(dark, false));
+    [c.r, c.g, c.b, c.a]
+}
+
 fn screen_rect(r: FRect) -> Rect {
     Rect::new(r[0].floor() as i32, r[1].floor() as i32, (r[0] + r[2]).ceil() as i32, (r[1] + r[3]).ceil() as i32)
 }
@@ -254,6 +273,8 @@ struct Push {
     radius: f32,
     /// How far the glass's edge may read the backdrop from, CSS px ([`Grow::reach`]).
     reach: f32,
+    /// The panel's fill over the glass ([`Grow::veil`]).
+    veil: [f32; 4],
     /// The glass got bigger than the last one sent: the region goes first, so the system never clips a glass that has just grown; for
     /// a smaller one the glass goes first and the region follows.
     growing: bool,
@@ -267,7 +288,8 @@ impl Push {
             rf_win::glass::set_options(
                 self.hwnd,
                 GlassOptions { dark: self.dark, radius_px: Some(self.radius), cut_corners: true, shape: Some(self.shape), shadow: None, notch_ear: None },
-            )
+            );
+            rf_win::glass::set_effects(self.hwnd, GlassEffects { veil: self.veil, ..GlassEffects::default() });
         };
         if self.growing {
             hit::set_region(self.hwnd, &self.parts);
@@ -313,17 +335,28 @@ impl Grow {
         [f.rect[0] - self.window.left as f32, f.rect[1] - self.window.top as f32, f.rect[2], f.rect[3]]
     }
 
+    /// The panel's fill over the glass at a frame: it comes in with the growth, as the island's glass has none. The glass draws it in its
+    /// own outline. Drawn by the panel's window it was a frame or two ahead of the glass: a see-through second edge and corner outside
+    /// it, all the way up.
+    fn veil(&self, f: &Frame) -> [f32; 4] {
+        let [r, g, b, a] = self.fill;
+        [r, g, b, a * self.run.wash(f.u, true).alpha]
+    }
+
     /// The frame as a thing to send, or `None` when it is the one already sent.
-    fn plan_send(&mut self, f: &Frame) -> Option<Push> {
+    fn plan_send(&mut self, f: &Frame, now: u64) -> Option<Push> {
         let shape = self.in_window(f);
-        if self.sent == Some((shape, f.radius)) {
+        let veil = self.veil(f);
+        if self.sent == Some((shape, f.radius, veil)) {
             return None;
         }
         let area = |s: &FRect| s[2] * s[3];
-        let growing = self.sent.is_none_or(|(old, _)| area(&shape) >= area(&old));
-        self.sent = Some((shape, f.radius));
-        let parts = hit::parts(shape, f.radius, &[], self.window.width(), self.window.height());
-        Some(Push { hwnd: self.hwnd, dark: self.dark, parts, shape, radius: f.radius, reach: self.reach(f), growing })
+        let growing = self.sent.is_none_or(|(old, ..)| area(&shape) >= area(&old));
+        self.sent = Some((shape, f.radius, veil));
+        // (what the region is cut to: the glass, or on the way home the one that may still be seen)
+        let seen = if self.run.is_closing() { self.frame(now.saturating_sub(REGION_LAG_MS)) } else { *f };
+        let parts = hit::parts(self.in_window(&seen), seen.radius, &[], self.window.width(), self.window.height());
+        Some(Push { hwnd: self.hwnd, dark: self.dark, parts, shape, radius: f.radius, reach: self.reach(f), veil, growing })
     }
 }
 
@@ -456,6 +489,7 @@ pub fn prepare(p: Prep, cx: &mut App) -> Option<Rect> {
         g.content = content;
         g.head = head;
         g.dark = p.dark;
+        g.fill = fill_of(p.dark);
         g.sent = None;
         // A standing panel whose size changed: the glass goes there on a spring, in a window that holds it all the way (see `Resize`).
         // The same size asked again while it is under way (the island's layout looked at again) changes nothing.
@@ -506,6 +540,8 @@ pub fn prepare(p: Prep, cx: &mut App) -> Option<Rect> {
         hwnd: p.hwnd,
         island: p.island,
         dark: p.dark,
+        fill: fill_of(p.dark),
+        glass_up: false,
         scale: p.scale,
         extra,
         content,
@@ -571,7 +607,7 @@ pub fn before_show(cx: &mut App) -> Option<impl FnOnce() + use<>> {
     let g = grow_mut(cx)?;
     let hwnd = g.hwnd;
     let f = g.frame(now);
-    let send = g.plan_send(&f);
+    let send = g.plan_send(&f, now);
     Some(move || {
         grow::set_frameless(hwnd, true);
         if let Some(send) = send {
@@ -587,7 +623,7 @@ pub fn after_move(cx: &mut App) -> Option<impl FnOnce() + use<>> {
     let now = backdrop::now_ms();
     let g = grow_mut(cx)?;
     let f = g.frame(now);
-    let send = g.plan_send(&f)?;
+    let send = g.plan_send(&f, now)?;
     Some(move || send.run())
 }
 
@@ -728,7 +764,7 @@ fn settle(cx: &mut App) {
         Arrival::Home => false,
     };
     let f = g.frame(now);
-    let send = g.plan_send(&f);
+    let send = g.plan_send(&f, now);
     log::info!(
         "dock: grow end: {} finished after {} frames in {:?}, {} of them with the plain fill",
         if opening { "opening" } else { "closing" },
@@ -840,6 +876,7 @@ fn release(cx: &mut App) {
             grow::clear_region(hwnd);
             grow::set_frameless(hwnd, false);
             rf_win::glass::set_rim_reach(hwnd, None);
+            rf_win::glass::set_effects(hwnd, GlassEffects::default());
         }
     })
     .detach();
@@ -856,13 +893,13 @@ pub struct ViewFrame {
     /// The opacity of the panel's search field in the island's row: 0 while the island's own field is still the one seen, 1 from the
     /// moment the glass runs (the island's field is put away in the same frame, see [`island_fade`]).
     pub field_alpha: f32,
-    /// The glass's own progress, 0 (the island) to 1 (the grown panel): the field in the island's row widens by it
-    /// (`grow_head::Layout::field_width`).
+    /// The glass's own progress, 0 (the island) to 1 (the grown panel), as it is on the screen ([`FIELD_LAG_MS`]): the field in the
+    /// island's row widens by it (`grow_head::Layout::field_width`).
     pub grow: f32,
     /// The glass's rectangle and radius: what the plain fill is drawn in (over the glass, or alone when the glass is not there).
     pub wash: FRect,
     pub wash_radius: f32,
-    /// How opaque that fill is: it comes in with the growth (the island's own glass has none), see `Run::wash_alpha`.
+    /// How opaque that fill is: 0 over a running glass, which draws the panel's fill itself (`Grow::veil`).
     pub wash_alpha: f32,
     /// The fill is the PLAIN one (the glass is not there). Decided from the engine's own report at this frame (`Run::wash`), not from
     /// the view's belief, which is up to 50 ms late: see there for the dark first frame that came of it.
@@ -887,7 +924,15 @@ pub struct ViewFrame {
 /// is read from the engine here (a lookup in a table behind a lock, once for each frame drawn).
 pub fn view_frame(id: PanelId, window: &mut Window, cx: &mut App) -> Option<ViewFrame> {
     let now = backdrop::now_ms();
+    // (the tone can change while the panel is open)
+    let fill = fill_of(super::panel::palette(cx).mix < 0.5);
     let g = grow_mut(cx).filter(|g| g.id == id)?;
+    let glass_up = glass_running(g.hwnd);
+    if glass_up && !g.glass_up {
+        g.sent = None;
+    }
+    g.glass_up = glass_up;
+    g.fill = fill;
     let f = g.frame(now);
     let resizing = g.resize.is_some();
     let moving = g.run.moving(now) || resizing;
@@ -895,7 +940,7 @@ pub fn view_frame(id: PanelId, window: &mut Window, cx: &mut App) -> Option<View
         g.frames += 1;
     }
     let running = g.run.phase == Phase::Running;
-    let wash = g.run.wash(f.u, glass_running(g.hwnd));
+    let wash = g.run.wash(f.u, glass_up);
     if running && wash.plain {
         g.plain_frames += 1;
     }
@@ -935,10 +980,10 @@ pub fn view_frame(id: PanelId, window: &mut Window, cx: &mut App) -> Option<View
     let vf = ViewFrame {
         content: if running { f.content } else { 0.0 },
         field_alpha: if running { 1.0 } else { 0.0 },
-        grow: if running { f.u } else { 0.0 },
+        grow: if running { f.u.min(g.frame(now.saturating_sub(FIELD_LAG_MS)).u) } else { 0.0 },
         wash: logical(f.rect),
         wash_radius: f.radius / scale,
-        wash_alpha: wash.alpha,
+        wash_alpha: if wash.plain { wash.alpha } else { 0.0 },
         plain: wash.plain,
         extra_bottom: g.extra as f32 / scale,
         area: logical(area),
@@ -946,7 +991,7 @@ pub fn view_frame(id: PanelId, window: &mut Window, cx: &mut App) -> Option<View
         layout: g.head,
         moving,
     };
-    let send = g.plan_send(&f);
+    let send = g.plan_send(&f, now);
     if let Some(send) = send {
         later(cx, move || send.run());
     }
@@ -1073,6 +1118,8 @@ mod tests {
             hwnd: 0,
             island: Rc::new(RefCell::new(IslandGlass::new())),
             dark: true,
+            fill: [0.1, 0.1, 0.1, 0.8],
+            glass_up: false,
             scale: 1.0,
             extra: 56,
             content: panel,
@@ -1117,24 +1164,29 @@ mod tests {
     #[test]
     fn a_frame_is_sent_once_and_the_region_follows_the_glass() {
         let mut g = a_growth();
-        let first = g.plan_send(&g.frame(0)).expect("the first frame is sent");
+        let first = g.plan_send(&g.frame(0), 0).expect("the first frame is sent");
         assert!(first.growing);
         assert_eq!(first.shape, [0.0, 728.0, 330.0, 48.0], "the island's rectangle in the grown window");
         assert!(hit::takes_pointer(&first.parts, 100, 750) && !hit::takes_pointer(&first.parts, 100, 700), "only the island's rectangle");
-        assert!(g.plan_send(&g.frame(0)).is_none(), "the same frame again sends nothing");
+        assert!(g.plan_send(&g.frame(0), 0).is_none(), "the same frame again sends nothing");
         // running 110 ms of 220: bigger
-        let mid = g.plan_send(&g.frame(110)).expect("a bigger glass");
+        let mid = g.plan_send(&g.frame(110), 110).expect("a bigger glass");
         assert!(mid.growing && mid.shape[3] > 48.0 && mid.shape[3] < 776.0);
         assert!(hit::takes_pointer(&mid.parts, 100, 700));
         // closing again: smaller, so the glass goes first and the region after it
         g.run.begin_close(110);
-        let back = g.plan_send(&g.frame(150)).expect("a smaller glass");
+        let back = g.plan_send(&g.frame(150), 150).expect("a smaller glass");
         assert!(!back.growing && back.shape[3] < mid.shape[3]);
+        // the region holds the glass that may still be on the screen, not only the newest one
+        let row = |push: &super::Push| 776 - push.shape[3] as i32;
+        assert!(hit::takes_pointer(&back.parts, 100, row(&mid) + 1), "the glass of a moment ago is not cut");
+        let later = g.plan_send(&g.frame(230), 230).unwrap();
+        assert!(!hit::takes_pointer(&later.parts, 100, row(&mid) + 1), "and the region follows it down");
         // arrived at the panel: the whole window, no frame is sent twice
         let mut h = a_growth();
-        let last = h.plan_send(&h.frame(220)).unwrap();
+        let last = h.plan_send(&h.frame(220), 220).unwrap();
         assert_eq!(last.shape, [0.0, 0.0, 642.0, 776.0]);
-        assert!(h.plan_send(&h.frame(10_000)).is_none());
+        assert!(h.plan_send(&h.frame(10_000), 10_000).is_none());
         // while the glass is still starting (nothing runs) the frame is the island's, whatever the clock says
         let mut w = a_growth();
         w.run = Run::new(true);
@@ -1157,7 +1209,7 @@ mod tests {
         let way: Vec<f32> = (0..=10).map(|i| g.reach(&g.spec.at(i as f32 / 10.0))).collect();
         assert!(way.windows(2).all(|w| w[1] <= w[0]), "{way:?}");
         // what goes to the glass thread carries it
-        let last = g.plan_send(&g.frame(220)).unwrap();
+        let last = g.plan_send(&g.frame(220), 220).unwrap();
         assert!((last.reach - DOCK_PANEL_REACH).abs() < 0.01);
     }
 

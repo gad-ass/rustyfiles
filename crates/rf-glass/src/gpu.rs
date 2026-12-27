@@ -253,6 +253,8 @@ pub(super) struct Cb {
     pub effect: [f32; 4],
     /// Notch ears in CSS px, shape-centred: x = ear size, y = y of the visible top edge the ears hang from.
     pub ear: [f32; 4],
+    /// A plain colour over the finished glass: rgb, a (0 = none).
+    pub veil: [f32; 4],
 }
 
 /// One lens as the shader draws it. Device px relative to the glass.
@@ -900,6 +902,7 @@ impl Prepared {
         self.cb.rim_edge = effects.rim_edges;
         self.cb.clip = effects.clip_rect.unwrap_or([-1.0; 4]);
         self.cb.effect = [effects.opacity, effects.acrylic, effects.blur_under, effects.blur_under_dark];
+        self.cb.veil = effects.veil;
     }
 }
 
