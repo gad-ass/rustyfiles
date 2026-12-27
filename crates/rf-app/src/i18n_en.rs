@@ -314,6 +314,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Yalnızca indirilenler", "Only downloaded files"),
     ("Excel dosyaları", "Excel files"),
     ("Tüm Office dosyaları", "All Office files"),
+    ("HTML dosyalarını sayfa olarak göster", "Show HTML files as pages"),
+    ("Önizleme panelinde ve DirectLook'ta metin yerine, Windows'un bu dosyalar için kullandığı önizlemeyle. Dosya seçilince sayfa betik çalıştırabilir ve internetten içerik yükleyebilir.", "In the preview pane and DirectLook, with the preview Windows uses for these files instead of their text. As soon as a file is selected, its page can run scripts and load things from the internet."),
     ("İki dosya seçiliyken (ya da bölünmüş sekmenin her panelinde birer dosya) önizleme farklarını göstermeyi önerir", "With two files selected (or one in each pane of a split tab), the preview offers to show their differences"),
     ("2 dosya seçili", "2 files selected"),
     ("Karşılaştır", "Compare"),

@@ -5,7 +5,8 @@
 //! built-in HTML parser crashed on saved web pages). That is safe for extraction but shows
 //! source/plain text where a rendered page is expected. When a system preview handler is
 //! registered for `.html` / `.htm`, let it draw the rendered page using the same STA host
-//! already used by the preview pane and media players.
+//! already used by the preview pane and media players. Only with the setting `preview_html_page`
+//! (`viewer::viewers_for`): off, HTML stays with the document viewer.
 
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -32,21 +33,11 @@ impl Viewer for HtmlViewer {
 
     fn priority(&self) -> i32 {
         // ahead of the document viewer (-4), which would show HTML as plain text
-        -5
+        -3
     }
 
     fn can_handle(&self, f: &Probe) -> bool {
-        #[cfg(windows)]
-        {
-            f.is_file()
-                && matches!(f.ext.as_str(), "html" | "htm")
-                && rf_win::preview_host::handler_for(&f.path).is_some()
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = f;
-            false
-        }
+        f.is_file() && matches!(f.ext.as_str(), "html" | "htm") && rf_win::preview_host::handler_for(&f.path).is_some()
     }
 
     fn prepare(&mut self, f: &Probe, _cx: &mut App) -> Prepared {
@@ -83,7 +74,6 @@ impl Viewer for HtmlViewer {
             ((wy + ah) * scale) as i32,
         ];
 
-        #[cfg(windows)]
         if self.rect != Some(rect) {
             let first = self.rect.is_none();
             self.rect = Some(rect);
@@ -137,7 +127,15 @@ impl Viewer for HtmlViewer {
 
     fn cleanup(&mut self) {
         self.rect = None;
-        #[cfg(windows)]
-        rf_win::sta::run_preview(|_| rf_win::preview_host::hide());
+        // (only what this window shows: another preview window may have the page by now)
+        rf_win::preview_host::hide_for_owner(std::mem::take(&mut self.owner));
+    }
+}
+
+/// The window closed (Esc, Space) without `cleanup`: without this the handler kept the file open, and its `prevhost.exe` outlived
+/// the program by minutes.
+impl Drop for HtmlViewer {
+    fn drop(&mut self) {
+        self.cleanup();
     }
 }

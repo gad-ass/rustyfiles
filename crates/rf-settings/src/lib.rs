@@ -2176,6 +2176,10 @@ pub struct Settings {
     /// Office's own preview (which starts Word or Excel in the background, and takes seconds). A file downloaded from the internet
     /// is always read here, as Office refuses to show it.
     pub preview_office_reader: OfficeReader,
+    /// HTML files are shown as the page they make, in the preview pane and in DirectLook, by the preview handler Windows has for them
+    /// (issue 6544). Off: their text, as before. A page can load pictures from the web, and what else it may do is up to the handler,
+    /// so nobody gets this without asking for it.
+    pub preview_html_page: bool,
     /// Folder sizes also on network drives and shares (a discussion of 2026-11-30: off keeps the network quiet while local folders
     /// are measured). Only counts while `calculate_folder_sizes` is on.
     pub folder_sizes_on_network: bool,
@@ -3418,6 +3422,7 @@ impl Default for Settings {
             preview_prefetch_jpeg: false,
             preview_pdf_own: cfg!(target_os = "linux"),
             preview_office_reader: OfficeReader::Downloaded,
+            preview_html_page: false,
             folder_sizes_on_network: true,
             folder_sizes_everything: false,
             duplicates_min_mb: 1,
@@ -4776,6 +4781,12 @@ mod preview_pdf_tests {
         assert_eq!(unsaid.preview_pdf_own, cfg!(target_os = "linux"));
         let off: Settings = toml::from_str("preview_pdf_own = false").unwrap();
         assert!(!off.preview_pdf_own);
+    }
+
+    #[test]
+    fn an_html_file_is_shown_as_a_page_only_when_asked_for() {
+        assert!(!toml::from_str::<Settings>("").unwrap().preview_html_page, "nor in a file written before the setting");
+        assert!(toml::from_str::<Settings>("preview_html_page = true").unwrap().preview_html_page);
     }
 }
 
