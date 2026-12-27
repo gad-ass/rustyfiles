@@ -400,7 +400,7 @@ impl LookWindow {
             // (a size the user dragged to is recorded by the bounds observer, see `new`)
             let w = rf_win::look::win::work_area_of(self.hwnd);
             let work = Rect { x: w[0], y: w[1], w: w[2], h: w[3] };
-            let size = geometry::fit(prepared.preferred, work, prepared.fit_ratio);
+            let size = geometry::fit_above(prepared.preferred, prepared.below, work, prepared.fit_ratio);
             // The window as `set_rect` places it: its OUTER rectangle. GPUI's bounds are the client area (WM_MOVE / WM_SIZE), which
             // lacks the invisible resize border at the bottom, so its middle lay a few pixels above the window's: every picture moved
             // the window up by that much, until it reached the top edge and snapped to it (a Discord report, 1.0.5: "it glues to the
@@ -856,6 +856,8 @@ impl Render for LookWindow {
                     return;
                 }
                 match k {
+                    // (Escape first closes what a viewer opened over its content: all the layers of an EXR file)
+                    "escape" if v.viewer.on_key(k, m, window, cx) => cx.notify(),
                     "escape" | "space" => window.remove_window(),
                     "enter" => {
                         v.open_file();
@@ -868,6 +870,11 @@ impl Render for LookWindow {
                             cx.notify();
                         } else {
                             v.delete_shown(false, cx);
+                        }
+                    }
+                    "pageup" | "pagedown" => {
+                        if v.viewer.on_key(k, m, window, cx) {
+                            cx.notify();
                         }
                     }
                     "f11" => window.toggle_fullscreen(),

@@ -88,6 +88,8 @@ pub struct Prepared {
     pub preferred: (f32, f32),
     /// Çalışma alanının en çok bu oranı kadar büyür.
     pub fit_ratio: f32,
+    /// Height of what stands under the content (the layers of an EXR file): the window is higher by this, the content is not smaller.
+    pub below: f32,
     /// Başlık çubuğundaki metin (ör. "1920×1080: manzara.jpg").
     pub title: String,
     pub theme: Option<ThemeChoice>,
@@ -100,7 +102,7 @@ pub struct Prepared {
 
 impl Prepared {
     pub fn new(preferred: (f32, f32), title: impl Into<String>) -> Prepared {
-        Prepared { preferred, fit_ratio: 0.8, title: title.into(), theme: None, overlay_titlebar: false, resizable: true, drag_by_body: true }
+        Prepared { preferred, fit_ratio: 0.8, below: 0.0, title: title.into(), theme: None, overlay_titlebar: false, resizable: true, drag_by_body: true }
     }
 }
 
