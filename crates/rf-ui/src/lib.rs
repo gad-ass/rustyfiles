@@ -1,6 +1,7 @@
 //! Shared GPUI controls and layout for rustyfiles.
 
 mod assets;
+pub mod beside_text;
 pub mod dialog;
 pub mod glass;
 mod icons;

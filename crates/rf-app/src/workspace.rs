@@ -9474,9 +9474,10 @@ impl Workspace {
         let suggestions = if self.search_mode { self.render_search_history(p, cx) } else { self.render_suggestions(p, cx) };
         let field: AnyElement = if searching {
             // (Arabic or Persian typed here: Ctrl+A lit one letter, issue 2015; the rename boxes' way draws the whole selection)
-            crate::text_menu::input(&self.search).appearance(false).clear_button(crate::t!("Temizle")).into_any_element()
+            crate::text_menu::input(&self.search).appearance(false).level_text().clear_button(crate::t!("Temizle")).into_any_element()
         } else if self.editing_address {
-            crate::text_menu::input(&self.address).appearance(false).into_any_element()
+            // (level as the path's names are, or the address would jump down when a click turns it into a field)
+            crate::text_menu::input(&self.address).appearance(false).level_text().into_any_element()
         } else {
             self.render_breadcrumb(&loc, p, window, cx).into_any_element()
         };
@@ -10503,7 +10504,7 @@ impl Workspace {
                             .rounded(theme::RADIUS_SM)
                             .text_color(p.text_secondary)
                             .hover(|s| s.bg(p.hover).text_color(p.text))
-                            .child("…")
+                            .child(rf_ui::beside_text::name("…"))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
                                 this.navigate(h.clone(), window, cx);
@@ -10538,7 +10539,7 @@ impl Workspace {
                     .when(last, |d| d.font_weight(FontWeight::MEDIUM))
                     .when(!last, |d| d.text_color(p.text_secondary))
                     .hover(|s| s.bg(p.hover).text_color(p.text))
-                    .child(crate::rtl::display_text(&label))
+                    .child(rf_ui::beside_text::name(crate::rtl::display_text(&label)))
                     .when_some(target.path().map(Path::to_path_buf), |d, dir| {
                         let (cue_dir, accent) = (dir.clone(), p.accent);
                         let slot = crate::spring_load::Slot::Crumb(cx.entity().entity_id(), i);
@@ -10970,6 +10971,9 @@ impl Workspace {
         // a folder's name as the file list and the tree show it: "דוחות.old" stood here as "old.דוחות" (a drive's name keeps its
         // letter where the interface's direction puts it)
         let shown = if target3.path().is_some_and(|p| p.parent().is_some()) { crate::rtl::display_text(&label) } else { label.clone() };
+        // The row's pictures stand level with the name. Not beside a drive's name and its space, where they are in the middle of both
+        // lines, and not on the rail, which shows no names.
+        let level = extra.is_none() && !rail;
         h_flex()
             .id(id)
             // (a place the screen reader reads by its name, the open one selected)
@@ -11041,7 +11045,8 @@ impl Workspace {
                                 .text_color(p.text)
                                 .child(l.to_string()),
                         )
-                    }),
+                    })
+                    .map(|d| if level { rf_ui::beside_text::picture(d).into_any_element() } else { d.into_any_element() }),
             )
             .child({
                 let text = v_flex()
@@ -11076,7 +11081,8 @@ impl Workspace {
                             Icon::new(L::Pin)
                                 .size(px(pin_icon))
                                 .text_color(p.text_tertiary)
-                                .rotate(radians(-0.35)),
+                                .rotate(radians(-0.35))
+                                .map(|icon| if level { rf_ui::beside_text::picture(icon).into_any_element() } else { icon.into_any_element() }),
                         ),
                 )
             })
@@ -11098,7 +11104,7 @@ impl Workspace {
                             cx.stop_propagation();
                             this.eject_drive(letter, window, cx);
                         }))
-                        .child(Icon::new(L::Eject).size(icon::SM).text_color(p.text_tertiary)),
+                        .child(Icon::new(L::Eject).size(icon::SM).text_color(p.text_tertiary).map(|icon| if level { rf_ui::beside_text::picture(icon).into_any_element() } else { icon.into_any_element() })),
                 )
             })
             // Ctrl: in a new tab, as in Explorer, the folder tree and the bookmarks bar (issue 5400); a plain click too with the setting
@@ -11283,6 +11289,8 @@ impl Workspace {
             .when(!explorer || rail, |d| d.px_2())
             .gap(if explorer { px(4.) } else { px(8.) });
         let text = || div().flex_1().min_w_0().whitespace_nowrap().overflow_hidden().text_ellipsis();
+        // (an account's icon, level with its name as in the places' rows; the rail shows no names)
+        let beside = |icon: Icon| if rail { icon.into_any_element() } else { rf_ui::beside_text::picture(icon).text_size(px(size * scale)).into_any_element() };
         let loading = matches!(accounts, Accounts::Loading);
         let tip = match &accounts {
             Accounts::Failed => format!("{label} · {}", t!("Yeniden dene")),
@@ -11310,7 +11318,7 @@ impl Workspace {
                     .tooltip(move |_, cx| rf_ui::tooltip::text(add, cx))
                     .rounded(theme::RADIUS_SM).cursor_pointer().hover(|s| s.bg(p.hover))
                     .on_click(|_, w, cx| crate::hyperdrive::account::show(w, cx))
-                    .child(Icon::new(L::Plus).size(px(place_icon)).text_color(p.accent))
+                    .child(beside(Icon::new(L::Plus).size(px(place_icon)).text_color(p.accent)))
                     .when(!rail, |d| d.child(text().text_size(px(size * scale)).text_color(p.text).child(add))),
             );
         }
@@ -11349,7 +11357,7 @@ impl Workspace {
                                 this.focus_active(window, cx);
                             })))
                         .tooltip(move |_, cx| rf_ui::tooltip::text(tip.clone(), cx))
-                        .child(Icon::new(L::Cloud).size(px(icon_px)).text_color(p.accent))
+                        .child(beside(Icon::new(L::Cloud).size(px(icon_px)).text_color(p.accent)))
                         .when(!rail, |d| d.child(text().text_size(px(size * scale)).text_color(p.text).child(name.clone())));
                 if let Some(control) = crate::hyperdrive::mount::control(name) {
                     let tip = control.label(name);
@@ -11885,7 +11893,7 @@ impl Workspace {
                                 .items_center()
                                 .gap(if explorer_look { px(4.) } else { px(8.) })
                                 .opacity(0.55)
-                                .child(Icon::new(L::HardDrive).size(px(icon_px)).text_color(p.text_secondary))
+                                .child(rf_ui::beside_text::picture(Icon::new(L::HardDrive).size(px(icon_px)).text_color(p.text_secondary)))
                                 .child(div().flex_1().min_w_0().whitespace_nowrap().overflow_hidden().text_ellipsis().text_color(p.text_secondary).child(label)),
                         )
                         .child(button),
