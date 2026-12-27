@@ -2008,6 +2008,8 @@ pub const EN: &[(&str, &str)] = &[
     ("{keys}: önizle", "{keys}: preview"),
     ("Yanlış ya da eksik yazılan adları da bul", "Find names despite typos and missing letters"),
     ("“projrep” project-report.md dosyasını, “hanbook” handbook.pdf dosyasını bulur. Başlat menüsündeki aramada da geçerlidir. Yazılanı aynen içeren adlar her zaman üstte kalır; benzer adlar yalnızca boş kalan satırlara gelir.", "“projrep” finds project-report.md, “hanbook” finds handbook.pdf. The search in the Start menu does it too. Names that hold exactly what you typed always stay on top; similar ones only fill the rows left empty."),
+    ("Bu klasörde", "In this folder"),
+    ("QuickSearch'ü açar", "Opens QuickSearch"),
     ("Önemli güncelleme: rustyfiles {v}", "Important update: rustyfiles {v}"),
     ("Önemli düzeltmeler içeriyor. Şimdi yeniden başlatın.", "It brings important fixes. Restart now."),
     ("Ağ sürücüsü bağlantısını kes…", "Disconnect network drive…"),

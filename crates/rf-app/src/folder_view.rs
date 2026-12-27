@@ -1064,6 +1064,8 @@ pub enum FolderEvent {
     StartFilter(String),
     /// Typing in the list with "Typing in a folder" set to the search box: the first letters, for the box.
     StartSearch(String),
+    /// Letters typed in the list that go to QuickSearch (HyperSearch in this folder).
+    StartHyperSearch(String),
     /// The folder was read again and the sizes measured in it forgotten: the preview pane keeps one of its own.
     Refreshed,
 }
@@ -2043,6 +2045,27 @@ fn focus_in_selection(cursor: Option<usize>, selected: &HashSet<u32>, visible: &
     cursor.filter(chosen).or_else(|| (0..visible.len()).find(chosen))
 }
 
+#[cfg(test)]
+mod kept_selection_tests {
+    use super::KeptSelection;
+    use rf_core::{Entry, EntryKind};
+    use std::collections::HashSet;
+
+    #[test]
+    fn what_was_selected_before_a_search_comes_back_by_name() {
+        let list = |names: &[&str]| names.iter().map(|n| Entry::new(n, EntryKind::File, 0, 0, 0, 0)).collect::<Vec<_>>();
+        let kept = |names: &[&str], at: Option<&str>| KeptSelection { names: names.iter().map(|n| (*n).into()).collect(), cursor: at.map(Into::into), anchor: at.map(Into::into), waiting: None };
+        let entries = list(&["apple.txt", "b.txt", "c.txt", "d.txt"]);
+        // several, nothing at all, and only the keyboard on an item
+        assert_eq!(kept(&["b.txt", "d.txt"], Some("d.txt")).places(&entries, &[3, 2, 1, 0]), (HashSet::from([1, 3]), Some(0), Some(0)));
+        assert_eq!(kept(&[], None).places(&entries, &[0, 1, 2, 3]), (HashSet::new(), None, None));
+        assert_eq!(kept(&[], Some("c.txt")).places(&entries, &[0, 1, 2, 3]), (HashSet::new(), Some(2), Some(2)));
+        // the listing is another one by now: a new file before them, one of them deleted, one filtered out of the view
+        let entries = list(&["a new one.txt", "apple.txt", "b.txt", "c.txt"]);
+        assert_eq!(kept(&["b.txt", "c.txt", "d.txt"], Some("d.txt")).places(&entries, &[0, 1, 2]), (HashSet::from([2]), None, None));
+    }
+}
+
 /// Where a place in the old shown order stands in the new one: with its file when that file is still shown and at the same
 /// place when it is not. Issue 2130: a sort or a filter moved the selected file and left the keyboard at its old place. When
 /// that place was the last one Down had nowhere to go while Up still moved.
@@ -2059,6 +2082,25 @@ fn remapped_place(at: Option<(usize, Option<u32>)>, visible: &[u32]) -> Option<u
 fn restored_place(name: Option<&str>, old_index: Option<usize>, entries: &[Entry], visible: &[u32]) -> Option<usize> {
     name.and_then(|n| visible.iter().position(|&i| &*entries[i as usize].name == n))
         .or_else(|| old_index.filter(|_| !visible.is_empty()).map(|i| i.min(visible.len() - 1)))
+}
+
+/// What is selected in a folder and where its keyboard is, by name: the listing may be another one when it is put back
+/// ([`FolderView::select_again`]).
+#[derive(Default)]
+pub(crate) struct KeptSelection {
+    names: HashSet<Arc<str>>,
+    cursor: Option<Arc<str>>,
+    anchor: Option<Arc<str>>,
+    /// The folder was still being listed: what is selected once it is there.
+    waiting: Option<String>,
+}
+
+impl KeptSelection {
+    /// The selected entries, the cursor and the anchor in this listing.
+    fn places(&self, entries: &[Entry], visible: &[u32]) -> (HashSet<u32>, Option<usize>, Option<usize>) {
+        let selected = visible.iter().copied().filter(|&i| self.names.contains(&entries[i as usize].name)).collect();
+        (selected, restored_place(self.cursor.as_deref(), None, entries, visible), restored_place(self.anchor.as_deref(), None, entries, visible))
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -9797,6 +9839,17 @@ impl FolderView {
             (s.type_to_search, s.type_to_filter)
         };
         let in_shell = matches!(self.location(), Location::Shell { .. });
+        // ... or to QuickSearch, as Listary takes them in Explorer (discussion 1224). Not in an Open / Save window: what is opened
+        // from there would not go to the program that asked
+        let to_hyper = {
+            let s = cx.global::<crate::settings::Settings>();
+            s.type_to_hypersearch && s.quick_search
+        };
+        // (a list of search results is no folder to search first: typing there does what it did)
+        if to_hyper && !ch.is_empty() && !self.picking && !self.waits_to_rename() && matches!(self.location(), Location::Path(_)) {
+            cx.emit(FolderEvent::StartHyperSearch(ch.to_string()));
+            return true;
+        }
         if !ch.is_empty()
             && let Some(search) = typing_starts_search(to_search, to_filter, self.location().path().is_some(), in_shell, self.picking)
         {
@@ -10536,11 +10589,51 @@ impl FolderView {
         self.reselect_renamed = true;
     }
 
+    /// A new item is about to get its rename box: whatever were selected meanwhile would get it.
+    pub(crate) fn waits_to_rename(&self) -> bool {
+        self.rename_after_load || self.pending_rename
+    }
+
+    /// The items shown in this folder, for a search on another thread: the listing, and the places in it that are visible.
+    pub(crate) fn shown_entries(&self) -> (Arc<Vec<Entry>>, Vec<u32>) {
+        (self.entries.clone(), self.visible.clone())
+    }
+
     /// Selects `name` and scrolls to it: now when the folder is listed, or once it is.
     pub(crate) fn select_now(&mut self, name: String, cx: &mut Context<Self>) {
         self.set_reselect(name);
         if !self.loading {
             self.apply_reselect(cx);
+        }
+        cx.notify();
+    }
+
+    /// What is selected now, for [`Self::select_again`].
+    pub(crate) fn keep_selection(&self) -> KeptSelection {
+        let name = |i: u32| self.entries.get(i as usize).map(|e| e.name.clone());
+        let at = |vi: Option<usize>| vi.and_then(|vi| self.visible.get(vi)).and_then(|&i| name(i));
+        KeptSelection {
+            names: self.selected.iter().filter_map(|&i| name(i)).collect(),
+            cursor: at(self.cursor),
+            anchor: at(self.anchor),
+            waiting: self.reselect.clone(),
+        }
+    }
+
+    /// Puts back a selection that was kept: several items, or none, as it was.
+    pub(crate) fn select_again(&mut self, kept: &KeptSelection, cx: &mut Context<Self>) {
+        if let Some(name) = kept.waiting.clone() {
+            self.select_now(name, cx);
+            return;
+        }
+        // (what was selected in between may still wait for the listing)
+        self.reselect = None;
+        (self.selected, self.cursor, self.anchor) = kept.places(&self.entries, &self.visible);
+        self.focus_walk = false;
+        self.bump_selection();
+        // (the list may have been scrolled to something else meanwhile: the next key is for these, so they are seen)
+        if let Some(vi) = self.cursor.or_else(|| self.visible.iter().position(|i| self.selected.contains(i))) {
+            self.reveal_item(vi);
         }
         cx.notify();
     }
