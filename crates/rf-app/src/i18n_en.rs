@@ -1954,7 +1954,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Bilgisayarı yönet", "Manage"),
     ("rustyfiles'ı yeniden başlat", "Restart rustyfiles"),
     ("Açık klasör için komutlar", "Commands for the open folder"),
-    ("HyperSearch açıldığında önde olan klasör için: bir rustyfiles ya da Explorer penceresindeki klasör veya masaüstü. “mkdir ad” orada yeni klasör açar, “?” hepsini listeler. Aynı harflerle başlayan bir öğe varsa önce o gelir.", "For the folder in front when HyperSearch opens: a rustyfiles or an Explorer window's, or the desktop. “mkdir name” makes a folder there, “?” lists them all. An item that begins with the same letters comes first."),
+    ("HyperSearch açıldığında önde olan klasör için: bir rustyfiles ya da Explorer penceresindeki klasör veya masaüstü. QuickSearch'te, yazdığınız klasör için. “mkdir ad” orada yeni klasör açar, “?” hepsini listeler. Aynı harflerle başlayan bir öğe varsa önce o gelir.", "For the folder in front when HyperSearch opens: a rustyfiles or an Explorer window's, or the desktop. In QuickSearch, for the folder you type in. “mkdir name” makes a folder there, “?” lists them all. An item that begins with the same letters comes first."),
     ("Komutlar", "Commands"),
     ("Enter: çalıştır", "Enter: run"),
     ("Zaten var", "Already there"),
