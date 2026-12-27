@@ -5628,6 +5628,14 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         Some(t!("Önizleme PDF'leri DirectLook gibi kendisi çizer; kurulu PDF programının önizlemesi (araç çubuğu, araması) kullanılmaz")),
         sw("preview-pdf-own", p, s.preview_pdf_own, |s, v| s.preview_pdf_own = v),
     )));
+    #[cfg(windows)]
+    v.push((ag(AppearanceGroup::Preview), card(
+        p,
+        L::Globe,
+        t!("HTML dosyalarını sayfa olarak göster"),
+        Some(t!("Önizleme panelinde ve DirectLook'ta metin yerine, Windows'un bu dosyalar için kullandığı önizlemeyle. Dosya seçilince sayfa betik çalıştırabilir ve internetten içerik yükleyebilir.")),
+        sw("preview-html-page", p, s.preview_html_page, |s, v| s.preview_html_page = v),
+    )));
     // Window › Windows' own icons (design 1.2.4, M22): the three switches for Windows' own pictures meet here; they were on the
     // Sidebar, Toolbar and right-click menu pages. The File Explorer look has them anyway: there they are dimmed and say so (they
     // were left out, and people did not find them again)

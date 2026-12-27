@@ -302,6 +302,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Önizlemede iki dosyayı karşılaştır", "Compare two files in the preview"),
     ("PDF dosyalarını rustyfiles gösterir", "PDF files drawn by rustyfiles"),
     ("Önizleme PDF'leri DirectLook gibi kendisi çizer; kurulu PDF programının önizlemesi (araç çubuğu, araması) kullanılmaz", "The preview draws PDF files itself, as DirectLook does, instead of through the installed PDF program and its toolbar and search"),
+    ("HTML dosyalarını sayfa olarak göster", "Show HTML files as pages"),
+    ("Önizleme panelinde ve DirectLook'ta metin yerine, Windows'un bu dosyalar için kullandığı önizlemeyle. Dosya seçilince sayfa betik çalıştırabilir ve internetten içerik yükleyebilir.", "In the preview pane and DirectLook, with the preview Windows uses for these files instead of their text. As soon as a file is selected, its page can run scripts and load things from the internet."),
     ("İki dosya seçiliyken (ya da bölünmüş sekmenin her panelinde birer dosya) önizleme farklarını göstermeyi önerir", "With two files selected (or one in each pane of a split tab), the preview offers to show their differences"),
     ("2 dosya seçili", "2 files selected"),
     ("Karşılaştır", "Compare"),

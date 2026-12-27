@@ -152,6 +152,11 @@ fn own_pdf_for(on: bool, e: &Entry) -> bool {
     on && !e.is_dir() && !e.is_cloud_placeholder() && e.ext.eq_ignore_ascii_case("pdf")
 }
 
+/// Whether the pane shows this file as the page it makes (issue 6544), not as its text.
+fn html_page_for(on: bool, e: &Entry) -> bool {
+    on && (e.ext.eq_ignore_ascii_case("html") || e.ext.eq_ignore_ascii_case("htm"))
+}
+
 /// How long the previous picture may stand in for one that is still loading.
 const HOLD: std::time::Duration = std::time::Duration::from_millis(300);
 
@@ -1302,8 +1307,8 @@ impl Preview {
     /// everything we don't preview ourselves, when a handler is registered.
     fn wants_handler(&mut self, path: &Path, e: &Entry, cx: &mut Context<Self>) -> bool {
         // HTML is text-like, but the built-in text/code preview would show its source.
-        // Let a registered system preview handler render the page instead.
-        let html = matches!(e.ext.to_ascii_lowercase().as_str(), "html" | "htm");
+        // Let a registered system preview handler render the page instead, where the user turned that on.
+        let html = html_page_for(cx.global::<crate::settings::Settings>().preview_html_page, e);
         if e.is_dir() || e.is_cloud_placeholder() || matches!(icons::category(e), Category::Image)
             || (is_text_like(e) && !html)
         {
@@ -2004,11 +2009,13 @@ impl Preview {
         let video = matches!(cat, Category::Video);
         self.maybe_autoplay(&path, cat, playable, real.as_ref(), window, cx);
         let video_on = playable && video && !self.is_hidden() && self.player.as_ref().is_some_and(|pl| pl.path == path && pl.started);
+        // (an HTML file's text is read whatever is shown of it: it must not take the place of the page, issue 6544)
+        let has_text = !(handler && html_page_for(true, &e)) && self.text.as_ref().is_some_and(|(tp, _)| *tp == path);
         // Without the file details under it the picture takes the pane's whole height, as Explorer's preview pane does (asked on the
         // rustyfiles Discord: "full half of the screen view would make it work like Windows"); a text or an archive's list below
         // keeps the fixed sizes.
         let fill = !cx.global::<crate::settings::Settings>().preview_details
-            && !self.text.as_ref().is_some_and(|(tp, _)| *tp == path)
+            && !has_text
             && !self.extra.as_ref().is_some_and(|(xp, _)| *xp == path);
         // The picture's height at the right: dragged from the line under it (issue 1133); a document page starts taller than a picture.
         let picture_default = if handler || pdf.is_some() { rf_core::previewpane::PICTURE_HANDLER_DEFAULT_H } else { rf_core::previewpane::PICTURE_DEFAULT_H };
@@ -2097,7 +2104,7 @@ impl Preview {
                 .into_any_element()
         };
         // a text file whose text is shown: no big type icon above it, the text takes the room (issue 800)
-        let text_only = !playable && !icons::has_thumbnail(&e) && self.text.as_ref().is_some_and(|(tp, _)| *tp == path);
+        let text_only = !playable && !icons::has_thumbnail(&e) && has_text;
         // A horizontal line under the picture starts a drag that makes the picture taller or shorter (issue 1133). Where the picture
         // fills the pane (no file details) there is no line: it already takes the pane's whole height.
         let resizable_picture = !fill && !text_only;
@@ -2128,8 +2135,8 @@ impl Preview {
                     .child(crate::rtl::display_text(&e.name)),
             );
 
-        if let Some((tp, text)) = &self.text {
-            if *tp == path {
+        if let Some((_, text)) = &self.text {
+            if has_text {
                 col = col.child(
                     div()
                         .id("preview-text")
@@ -2475,6 +2482,14 @@ mod tests {
         assert!(!super::own_pdf_for(true, &entry("a.docx")));
         let cloud = rf_core::Entry { attrs: 0x0040_0000, ..entry("a.pdf") };
         assert!(cloud.is_cloud_placeholder() && !super::own_pdf_for(true, &cloud));
+    }
+
+    #[test]
+    fn an_html_file_is_a_page_only_with_the_setting() {
+        let entry = |name: &str| rf_core::Entry::new(name, rf_core::EntryKind::File, 4096, 0, 0, 0);
+        assert!(super::html_page_for(true, &entry("a.html")) && super::html_page_for(true, &entry("A.HTM")));
+        assert!(!super::html_page_for(false, &entry("a.html")));
+        assert!(!super::html_page_for(true, &entry("a.md")));
     }
 
     /// Issue 4163: the pane lists what the file list would show of the folder, folders first.
