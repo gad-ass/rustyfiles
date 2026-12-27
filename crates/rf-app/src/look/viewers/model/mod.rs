@@ -11,6 +11,7 @@ mod raster;
 mod ogawa;
 mod ply;
 mod cloud;
+mod splat;
 #[cfg(test)]
 mod tests;
 
@@ -23,6 +24,7 @@ use super::image::render_image_owned;
 use cloud::Cloud;
 use mesh::{Mesh, TooLarge};
 use raster::{Camera, Canvas, Quality};
+use splat::Splats;
 
 fn thumbnail(data: &[u8]) -> Option<Bgra> {
     if !data.starts_with(b"BLENDER") { return None; }
@@ -57,7 +59,12 @@ fn read_all(mut from: impl Read, size: u64, most: u64, closed: &AtomicBool) -> a
     }
 }
 
-enum Asset { Geometry(Mesh), Cloud(Cloud), Picture(Bgra) }
+enum Asset { Geometry(Mesh), Cloud(Cloud), Splats(Splats), Picture(Bgra) }
+
+/// Files that hold Gaussian splats.
+fn is_splat(ext: &str, head: &[u8]) -> bool {
+    match ext { "ply" => splat::is_splat(head), "splat" | "spz" => true, _ => false }
+}
 
 /// Files that hold points and nothing else. (A las can also be the log of a borehole, and a pcd a Photo CD.)
 fn is_cloud(ext: &str, head: &[u8]) -> bool {
@@ -83,6 +90,7 @@ fn read(path: &Path, ext: &str, closed: Arc<AtomicBool>) -> anyhow::Result<Asset
         return thumbnail(&bytes).map(Asset::Picture).ok_or_else(|| anyhow::anyhow!("TEST"));
     }
     // (of any size: only a part of a very large one is kept)
+    if is_splat(ext, input.fill_buf()?) { return Ok(Asset::Splats(Splats::open(path,ext,&closed)?)); }
     if is_cloud(ext, input.fill_buf()?) { return Ok(Asset::Cloud(Cloud::open(path,ext,&closed,None)?)); }
     anyhow::ensure!(size <= FILE, TooLarge);
     let bytes = read_all(input,size,FILE,&closed)?;
@@ -101,7 +109,7 @@ impl Viewer for ModelViewer {
         if f.ext == "obj" && !text || f.ext == "abc" && text { return false; }
         // (a list of atoms has the same ending as a list of points, and stays a text)
         // (a usd that is not text stays with F3D, `crate::f3d`)
-        f.is_file() && !f.head.starts_with(b"PXR-USDC") && (matches!(f.ext.as_str(),"obj"|"ply"|"stl"|"fbx"|"gltf"|"glb"|"usd"|"usda"|"abc"|"blend") || is_cloud(&f.ext,&f.head))
+        f.is_file() && !f.head.starts_with(b"PXR-USDC") && (matches!(f.ext.as_str(),"obj"|"ply"|"stl"|"fbx"|"gltf"|"glb"|"usd"|"usda"|"abc"|"blend") || is_splat(&f.ext,&f.head) || is_cloud(&f.ext,&f.head))
     }
     fn prepare(&mut self, f: &Probe, cx: &mut App) -> Prepared {
         let (path, ext) = (f.path.clone(), f.ext.clone());
@@ -133,6 +141,12 @@ impl Viewer for ModelViewer {
                                 v.finish(work, cx);
                             }
                         }
+                        Ok(Asset::Splats(splats)) => {
+                            v.status = if splats.shown() >= splats.all { format!("{} {}", splats.all, t!("splat")) }
+                                else { t!("{all} splatın {shown} tanesi gösteriliyor").replace("{all}",&splats.all.to_string()).replace("{shown}",&splats.shown().to_string()) };
+                            v.thing = Some(Thing::Splats(Arc::new(splats)));
+                            v.draw(cx);
+                        }
                         Ok(Asset::Picture(pic)) => {
                             crate::look::trace::mark("blend thumbnail");
                             v.status = t!("Kaydedilmiş önizleme").into();
@@ -144,11 +158,12 @@ impl Viewer for ModelViewer {
                     cx.notify();
                 });
             }).detach();
+            let ends = closed.clone();
             cx.on_release(move |v: &mut Model, cx| {
                 closed.store(true,Relaxed);
                 if let Some(image) = v.image.take() { cx.drop_image(image,None); }
             }).detach();
-            Model { status: t!("Yükleniyor…").into(), part: 1., ..Default::default() }
+            Model { status: t!("Yükleniyor…").into(), part: 1., closed: ends, ..Default::default() }
         }));
         let mut p = Prepared::new((860.,660.), super::file_name(&f.path));
         p.drag_by_body = false;
@@ -167,7 +182,7 @@ const STILL: Duration = Duration::from_millis(100);
 
 /// What is drawn.
 #[derive(Clone)]
-enum Thing { Mesh(Arc<Mesh>), Cloud(Arc<Cloud>) }
+enum Thing { Mesh(Arc<Mesh>), Cloud(Arc<Cloud>), Splats(Arc<Splats>) }
 
 /// How many points are drawn, and of how many.
 fn points(cloud: &Cloud) -> String {
@@ -194,6 +209,7 @@ struct Model {
     /// Waits until the model has stopped turning.
     still: Option<Task<()>>,
     quality: Quality,
+    closed: Arc<AtomicBool>,
     /// Its pictures came after the last drawing began.
     changed: bool,
     image: Option<Arc<RenderImage>>,
@@ -239,6 +255,7 @@ impl Model {
         // a picture that takes too long is made smaller while the model turns
         let part = if fine { 1. } else { self.part };
         let mut canvas = std::mem::take(&mut self.canvas);
+        let closed = self.closed.clone();
         let task = cx.background_spawn({
             async move {
                 let began = Instant::now();
@@ -246,6 +263,8 @@ impl Model {
                     Thing::Mesh(mesh) => raster::draw(&mesh,cam,(size.0 as f32*part) as usize,(size.1 as f32*part) as usize,fine,&quality,&mut canvas),
                     // (fewer points are quicker, fewer pixels hardly)
                     Thing::Cloud(cloud) => cloud.draw(cam,size.0,size.1,fine,&quality,(POINTS*part*part*part) as usize,&mut canvas),
+                    // (while it turns the most visible ones, on fewer pixels)
+                    Thing::Splats(splats) => splats.draw(cam,(size.0 as f32*part) as usize,(size.1 as f32*part) as usize,if fine { 1. } else { part*part*0.5 },&closed),
                 };
                 (render_image_owned(picture.image), picture.incomplete, canvas, began.elapsed())
             }

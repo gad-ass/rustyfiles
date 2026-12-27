@@ -224,6 +224,8 @@ pub const EN: &[(&str, &str)] = &[
     ("üçgen", "triangles"),
     ("nokta", "points"),
     ("{all} noktanın {shown} tanesi gösteriliyor", "Showing {shown} of {all} points"),
+    ("splat", "splats"),
+    ("{all} splatın {shown} tanesi gösteriliyor", "Showing {shown} of {all} splats"),
     ("Kaydedilmiş önizleme", "Saved preview"),
     ("Model önizleme için çok büyük", "The model is too large to preview"),
     ("Çok yoğun: modelin bir kısmı çizilmedi", "Very dense: part of the model is not drawn"),

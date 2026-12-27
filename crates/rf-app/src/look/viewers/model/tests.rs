@@ -861,3 +861,161 @@ fn model_cloud_keeps_no_more_than_it_may() {
     let c = cloud("many.xyz",&list).unwrap();
     assert!((60_000..=80_000).contains(&c.shown) && c.all == 401_100, "{} of {}",c.shown,c.all);
 }
+
+/// Three splats in a row, from left to right: a red ball, a green one that is flat and turned by 45 degrees, and a blue one half seen
+/// through. Each: place, size, turn (w first), colour.
+const ROW: [([f32; 3], [f32; 3], [f32; 4], [u8; 4]); 3] = [
+    ([-1.,0.,0.],[0.25,0.25,0.25],[1.,0.,0.,0.],[255,0,0,255]),
+    ([0.,0.,0.],[0.5,0.06,0.06],[0.923_88,0.,0.,0.382_683],[0,255,0,255]),
+    ([1.,0.,0.],[0.25,0.25,0.25],[1.,0.,0.,0.],[0,0,255,128]),
+];
+
+fn splats(name: &str, bytes: &[u8]) -> anyhow::Result<super::splat::Splats> {
+    let files = Files::new(&format!("splat-{name}"));
+    files.put(name,bytes);
+    let path = files.0.join(name);
+    super::splat::Splats::open(&path,path.extension().unwrap().to_str().unwrap(),&Default::default())
+}
+
+/// The usual files have y pointing down, so the green one, which rises there, falls on the screen; `up` is for SPZ, where it rises.
+fn is_the_row(s: &super::splat::Splats, up: bool) -> bool {
+    let d = s.draw(FRONT,600,600,1.,&Default::default()).image.data;
+    let colour = |x: i32, y: i32| { let p = &d[((300+y)*600+300+x) as usize*4..][..4]; [p[2],p[1],p[0]].map(|v| v > 180) };
+    let there = |x: i32, y: i32| d[((300+y)*600+300+x) as usize*4+3];
+    // where the red one and the blue one are
+    let mid = |k: usize| { let xs: Vec<i32> = (-300..300).filter(|&x| there(x,0) > 60 && d[(300*600+300+x) as usize*4+k] > 180).collect(); (xs[0]+xs[xs.len()-1])/2 };
+    let (red, blue) = (mid(2), mid(0));
+    let rise = if up { -1 } else { 1 };
+    s.all == 3 && red < -80 && (red+blue).abs() < 20 && colour(red,0) == [true,false,false] && colour(blue,0) == [false,false,true] && colour(0,0) == [false,true,false]
+        && there(red,0) > 225 && (90..170).contains(&there(blue,0)) && there(35,35*rise) > 200 && there(35,-35*rise) < 20
+}
+
+fn log_and_first(v: &[u8; 4]) -> [f32; 4] {
+    let first = |c: u8| (c as f32/255.-0.5)/0.282_094_8;
+    let solid = (v[3] as f32/255.).clamp(0.001,0.999);
+    [first(v[0]),first(v[1]),first(v[2]),(solid/(1.-solid)).ln()]
+}
+
+#[test]
+fn model_splats_are_read_from_every_kind_of_file() {
+    let mut ply = b"ply\nformat binary_little_endian 1.0\nelement vertex 3\n".to_vec();
+    for name in ["x","y","z","nx","ny","nz","f_dc_0","f_dc_1","f_dc_2","f_rest_0","opacity","scale_0","scale_1","scale_2","rot_0","rot_1","rot_2","rot_3"] { ply.extend(format!("property float {name}\n").bytes()); }
+    ply.extend(b"end_header\n");
+    let mut plain = Vec::new();
+    for (at, size, turn, colour) in &ROW {
+        let [r,g,b,solid] = log_and_first(colour);
+        for v in at.iter().chain(&[0.; 3]).chain(&[r,g,b,0.3,solid]).copied().chain(size.map(f32::ln)).chain(turn.map(|v| v*3.)) { ply.extend(v.to_le_bytes()); }
+        for v in at.iter().chain(size) { plain.extend(v.to_le_bytes()); }
+        plain.extend(colour);
+        plain.extend(turn.map(|v| (v*128.+128.).round().min(255.) as u8));
+    }
+    assert!(super::splat::is_splat(&ply) && !super::splat::is_splat(b"ply\nformat ascii 1.0\nelement vertex 1\nproperty float x\nproperty float y\nproperty float z\nend_header\n"));
+    assert!(is_the_row(&splats("a.ply",&ply).unwrap(),false));
+    assert!(is_the_row(&splats("a.splat",&plain).unwrap(),false));
+
+    // SuperSplat's
+    let mut packed = b"ply\nformat binary_little_endian 1.0\nelement chunk 1\n".to_vec();
+    for name in ["min_x","min_y","min_z","max_x","max_y","max_z","min_scale_x","min_scale_y","min_scale_z","max_scale_x","max_scale_y","max_scale_z"] { packed.extend(format!("property float {name}\n").bytes()); }
+    packed.extend(b"element vertex 3\nproperty uint packed_position\nproperty uint packed_rotation\nproperty uint packed_scale\nproperty uint packed_color\nend_header\n");
+    for v in [-1f32,-1.,-1.,1.,1.,1.,-4.,-4.,-4.,0.,0.,0.] { packed.extend(v.to_le_bytes()); }
+    let part = |v: f32, bits: u32| (v.clamp(0.,1.)*((1u32<<bits)-1) as f32).round() as u32;
+    for (at, size, turn, colour) in &ROW {
+        let three = |v: [f32; 3]| part(v[0],11)<<21|part(v[1],10)<<11|part(v[2],11);
+        // (w is the largest in all of them)
+        let small = |v: f32| part(v/std::f32::consts::SQRT_2+0.5,10);
+        for v in [three(at.map(|v| v/2.+0.5)),small(turn[1])<<20|small(turn[2])<<10|small(turn[3]),three(size.map(|v| v.ln()/4.+1.)),u32::from_be_bytes(*colour)] { packed.extend(v.to_le_bytes()); }
+    }
+    assert!(super::splat::is_splat(&packed));
+    assert!(is_the_row(&splats("packed.ply",&packed).unwrap(),false));
+
+    // SPZ: all places, then all alphas, colours, sizes and turns
+    let parts = |version: u32| -> [Vec<u8>; 5] {
+        let mut p: [Vec<u8>; 5] = Default::default();
+        for (at, size, turn, colour) in &ROW {
+            for v in at { p[0].extend(&((v*4096.) as i32).to_le_bytes()[..3]); }
+            p[1].push(colour[3]);
+            p[2].extend(log_and_first(colour)[..3].iter().map(|v| ((v*0.15+0.5)*255.).round() as u8));
+            p[3].extend(size.map(|v| ((v.ln()+10.)*16.).round() as u8));
+            if version == 2 { p[4].extend([1,2,3].map(|k| ((turn[k]+1.)*127.5).round() as u8)); } else {
+                let small = |v: f32| part(v.abs()*std::f32::consts::SQRT_2,9)|u32::from(v < 0.)<<9;
+                p[4].extend((3u32<<30|small(turn[1])<<20|small(turn[2])<<10|small(turn[3])).to_le_bytes());
+            }
+        }
+        p
+    };
+    let head = |version: u32, last: u8| -> Vec<u8> { [&b"NGSP"[..],&version.to_le_bytes(),&3u32.to_le_bytes(),&[0,12,0,last]].concat() };
+    for version in [2,3] {
+        use std::io::Write;
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(),flate2::Compression::fast());
+        gz.write_all(&[head(version,0),parts(version).concat()].concat()).unwrap();
+        assert!(is_the_row(&splats("a.spz",&gz.finish().unwrap()).unwrap(),true), "version {version}");
+    }
+    let own = parts(4);
+    let small = own.each_ref().map(|p| zstd::bulk::compress(p,1).unwrap());
+    let mut four = [head(4,5),32u32.to_le_bytes().to_vec(),vec![0; 12]].concat();
+    for (s, o) in small.iter().zip(&own) { four.extend((s.len() as u64).to_le_bytes()); four.extend((o.len() as u64).to_le_bytes()); }
+    four.extend(small.concat());
+    assert!(is_the_row(&splats("b.spz",&four).unwrap(),true));
+
+    // cut off, or with numbers that cannot be: what is whole is shown, and nothing ends the program
+    assert_eq!(splats("cut.splat",&plain[..70]).unwrap().shown(),2);
+    for (name, file) in [("c.ply",&ply),("c.splat",&plain),("p.ply",&packed),("c.spz",&four)] {
+        for at in (0..file.len()).step_by(7) {
+            let mut bad = file.clone();
+            bad[at] ^= 0xff;
+            if let Ok(s) = splats(name,&bad) { s.draw(FRONT,64,48,1.,&Default::default()); }
+            let _ = splats(name,&file[..at]);
+        }
+    }
+}
+
+#[test]
+fn model_splat_that_reaches_past_the_eye_covers_nothing() {
+    let mut file = Vec::new();
+    let mut put = |at: [f32; 3], size: [f32; 3], colour: [u8; 4]| { for v in at.iter().chain(&size) { file.extend(v.to_le_bytes()); } file.extend(colour); file.extend([255,128,128,128]); };
+    for i in 0..400 { put([(i%20) as f32*0.1-1.,(i/20) as f32*0.1-1.,0.],[0.08; 3],[255,0,0,255]); }
+    put([0.,0.,-1.5],[0.3,0.3,60.],[90,90,90,255]);
+    let d = splats("needle.splat",&file).unwrap().draw(FRONT,300,300,1.,&Default::default()).image.data;
+    let p = &d[(150*300+150)*4..][..4];
+    assert!(p[2] > 200 && p[1] < 40, "{p:?}");
+}
+
+#[test]
+fn model_splats_that_are_all_alike_keep_the_edge_of_the_scene_while_it_turns() {
+    let mut file = Vec::new();
+    for i in 0..6400 { for v in [(i%80) as f32*0.025-1.,(i/80) as f32*0.025-1.,0.,0.02,0.02,0.02] { file.extend(v.to_le_bytes()); } file.extend([255,255,255,255,255,128,128,128]); }
+    let s = splats("alike.splat",&file).unwrap();
+    let wide = |part| { let d = s.draw(FRONT,300,300,part,&Default::default()).image.data; let xs: Vec<usize> = (0..300).filter(|x| (0..300).any(|y| d[(y*300+x)*4+3] > 60)).collect(); xs[xs.len()-1]-xs[0] };
+    let (all, half) = (wide(1.), wide(0.5));
+    assert!(all > 100 && all-half < 5, "{half} of {all}");
+}
+
+#[test]
+fn model_splats_are_thinned_as_they_are_read_and_reading_stops() {
+    let open = std::sync::atomic::AtomicBool::new(false);
+    // records of three bytes with their number in them, more of them than are read at a time
+    let file: Vec<u8> = (0..100_000u32).flat_map(|i| i.to_le_bytes()[..3].to_vec()).collect();
+    for step in [1,2,7] {
+        let kept = super::splat::thinned(&file[..],3,100_000,step,&open).unwrap();
+        assert!(kept.chunks_exact(3).eq(file.chunks_exact(3).step_by(step)), "every {step}th");
+    }
+    assert!(super::splat::thinned(&file[..],3,100_001,2,&open).is_err(), "cut off");
+    open.store(true,std::sync::atomic::Ordering::Relaxed);
+    assert!(super::splat::thinned(&file[..],3,100_000,2,&open).is_err(), "closed");
+}
+
+#[test]
+fn model_splats_that_all_fill_the_window_have_a_limit() {
+    // each of them lies in every square of the picture, as hardly a splat of a real place does
+    let mut file = Vec::new();
+    for i in 0..4000 {
+        for v in [(i%10) as f32*0.1,(i/10%10) as f32*0.1,(i/100) as f32*0.02,3.,3.,0.001] { file.extend(v.to_le_bytes()); }
+        file.extend([200,100,50,12,255,128,128,128]);
+    }
+    let s = splats("wide.splat",&file).unwrap();
+    let drawn = s.draw(FRONT,600,600,1.,&Default::default());
+    assert!(drawn.incomplete && drawn.image.data[(300*600+300)*4+3] > 200);
+    assert!(!s.draw(FRONT,600,600,0.1,&Default::default()).incomplete);
+    // nobody looks any more
+    assert!(s.draw(FRONT,600,600,1.,&true.into()).image.data.iter().all(|&v| v == 0));
+}
