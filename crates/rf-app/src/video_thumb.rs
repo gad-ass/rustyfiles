@@ -30,7 +30,7 @@
 //! (`shell_picture`, issue 5483): a folder with such a type's files in it, a PDF Windows cannot draw. It is a helper of its own, so
 //! that a provider that crashes does not switch the video path off; after `GIVE_UP_AFTER` failures those keep their icons.
 //!
-//! PICTURES WINDOWS DOES NOT KNOW. A third helper makes the thumbnails of EXR, HDR, TGA and a few more (`picture`), for the same
+//! PICTURES WINDOWS DOES NOT KNOW. A third helper makes the thumbnails of EXR, HDR, TGA, DXF and a few more (`picture`), for the same
 //! reason: a damaged file ends only that process.
 //!
 //! BLACK FIRST PICTURES. Many clips start with a fade or a black frame, and a thumbnail of it is useless. When the first picture is
@@ -857,7 +857,7 @@ mod tests {
     fn the_picture_helper_takes_only_types_windows_does_not_know() {
         let dir = std::env::temp_dir().join(format!("rf-picture-helper-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("folder.exr")).unwrap();
-        assert!(is_for_picture(&dir.join("a.EXR")) && is_for_picture(&dir.join("a.tga")));
+        assert!(is_for_picture(&dir.join("a.EXR")) && is_for_picture(&dir.join("a.tga")) && is_for_picture(&dir.join("a.DXF")));
         assert!(!is_for_picture(&dir.join("a.png")) && !is_for_picture(&dir.join("a.mp4")) && !is_for_picture(&dir.join("folder.exr")));
         std::fs::remove_dir_all(&dir).unwrap();
     }

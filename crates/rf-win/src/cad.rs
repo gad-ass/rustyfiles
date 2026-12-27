@@ -26,8 +26,12 @@ mod glyphs;
 mod reader;
 mod words;
 
+use crate::thumbs::Bgra;
+
 /// The largest file opened for viewing. The file is read whole; its drawing takes about as much memory again.
 const FILE_MAX: u64 = 256 << 20;
+/// The largest file a thumbnail is made of: that runs for every row of a folder nobody clicked in.
+const THUMBNAIL_FILE_MAX: u64 = 64 << 20;
 
 /// A point of the drawing, y going up.
 type P = [f64; 2];
@@ -188,6 +192,17 @@ impl Drawing {
         let size = format!("{} × {} {}", number(self.size.0), number(self.size.1), self.unit);
         vec![(crate::tr::tr("Boyut").into(), size.trim_end().into()), (crate::tr::tr("Katmanlar").into(), self.layers.to_string())]
     }
+}
+
+/// The drawing of a DXF file for the list and the preview pane, its long side `size`; `None` when it cannot be read.
+pub fn thumbnail(path: &Path, size: u32) -> Option<Bgra> {
+    if std::fs::metadata(path).ok()?.len() > THUMBNAIL_FILE_MAX {
+        return None;
+    }
+    // (nobody to ask whether to go on: the helper that makes these is ended when it takes too long)
+    let drawing = Drawing::open(path, &|| false).ok()?;
+    let (w, h) = drawing.pixels(size.clamp(16, 4096));
+    drawing.draw([0.0, 0.0, 1.0, 1.0], 0, w, h, &|| false)
 }
 
 #[cfg(test)]

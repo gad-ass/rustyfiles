@@ -407,3 +407,21 @@ fn a_damaged_file_does_no_harm() {
         }
     }
 }
+
+/// Issue 1848. What cannot be drawn gives nothing, and the file keeps its icon.
+#[test]
+fn a_drawing_has_a_thumbnail_and_a_text_named_like_one_has_none() {
+    let dir = std::env::temp_dir().join(format!("rf-cad-thumb-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (plan, text, large) = (dir.join("Plan.DXF"), dir.join("notes.dxf"), dir.join("large.dxf"));
+    std::fs::write(&plan, sample()).unwrap();
+    let b = crate::thumbs::own_picture_here(&plan, 64).unwrap();
+    assert_eq!((b.width.max(b.height), b.data[3]), (64, 255));
+    std::fs::write(&text, "nothing drawn here").unwrap();
+    assert!(crate::thumbs::own_picture_here(&text, 64).is_none());
+    // (a drawing with nothing but empty space after it, past the limit)
+    std::fs::write(&large, sample()).unwrap();
+    std::fs::File::options().write(true).open(&large).unwrap().set_len(super::THUMBNAIL_FILE_MAX + 1).unwrap();
+    assert!(crate::thumbs::own_picture_here(&large, 64).is_none());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
