@@ -5269,6 +5269,54 @@ impl Workspace {
         }
     }
 
+    /// Begins the tour of QuickSearch (`quick_tour`) in the window used last.
+    pub(crate) fn start_tour(cx: &mut App) {
+        if let Some((window, ws)) = cx.try_global::<LastActiveWorkspace>().and_then(|g| g.0.clone()) {
+            crate::quick_tour::start(ws, window, cx);
+        }
+    }
+
+    fn tour_card(&self, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !crate::quick_tour::runs() {
+            return None;
+        }
+        let folder = |t: &Entity<FolderView>| t.read(cx).location().path().map(Path::to_path_buf);
+        // (both panes: the one without the keyboard may show it)
+        let tabs = self.tabs.iter().flat_map(|t| std::iter::once(&t.left).chain(t.right.as_ref())).filter_map(folder).collect::<Vec<_>>();
+        let front = folder(self.active_tab());
+        crate::quick_tour::card(cx.entity_id(), front.as_deref(), &tabs, p, cx)
+    }
+
+    /// Brings the tab forward that shows `root` or a folder in it.
+    pub(crate) fn front_tab_in(&mut self, root: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let shows = |v: &Entity<FolderView>| v.read(cx).location().path().is_some_and(|f| f.starts_with(root));
+        if let Some(ix) = self.tabs.iter().position(|t| shows(&t.left) || t.right.as_ref().is_some_and(shows)) {
+            self.activate(ix, window, cx);
+        }
+    }
+
+    /// Closes the tabs that show `root` or a folder in it; the last tab of the window goes Home instead.
+    pub(crate) fn close_tabs_in(&mut self, root: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        for ix in (0..self.tabs.len()).rev() {
+            let t = &self.tabs[ix];
+            let panes: Vec<_> = std::iter::once(&t.left).chain(t.right.as_ref()).cloned().collect();
+            let (there, elsewhere): (Vec<_>, Vec<_>) = panes.into_iter().partition(|v| v.read(cx).location().path().is_some_and(|f| f.starts_with(root)));
+            if there.is_empty() {
+                continue;
+            }
+            if !elsewhere.is_empty() {
+                // (half of the tab is the user's own: it stays)
+                for pane in there {
+                    pane.update(cx, |v, cx| v.navigate(Location::Home, cx));
+                }
+            } else if self.tabs.len() > 1 {
+                self.close_tab(ix, window, cx);
+            } else {
+                self.navigate(Location::Home, window, cx);
+            }
+        }
+    }
+
     fn close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         // The index comes from the tab strip as it was last drawn: a second quick click on a close button (or a middle click) can arrive
         // before the strip is drawn again, naming a tab that is already gone ("removal index (is 2) should be < len (is 2)", a panic in
@@ -16317,7 +16365,8 @@ impl Render for Workspace {
             .children(recent_list)
             .children(self.render_tab_dropdown(&p, cx))
             .children(self.palette.clone())
-            .children(self.quick_jump.clone());
+            .children(self.quick_jump.clone())
+            .children(self.tour_card(&p, cx));
         // The menus and drop-down lists drawn inside the window. With a dialog open they lie above it: they can be its own.
         let lists = [crate::fluent_menu::current(window, cx).map(IntoElement::into_any_element), crate::select_box::overlay(window, cx)];
         if dialogs.is_empty() {

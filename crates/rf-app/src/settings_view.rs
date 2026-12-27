@@ -7014,6 +7014,14 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 .collect()
         }),
     ));
+    // (offered while it is off too: the tour shows it without turning it on)
+    v.push(card(
+        p,
+        L::Lightbulb,
+        t!("QuickSearch'ü deneyin"),
+        Some(t!("Bir alıştırma klasörü açar ve adım adım gösterir: yazarak bulmak, oklarla seçmek, önizlemek. Dosyalarınıza dokunmaz; sonunda klasör silinir.")),
+        button("quick-tour-start", p, t!("Başlat"), |_, cx| crate::workspace::Workspace::start_tour(cx)),
+    ));
     v.push(section(p, t!("Seçim")));
     v.push(card(p, L::MousePointer, t!("Üzerine gelince seç"), None, sw("hover-sel", p, s.select_on_hover, |s, v| s.select_on_hover = v)));
     v.push(card(

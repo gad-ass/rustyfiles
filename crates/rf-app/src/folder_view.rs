@@ -9844,7 +9844,7 @@ impl FolderView {
         let to_hyper = {
             let s = cx.global::<crate::settings::Settings>();
             s.type_to_hypersearch && s.quick_search
-        };
+        } || crate::quick_tour::practising(self.location().path(), cx);
         // (a list of search results is no folder to search first: typing there does what it did)
         if to_hyper && !ch.is_empty() && !self.picking && !self.waits_to_rename() && matches!(self.location(), Location::Path(_)) {
             cx.emit(FolderEvent::StartHyperSearch(ch.to_string()));

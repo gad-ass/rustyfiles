@@ -22,6 +22,7 @@ use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 use serde::{Deserialize, Serialize};
 
 use crate::image_cache::ImageCache;
+use crate::quick_tour::Did;
 use crate::settings::{BackdropPref, Settings, WebSearch};
 use crate::t;
 use crate::theme::{self, Palette};
@@ -1490,8 +1491,9 @@ static FILE_RESULT_LIMIT: std::sync::atomic::AtomicUsize = std::sync::atomic::At
 /// `Settings::quick_search_typos`.
 static TYPOS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// (the tour shows it whatever the setting says)
 fn typos_wanted() -> bool {
-    TYPOS.load(std::sync::atomic::Ordering::Relaxed)
+    TYPOS.load(std::sync::atomic::Ordering::Relaxed) || crate::quick_tour::runs()
 }
 
 pub(crate) fn set_file_search_options(include_hidden: bool, result_limit: usize, typos: bool) {
@@ -1694,6 +1696,7 @@ pub(crate) fn window_open(cx: &App) -> bool {
 
 pub fn close(cx: &mut App) {
     if let Some(w) = host(cx).window.take() {
+        crate::quick_tour::tell(Did::SearchClosed, cx);
         let moved = w.update(cx, |this, window, cx| {
             let moved = this.moved_to(window, cx);
             window.remove_window();
@@ -1708,6 +1711,7 @@ pub fn close(cx: &mut App) {
 /// DirectLook closed its last preview: a search still open goes back to the topmost band it left for the preview (issue 4399), so
 /// the Dock or another topmost window does not cover it while it holds the keyboard.
 pub fn preview_closed(cx: &mut App) {
+    crate::quick_tour::tell(Did::PreviewClosed, cx);
     if let Some(w) = host(cx).window {
         let _ = w.update(cx, |this, _, _| {
             this.previewing = false;
@@ -2165,6 +2169,10 @@ impl QuickSearch {
         self.items = items;
         self.fresh = fresh;
         self.items_generation = generation;
+        if crate::quick_tour::runs() {
+            let (query, first) = (self.input.read(cx).value().to_string(), self.items.first().map(|i| i.title.clone()));
+            crate::quick_tour::tell(Did::Found { query, first }, cx);
+        }
         self.selected = kept.unwrap_or(0);
         if kept.is_none() {
             self.reveal = true;
@@ -2233,6 +2241,7 @@ impl QuickSearch {
             self.previewing = false;
             rf_win::look::win::set_topmost(self.hwnd, true);
             crate::look::ipc::send(crate::look::ipc::Msg::Close, false);
+            crate::quick_tour::tell(Did::PreviewClosed, cx);
         } else if !self.settled() {
             // (the rows of the last letter are not there yet, and their first may be an app: looked at again when they come)
             self.preview_wanted = !self.preview_wanted;
@@ -2257,7 +2266,7 @@ impl QuickSearch {
     /// The open preview goes to the row that is selected now, as it follows the selection in a folder.
     fn follow_preview(&self, cx: &App) {
         if self.previewing
-            && !cx.global::<Settings>().quick_search_preview_keys.is_empty()
+            && !crate::quick_tour::preview_keys(cx).is_empty()
             && let Some(Target::Path { path, .. }) = self.items.get(self.selected).map(|i| &i.target)
         {
             crate::look::ipc::send(crate::look::ipc::Msg::Follow(path.clone()), false);
@@ -2313,6 +2322,7 @@ impl QuickSearch {
                 rf_win::look::win::set_topmost(self.hwnd, false);
                 rf_win::look::win::allow_any_foreground();
                 self.previewing = true;
+                crate::quick_tour::tell(Did::PreviewOpened, cx);
                 crate::look::ipc::send(crate::look::ipc::Msg::Show(path.clone(), crate::look::ShowOpts::default()), true);
             }
             (Target::Path { path, dir: true }, How::Open) if item.section == Section::Here || self.corner => {
@@ -2320,7 +2330,8 @@ impl QuickSearch {
                 let (view, to) = (self.here.as_ref().map(|h| h.view.clone()), rf_core::Location::Path(path.clone()));
                 cx.defer(move |cx| {
                     if let Some(view) = view.and_then(|v| v.upgrade()) {
-                        let new_tab = cx.global::<Settings>().open_folders_in_new_tab;
+                        // (the tour's folder stays in its tab: that is where its next step is)
+                        let new_tab = cx.global::<Settings>().open_folders_in_new_tab && !crate::quick_tour::practising(to.path(), cx);
                         view.update(cx, |v, cx| if new_tab { cx.emit(crate::folder_view::FolderEvent::OpenInNewTab(to)) } else { v.navigate(to, cx) });
                     }
                 });
@@ -2932,7 +2943,7 @@ impl Render for QuickSearch {
         // (the small card says so: the folder keeps the item it had selected, which could be taken for what was found)
         let nothing = corner && n == 0 && !self.index_building && self.items_generation == self.generation && !query.trim().is_empty();
         let keys = cx.global::<Settings>().quick_search_keys.clone();
-        let preview_keys = cx.global::<Settings>().quick_search_preview_keys.clone();
+        let preview_keys = crate::quick_tour::preview_keys(cx);
         let held_key = last_key(&preview_keys).to_string();
         let preview_hint: SharedString = if preview_keys.is_empty() {
             t!("Shift+Enter: önizle").into()
@@ -3002,6 +3013,7 @@ impl Render for QuickSearch {
                         this.reveal = true;
                         this.follow_preview(cx);
                         this.show_in_folder(cx);
+                        crate::quick_tour::tell(Did::Moved, cx);
                         // the keyboard stays in the search box while it walks the list, so typing keeps working (issue 2287)
                         this.input.update(cx, |s, cx| s.focus(window, cx));
                         cx.stop_propagation();
@@ -3012,6 +3024,7 @@ impl Render for QuickSearch {
                         this.reveal = true;
                         this.follow_preview(cx);
                         this.show_in_folder(cx);
+                        crate::quick_tour::tell(Did::Moved, cx);
                         this.input.update(cx, |s, cx| s.focus(window, cx));
                         cx.stop_propagation();
                         cx.notify();
@@ -3022,6 +3035,7 @@ impl Render for QuickSearch {
                         this.reveal = true;
                         this.follow_preview(cx);
                         this.show_in_folder(cx);
+                        crate::quick_tour::tell(Did::Moved, cx);
                         cx.stop_propagation();
                         cx.notify();
                     }
