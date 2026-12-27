@@ -12,6 +12,7 @@ mod ogawa;
 mod ply;
 mod cloud;
 mod splat;
+mod volume;
 pub(crate) mod measure;
 #[cfg(test)]
 mod tests;
@@ -60,7 +61,35 @@ fn read_all(mut from: impl Read, size: u64, most: u64, closed: &AtomicBool) -> a
     }
 }
 
-enum Asset { Geometry(Mesh), Cloud(Cloud), Splats(Splats), Picture(Bgra) }
+enum Asset { Geometry(Mesh), Cloud(Cloud), Splats(Splats), Picture(Bgra), Volume(Sparse) }
+
+/// What an OpenVDB file shows, what the window says about it, and whether a better picture is still to come.
+struct Sparse { thing: Option<Thing>, status: String, quick: bool }
+
+/// An OpenVDB file. `quick`: of a large cloud only its shape, which is there at once.
+fn sparse(path: &Path, quality: &Quality, quick: bool, closed: &Arc<AtomicBool>) -> anyhow::Result<Sparse> {
+    // (as fine as the pictures of a model: both say how much detail is worth the memory)
+    let side = quality.texture.min(4096) as usize;
+    let limits = volume::Limits { cells: (side*side*12).clamp(2_000_000, 100_000_000), triangles: quality.triangles };
+    let v = volume::open(path, limits, quick, closed).map_err(|e| if e.is::<volume::vdb::TooLarge>() { TooLarge.into() } else { e })?;
+    let mut status = v.names.iter().take(6).map(|n| n.chars().take(40).collect::<String>()).collect::<Vec<_>>().join(", ");
+    if v.names.len() > 6 { status += ", …"; }
+    if v.active > 0 { status += &format!(" • {} × {} × {} • {}", v.size[0], v.size[1], v.size[2], t!("{n} aktif voksel").replace("{n}",&v.active.to_string())); }
+    if v.quick { status += " • "; status += t!("İlk görünüm: değerler okunuyor…"); }
+    else if v.reduced() > 1 { status += " • "; status += &t!("Çözünürlüğün 1/{n} kadarı gösteriliyor").replace("{n}",&v.reduced().to_string()); }
+    if v.straightened { status += " • "; status += t!("Kamera biçimli ızgara düz gösteriliyor"); }
+    if v.broken() { status += " • "; status += t!("Dosyanın bir kısmı okunamadı"); }
+    let (z_up, quick) = (v.z_up, v.quick);
+    let thing = match v.shown {
+        volume::Shown::Fog(fog) => Some(Thing::Fog(Arc::new(fog), status.clone().into())),
+        volume::Shown::Surface(volume::surface::Surface { mut triangles, mut normals, .. }) => {
+            if z_up { for p in triangles.iter_mut().chain(&mut normals).flatten() { *p = [p[0],p[2],-p[1]]; } }
+            Some(Thing::Mesh(Arc::new(Mesh::of(triangles, normals, closed.clone(), quality.triangles)?)))
+        }
+        volume::Shown::Nothing => { if v.active == 0 { status += " • "; status += t!("Burada gösterilebilecek bir şey yok"); } None }
+    };
+    Ok(Sparse { thing, status, quick })
+}
 
 /// Files that hold Gaussian splats.
 fn is_splat(ext: &str, head: &[u8]) -> bool {
@@ -72,8 +101,10 @@ fn is_cloud(ext: &str, head: &[u8]) -> bool {
     match ext { "ply" => cloud::is_cloud(head), "las" => head.starts_with(b"LASF"), "pcd" => head.windows(6).any(|w| w == b"FIELDS"), "xyz" | "pts" => cloud::is_list(head), _ => false }
 }
 
-fn read(path: &Path, ext: &str, closed: Arc<AtomicBool>, most: usize) -> anyhow::Result<Asset> {
+fn read(path: &Path, ext: &str, closed: Arc<AtomicBool>, quality: &Quality) -> anyhow::Result<Asset> {
     use std::io::{BufRead, BufReader};
+    // (of any size: it is read piece by piece)
+    if ext == "vdb" { return Ok(Asset::Volume(sparse(path,quality,true,&closed)?)); }
     let file = std::fs::File::open(path)?;
     let size = file.metadata()?.len();
     let mut input = BufReader::with_capacity(ply::HEAD,file);
@@ -95,7 +126,7 @@ fn read(path: &Path, ext: &str, closed: Arc<AtomicBool>, most: usize) -> anyhow:
     if is_cloud(ext, input.fill_buf()?) { return Ok(Asset::Cloud(Cloud::open(path,ext,&closed,None)?)); }
     anyhow::ensure!(size <= FILE, TooLarge);
     let bytes = read_all(input,size,FILE,&closed)?;
-    Ok(Asset::Geometry(Mesh::read(path,ext,&bytes,closed,most)?))
+    Ok(Asset::Geometry(Mesh::read(path,ext,&bytes,closed,quality.triangles)?))
 }
 
 #[derive(Default)]
@@ -110,7 +141,7 @@ impl Viewer for ModelViewer {
         if f.ext == "obj" && !text || f.ext == "abc" && text { return false; }
         // (a list of atoms has the same ending as a list of points, and stays a text)
         // (a usd that is not text stays with F3D, `crate::f3d`)
-        f.is_file() && !f.head.starts_with(b"PXR-USDC") && (matches!(f.ext.as_str(),"obj"|"ply"|"stl"|"fbx"|"gltf"|"glb"|"usd"|"usda"|"abc"|"blend") || is_splat(&f.ext,&f.head) || is_cloud(&f.ext,&f.head))
+        f.is_file() && !f.head.starts_with(b"PXR-USDC") && (matches!(f.ext.as_str(),"obj"|"ply"|"stl"|"fbx"|"gltf"|"glb"|"usd"|"usda"|"abc"|"blend") || f.ext == "vdb" && f.head.starts_with(b" BDV") || is_splat(&f.ext,&f.head) || is_cloud(&f.ext,&f.head))
     }
     fn prepare(&mut self, f: &Probe, cx: &mut App) -> Prepared {
         let (path, ext) = (f.path.clone(), f.ext.clone());
@@ -118,7 +149,7 @@ impl Viewer for ModelViewer {
         self.0 = Some(cx.new(|cx| {
             let closed = Arc::new(AtomicBool::new(false));
             let stop = closed.clone();
-            let work = cx.background_spawn({ let (path, ext) = (path.clone(), ext.clone()); async move { read(&path,&ext,stop,quality.triangles) } });
+            let work = cx.background_spawn({ let (path, ext) = (path.clone(), ext.clone()); async move { read(&path,&ext,stop,&quality) } });
             let stop = closed.clone();
             cx.spawn(async move |this: WeakEntity<Model>, cx| {
                 let result = work.await;
@@ -147,6 +178,19 @@ impl Viewer for ModelViewer {
                                 else { t!("{all} splatın {shown} tanesi gösteriliyor").replace("{all}",&splats.all.to_string()).replace("{shown}",&splats.shown().to_string()) };
                             v.thing = Some(Thing::Splats(Arc::new(splats)));
                             v.draw(cx);
+                        }
+                        Ok(Asset::Volume(Sparse { thing, status, quick })) => {
+                            v.status = status;
+                            v.thing = thing;
+                            v.draw(cx);
+                            if quick && let Some(Thing::Fog(shape,_)) = v.thing.clone() {
+                                let work = cx.background_spawn(async move { match sparse(&path,&quality,false,&stop) {
+                                    Ok(s) => s.thing,
+                                    // (the shape stays, and the window no longer promises more)
+                                    Err(_) => Some(Thing::Fog(shape, t!("Dosyanın bir kısmı okunamadı").into())),
+                                } });
+                                v.finish(work, cx);
+                            }
                         }
                         Ok(Asset::Picture(pic)) => {
                             crate::look::trace::mark("blend thumbnail");
@@ -183,7 +227,7 @@ const STILL: Duration = Duration::from_millis(100);
 
 /// What is drawn.
 #[derive(Clone)]
-enum Thing { Mesh(Arc<Mesh>), Cloud(Arc<Cloud>), Splats(Arc<Splats>) }
+enum Thing { Mesh(Arc<Mesh>), Cloud(Arc<Cloud>), Splats(Arc<Splats>), Fog(Arc<volume::fog::Fog>, SharedString) }
 
 /// How many points are drawn, and of how many.
 fn points(cloud: &Cloud) -> String {
@@ -231,7 +275,11 @@ impl Model {
         cx.spawn(async move |this, cx| {
             let Some(thing) = work.await else { return };
             let _ = this.update(cx, |v, cx| {
-                if let Thing::Cloud(cloud) = &thing { v.status = points(cloud); }
+                match &thing {
+                    Thing::Cloud(cloud) => v.status = points(cloud),
+                    Thing::Fog(_, status) => v.status = status.to_string(),
+                    _ => {}
+                }
                 v.thing = Some(thing);
                 v.changed = true;
                 v.dress(cx);
@@ -266,6 +314,13 @@ impl Model {
                     Thing::Cloud(cloud) => cloud.draw(cam,size.0,size.1,fine,&quality,(POINTS*part*part*part) as usize,&mut canvas),
                     // (while it turns the most visible ones, on fewer pixels)
                     Thing::Splats(splats) => splats.draw(cam,(size.0 as f32*part) as usize,(size.1 as f32*part) as usize,if fine { 1. } else { part*part*0.5 },&closed),
+                    // (smoke is soft: more pixels than these only take longer)
+                    Thing::Fog(fog,_) => {
+                        let part = if fine { (1_000_000./(size.0*size.1) as f32).sqrt().min(1.) } else { part*(400_000./(size.0*size.1) as f32).sqrt().min(1.) };
+                        let (w, h) = (((size.0 as f32*part) as usize).max(1), ((size.1 as f32*part) as usize).max(1));
+                        let data = fog.draw((cam.yaw,cam.pitch,cam.zoom),w,h,fine,if quality.samples > 1 { 400. } else { 200. },&closed);
+                        raster::Picture { image: Bgra { width: w as u32, height: h as u32, data }, incomplete: false }
+                    }
                 };
                 (render_image_owned(picture.image), picture.incomplete, canvas, began.elapsed())
             }

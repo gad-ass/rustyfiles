@@ -185,6 +185,12 @@ impl Mesh {
             "usd" | "usda" => mesh.usda(std::str::from_utf8(bytes)?)?,
             _ => bail!("format"),
         }
+        mesh.framed()
+    }
+
+    /// Brought to the size of 1 around what is looked at.
+    fn framed(mut self) -> Result<Self> {
+        let mesh = &mut self;
         // a broken corner costs its triangle, not the whole model
         for t in &mut mesh.triangles { if !t.iter().flatten().all(|v| v.abs() < 1e25) { *t = [[f32::NAN; 3]; 3]; } }
         let (centre, extent, looked_at) = frame(&mesh.triangles).context("size")?;
@@ -199,7 +205,13 @@ impl Mesh {
                 }
             }
         }
-        Ok(mesh)
+        Ok(self)
+    }
+
+    /// Triangles that are made here and not read, each with where it faces at its corners.
+    pub fn of(triangles: Vec<Triangle>, normals: Vec<[Point; 3]>, closed: Arc<AtomicBool>, most: usize) -> Result<Self> {
+        let normals = normals.into_iter().map(|n| n.map(pack)).collect();
+        Self { triangles, normals, closed, most, materials: vec![Material::default()], ..Self::default() }.framed()
     }
 
     fn obj(&mut self, path: &Path, text: &[u8]) -> Result<()> {

@@ -42,6 +42,8 @@ fn model_leaves_other_files_with_the_same_ending() {
     // the log of a borehole, a Photo CD
     assert!(ours("las",b"LASF\0\0") && !ours("las",b"~Version Information\nVERS. 2.0\n"));
     assert!(ours("pcd",b"# .PCD v.7\nVERSION .7\nFIELDS x y z\n") && !ours("pcd",&[0; 64]));
+    // the data of another program
+    assert!(ours("vdb",b" BDV\0\0\0\0") && !ours("vdb",b"virus names"));
 }
 
 #[test]
