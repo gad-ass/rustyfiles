@@ -20,6 +20,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, WPARAM};
+use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -27,8 +28,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RETURN, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, EVENT_SYSTEM_FOREGROUND, EnumChildWindows, GetClassNameW, GetDlgCtrlID, GetForegroundWindow, GetMessageW, GetParent,
-    IsWindow, IsWindowVisible, KillTimer, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, SendNotifyMessageW, SetTimer,
+    DispatchMessageW, EVENT_SYSTEM_FOREGROUND, EnumChildWindows, GetClassNameW, GUITHREADINFO, GetDlgCtrlID, GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetParent,
+    GetWindowThreadProcessId, IsChild, IsWindow, IsWindowVisible, KillTimer, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, SendNotifyMessageW, SetTimer,
     TranslateMessage, WINEVENT_OUTOFCONTEXT, WM_GETTEXT, WM_HOTKEY, WM_KEYDOWN, WM_NULL, WM_QUIT, WM_SETTEXT, WM_TIMER,
 };
 use windows::core::{BOOL, PCWSTR};
@@ -71,8 +72,7 @@ impl Place {
     fn of(dialog: HWND) -> Place {
         let children = children(dialog);
         let list = children.iter().find(|c| c.class == "SHELLDLL_DefView" && c.visible).map(|c| c.hwnd);
-        let bar = children.iter().find(|c| c.class == "ToolbarWindow32" && c.parent == "Breadcrumb Parent").and_then(|c| text(HWND(c.hwnd as *mut _)));
-        Place { list, bar: bar.unwrap_or_default() }
+        Place { list, bar: bar_of(&children) }
     }
 
     /// Whether the address bar says `folder` ("Address: C:\Work", the first word in Windows' language). `None`: it says a name, not a
@@ -88,12 +88,47 @@ impl Place {
     }
 }
 
+/// What the address bar says ("Address: C:\Work"); nothing when there is none, or no answer.
+fn bar_of(children: &[Child]) -> String {
+    children.iter().find(|c| c.class == "ToolbarWindow32" && c.parent == "Breadcrumb Parent").and_then(|c| text(HWND(c.hwnd as *mut _))).unwrap_or_default()
+}
+
 /// The text of another program's control; `None` when the program does not answer.
 fn text(h: HWND) -> Option<String> {
     let mut buf = vec![0u16; 2048];
     let mut n = 0usize;
     let ok = unsafe { SendMessageTimeoutW(h, WM_GETTEXT, WPARAM(buf.len()), LPARAM(buf.as_mut_ptr() as isize), SMTO_ABORTIFHUNG, 200, Some(&mut n)) }.0 != 0;
     ok.then(|| String::from_utf16_lossy(&buf[..n.min(buf.len())]))
+}
+
+/// The box for the file's name among the children of a dialog: 1148 in Open, 1001 in Save. A window that asks for a folder has 1152 there
+/// and is not meant. Pure.
+fn name_box(children: &[Child]) -> Option<isize> {
+    children.iter().find(|c| c.class == "Edit" && c.visible && matches!(c.id, 1148 | 1001)).map(|c| c.hwnd)
+}
+
+/// What stands in the box for the name and which folder is shown, as a number to compare: nothing here needs the texts themselves. `None`:
+/// no such box (yet), or no answer.
+fn mark_of(dialog: HWND) -> Option<u64> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let children = children(dialog);
+    let name = text(HWND(name_box(&children)? as *mut _))?;
+    // (`new` hashes alike in every process of this program: the helper compares it too)
+    let mut h = DefaultHasher::new();
+    (name, bar_of(&children)).hash(&mut h);
+    Some(h.finish())
+}
+
+/// Whether the keyboard is in another part of the window than the box for the name, where it is at first: somebody has clicked there.
+fn clicked_elsewhere(dialog: HWND) -> bool {
+    let mut gui = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+    let Some(name) = name_box(&children(dialog)).map(|n| HWND(n as *mut _)) else { return false };
+    // (none: the window is on its way to the front)
+    if unsafe { GetGUIThreadInfo(GetWindowThreadProcessId(dialog, None), &mut gui) }.is_err() || gui.hwndFocus.is_invalid() {
+        return false;
+    }
+    // (the box is the innermost of three windows, and the keyboard passes through the outer ones)
+    gui.hwndFocus != name && !unsafe { IsChild(gui.hwndFocus, name) }.as_bool()
 }
 
 fn children(dialog: HWND) -> Vec<Child> {
@@ -121,6 +156,14 @@ fn is_file_dialog(h: HWND) -> bool {
     is_dialog(h) && address_box(&children(h)).is_some() && !crate::cliphist::paste::target_is_higher_integrity(h.0 as isize)
 }
 
+/// Whether rustyfiles itself opened it (Settings ask for a file here and there, DirectLook saves a picture from a process of its own): it
+/// starts where it was told to.
+fn is_ours(h: isize) -> bool {
+    let theirs = crate::shellhost::mode::owner_of(h);
+    // (the path alone would miss this process where it was started through a linked folder)
+    theirs.own_process || theirs.path.zip(std::env::current_exe().ok()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(&b.to_string_lossy()))
+}
+
 // ---------------------------------------------------------------- the keys
 
 /// Whether `keys` can be held in a window where a name is typed: with Shift alone or with Alt (AltGr is Ctrl+Alt) they would be a letter
@@ -129,29 +172,197 @@ pub fn takes(keys: &str) -> bool {
     crate::hotkey::parse(keys).is_some_and(|(mods, _)| mods.0 & MOD_WIN.0 != 0 || (mods.0 & MOD_CONTROL.0 != 0 && mods.0 & MOD_ALT.0 == 0))
 }
 
-type Handler = Box<dyn Fn(isize) + Send>;
+type Handler = Box<dyn Fn(isize, Option<Opened>) + Send>;
 static ON_JUMP: Mutex<Option<Handler>> = Mutex::new(None);
 /// The dialog-like window that came to the front last (0: another kind of window), looked at again by the timer.
 static FRONT: AtomicIsize = AtomicIsize::new(0);
 
-/// Called with the Open / Save window the keys were pressed in, on the watch's thread.
-pub fn set_handler(f: impl Fn(isize) + Send + 'static) {
+/// Called with the Open / Save window to take to a folder, and with [`Opened`] when that is because it has just opened (not because the
+/// keys were pressed), on the watch's thread.
+pub fn set_handler(f: impl Fn(isize, Option<Opened>) + Send + 'static) {
     *ON_JUMP.lock().unwrap_or_else(|p| p.into_inner()) = Some(Box::new(f));
 }
 
-fn jump(dialog: isize) {
+fn jump(dialog: isize, opened: Option<Opened>) {
     if let Some(f) = ON_JUMP.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
-        f(dialog);
+        f(dialog, opened);
     }
+}
+
+/// How long a window may be seen in front and still go by itself. Later the user has read which folder it shows.
+const AT_START: Duration = Duration::from_secs(1);
+
+/// A window that has just opened. Nobody asked for it to go anywhere: only within [`AT_START`], and only as long as nobody has typed or
+/// clicked in it.
+#[derive(Debug, Clone, Copy)]
+pub struct Opened {
+    dialog: isize,
+    mark: u64,
+}
+
+impl Opened {
+    /// What is left of [`AT_START`].
+    pub fn left(&self) -> Duration {
+        seen().left(self.dialog, Instant::now())
+    }
+}
+
+/// What is left at `now` of the time that ends at `end`, both on Windows' own clock (`GetTickCount64`, the same in every process). Pure.
+fn left_until(end: u64, now: u64) -> Duration {
+    Duration::from_millis(end.saturating_sub(now)).min(AT_START)
+}
+
+/// The dialogs that were in front once: each is taken to the folder by itself one time only, not again when it comes back to the front
+/// (after a question of the program's, or the user went to copy a name).
+struct Seen(Vec<Dialog>);
+
+struct Dialog {
+    hwnd: isize,
+    /// How long it was seen in front, before this time, and since when it is this time.
+    ///
+    /// WHY not simply since it came to the front: Windows puts it in front 0.3 to 0.5 s before it is shown, and another window may lie over
+    /// it at first (its program is not the one the user is in).
+    before: Duration,
+    since: Option<Instant>,
+    /// [`mark_of`] when it was seen first: kept, so that what is typed between two tries counts.
+    mark: Option<u64>,
+    state: State,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum State {
+    Waits,
+    /// Being taken to the folder.
+    Goes,
+    Done,
+}
+
+impl Dialog {
+    /// Another window is in front: its time stands still.
+    fn behind(&mut self, now: Instant) {
+        if let Some(since) = self.since.take() {
+            self.before += now.saturating_duration_since(since);
+        }
+    }
+}
+
+/// (kept when the watch starts anew with other keys)
+static SEEN: Mutex<Seen> = Mutex::new(Seen(Vec::new()));
+
+impl Seen {
+    fn get(&mut self, h: isize) -> Option<&mut Dialog> {
+        self.0.iter_mut().find(|d| d.hwnd == h)
+    }
+
+    /// `h` came to the front (0: another kind of window); the time of the others stands still. The ones that are gone are forgotten: Windows
+    /// gives their handles out again.
+    fn front(&mut self, h: isize, now: Instant, there: impl Fn(isize) -> bool) {
+        self.0.retain(|d| there(d.hwnd));
+        for d in self.0.iter_mut().filter(|d| d.hwnd != h) {
+            d.behind(now);
+        }
+        if h != 0 && self.get(h).is_none() {
+            self.0.push(Dialog { hwnd: h, before: Duration::ZERO, since: None, mark: None, state: State::Waits });
+        }
+    }
+
+    /// `h`, in front, is on the screen now.
+    fn shown(&mut self, h: isize, now: Instant) {
+        if let Some(d) = self.get(h) {
+            d.since.get_or_insert(now);
+        }
+    }
+
+    fn behind(&mut self, h: isize, now: Instant) {
+        if let Some(d) = self.get(h) {
+            d.behind(now);
+        }
+    }
+
+    /// Whether what stands in `h` at first is still to be read ([`Dialog::mark`]).
+    fn unread(&mut self, h: isize) -> bool {
+        self.get(h).is_some_and(|d| d.mark.is_none() && d.state == State::Waits)
+    }
+
+    fn read(&mut self, h: isize, mark: u64) {
+        if let Some(d) = self.get(h) {
+            d.mark.get_or_insert(mark);
+        }
+    }
+
+    /// What `h` has left of [`AT_START`].
+    fn left(&mut self, h: isize, now: Instant) -> Duration {
+        self.get(h).map_or(Duration::ZERO, |d| AT_START.saturating_sub(d.before + d.since.map_or(Duration::ZERO, |s| now.saturating_duration_since(s))))
+    }
+
+    /// Whether there is nothing more to do about `h`.
+    fn over(&mut self, h: isize, now: Instant) -> bool {
+        self.left(h, now).is_zero() || self.get(h).is_none_or(|d| d.state == State::Done)
+    }
+
+    fn set(&mut self, h: isize, state: State) {
+        if let Some(d) = self.get(h) {
+            d.state = state;
+        }
+    }
+
+    /// Whether `h` is to be taken to the folder now, and what was in it at first; `mark`: what is in it now.
+    fn start(&mut self, h: isize, mark: u64) -> Option<u64> {
+        let d = self.get(h).filter(|d| d.state == State::Waits)?;
+        d.state = State::Goes;
+        Some(*d.mark.get_or_insert(mark))
+    }
+}
+
+fn seen() -> std::sync::MutexGuard<'static, Seen> {
+    SEEN.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// The Open / Save window in front may have just opened: then it goes by itself. True when there is nothing left to do about that.
+fn at_start(front: isize) -> bool {
+    if seen().over(front, Instant::now()) {
+        return true;
+    }
+    if is_ours(front) {
+        seen().set(front, State::Done);
+        return true;
+    }
+    // (none yet: its program is still busy with it, or it asks for a folder, and the time runs out)
+    let Some(mark) = mark_of(HWND(front as *mut _)) else { return false };
+    let start = seen().start(front, mark);
+    if let Some(mark) = start {
+        jump(front, Some(Opened { dialog: front, mark }));
+    }
+    // (looked at again: another window may come over it before it went)
+    false
 }
 
 unsafe extern "system" fn on_foreground(_: HWINEVENTHOOK, _: u32, h: HWND, _: i32, _: i32, _: u32, _: u32) {
     came_to_front(h);
 }
 
+/// Reads what stands in `dialog`, on the screen now, unless that was done before. For one that is not taken to the folder yet: what is
+/// typed in it from here on counts.
+fn read_first(dialog: isize) {
+    let window = HWND(dialog as *mut _);
+    if unsafe { IsWindowVisible(window) }.as_bool() && seen().unread(dialog) {
+        // (asks its program, so not under the lock)
+        if let Some(mark) = mark_of(window) {
+            seen().read(dialog, mark);
+        }
+    }
+}
+
 fn came_to_front(h: HWND) {
     let dialog = is_dialog(h);
-    FRONT.store(if dialog { h.0 as isize } else { 0 }, Ordering::Release);
+    let front = if dialog { h.0 as isize } else { 0 };
+    let last = FRONT.load(Ordering::Acquire);
+    if last != 0 && last != front {
+        // (another window came over it before the timer had looked at it)
+        read_first(last);
+    }
+    seen().front(front, Instant::now(), |h| unsafe { IsWindow(Some(HWND(h as *mut _))) }.as_bool());
+    FRONT.store(front, Ordering::Release);
     // (its parts are made after it comes to the front: the timer looks for them)
     unsafe {
         let _ = PostThreadMessageW(GetCurrentThreadId(), WM_LOOK, WPARAM(0), LPARAM(0));
@@ -185,7 +396,10 @@ impl Watch {
                 if hook.is_invalid() || tx.send(unsafe { GetCurrentThreadId() }).is_err() {
                     return;
                 }
-                came_to_front(unsafe { GetForegroundWindow() });
+                let front = unsafe { GetForegroundWindow() };
+                came_to_front(front);
+                // (open before the watch: it has not just opened)
+                seen().set(front.0 as isize, State::Done);
                 run(mods, vk);
                 unsafe {
                     let _ = UnhookWinEvent(hook);
@@ -198,7 +412,7 @@ impl Watch {
 }
 
 fn run(mods: HOT_KEY_MODIFIERS, vk: u32) {
-    let (mut held, mut timer, mut looks, mut told) = (false, 0usize, 0u32, false);
+    let (mut held, mut taken, mut told, mut timer, mut looks) = (false, false, false, 0usize, 0u32);
     let mut msg = MSG::default();
     while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
         let front = FRONT.load(Ordering::Acquire);
@@ -208,6 +422,7 @@ fn run(mods: HOT_KEY_MODIFIERS, vk: u32) {
                     let _ = UnregisterHotKey(None, ID);
                     held = false;
                 }
+                taken = false;
                 looks = 0;
                 if timer != 0 {
                     let _ = KillTimer(None, timer);
@@ -217,29 +432,48 @@ fn run(mods: HOT_KEY_MODIFIERS, vk: u32) {
                     timer = SetTimer(None, 0, LOOK_MS, None);
                 }
             },
+            // (in front, and not on the screen yet: its time has not begun, and is not missed)
+            WM_TIMER if msg.wParam.0 == timer && front != 0 && unsafe { IsWindow(Some(HWND(front as *mut _))).as_bool() && !IsWindowVisible(HWND(front as *mut _)).as_bool() } => {}
+            // Behind another window, whatever the watch was told: its time stands still, and it is looked at until it is in front.
+            // WHY: Windows tells that a new window came to the front also when it kept it behind the one the user is in, and tells nothing
+            // when the user then goes to it. The first window after a start stayed where it was: its second ran out behind another one.
+            WM_TIMER if msg.wParam.0 == timer && front != 0 && !is_in_front(front) => {
+                seen().behind(front, Instant::now());
+                read_first(front);
+                // (more seldom when it is no Open / Save window)
+                looks += u32::from(seen().unread(front));
+                if looks == LOOKS {
+                    unsafe {
+                        let _ = KillTimer(None, timer);
+                        timer = SetTimer(None, 0, LATER_MS, None);
+                    }
+                }
+            }
             WM_TIMER if msg.wParam.0 == timer => unsafe {
+                // (also while its files are still missing: the user sees it, and may be about to type)
+                seen().shown(front, Instant::now());
                 looks += 1;
-                // (in front for Windows too: it tells the watch about a new window also when it kept it behind the one the user is in, and
-                // the keys would be taken from that one. It tells nothing when the user then goes to the new window: looked at until then)
-                let found = front != 0 && !held && is_in_front(front) && is_file_dialog(HWND(front as *mut _));
-                if found {
+                let found = front != 0 && is_file_dialog(HWND(front as *mut _));
+                if found && !held && !taken {
                     // (another program may hold the keys: then they stay its own)
                     held = RegisterHotKey(None, ID, mods | MOD_NOREPEAT, vk).is_ok();
-                    if !held && !told {
+                    taken = !held;
+                    if taken && !told {
                         told = true;
                         log::warn!("Windows' Open / Save windows: another program holds the keys");
                     }
                 }
-                if found || front == 0 || looks == LOOKS {
+                let finished = front == 0 || (found && at_start(front));
+                if finished || looks == LOOKS {
                     let _ = KillTimer(None, timer);
-                    timer = if found || front == 0 { 0 } else { SetTimer(None, 0, LATER_MS, None) };
+                    timer = if finished { 0 } else { SetTimer(None, 0, LATER_MS, None) };
                 }
             },
             WM_HOTKEY if front != 0 => {
                 // (0: windows are changing places. Another window, and nobody told the watch: one of a program that runs as administrator may
                 // not be told. The keys are its own from here on)
                 let now = unsafe { GetForegroundWindow() };
-                if now.is_invalid() || now.0 as isize == front { jump(front) } else { came_to_front(now) }
+                if now.is_invalid() || now.0 as isize == front { jump(front, None) } else { came_to_front(now) }
             }
             _ => unsafe {
                 let _ = TranslateMessage(&msg);
@@ -308,10 +542,12 @@ pub enum Went {
     KeysDown,
     /// A folder the address bar would not take as it is ([`fits`]).
     Unfit,
+    /// It had just opened, and somebody has typed or clicked in it, or [`AT_START`] is over.
+    TooLate,
 }
 
 impl Went {
-    const ALL: [Went; 8] = [Went::There, Went::Asked, Went::NoAddressBar, Went::Typing, Went::Busy, Went::Silent, Went::KeysDown, Went::Unfit];
+    const ALL: [Went; 9] = [Went::There, Went::Asked, Went::NoAddressBar, Went::Typing, Went::Busy, Went::Silent, Went::KeysDown, Went::Unfit, Went::TooLate];
 }
 
 /// How long the keys may stay down after the press.
@@ -325,8 +561,31 @@ fn fits(folder: &Path) -> bool {
     folder.as_os_str().encode_wide().count() < 260 && !folder.as_os_str().encode_wide().any(|c| c == u16::from(b'%'))
 }
 
-/// `--dialog-jump <window> <folder>`: the way to the folder, in a process of its own ([`go`]).
+/// `--dialog-jump <window> <folder>`: the way to the folder, in a process of its own ([`go`]). For a window that has just opened followed
+/// by the moment its time ends, not by what is left of it: the start of the process counts too; and by what stood in it ([`Opened`]).
 pub const ARG: &str = "--dialog-jump";
+
+/// Takes the Open / Save window `dialog` to `folder` ([`go_once`]). One that has just opened may not be ready yet: tried again as long as it
+/// has time. When another window comes over it, as programs do that are starting, the watch begins anew once it is back in front.
+pub fn go(dialog: isize, folder: &Path, opened: Option<Opened>) -> anyhow::Result<Went> {
+    loop {
+        let went = if opened.is_none() || is_in_front(dialog) { go_once(dialog, folder, opened) } else { Ok(Went::Busy) };
+        let Some(o) = opened else { return went };
+        if !matches!(went, Ok(Went::Busy | Went::Silent)) {
+            seen().set(dialog, State::Done);
+            return went;
+        }
+        let front = is_in_front(dialog);
+        if !front {
+            seen().behind(dialog, Instant::now());
+        }
+        if !front || o.left().is_zero() {
+            seen().set(dialog, State::Waits);
+            return went;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
 
 /// Takes the Open / Save window `dialog` to `folder` (which the caller knows to exist: the window tells about one that is gone with a
 /// message). Waits for the process that does it: not for the interface's thread.
@@ -334,7 +593,7 @@ pub const ARG: &str = "--dialog-jump";
 /// WHY a process of its own: a box of the other program is switched off meanwhile, for some milliseconds, or for as long as a drive that
 /// slept needs. If rustyfiles were closed or ended in that moment, the box would stay off as long as the window is open. A process that
 /// does nothing else is not closed with it. Should that process be ended itself, the box is switched on again here.
-pub fn go(dialog: isize, folder: &Path) -> anyhow::Result<Went> {
+fn go_once(dialog: isize, folder: &Path, opened: Option<Opened>) -> anyhow::Result<Went> {
     use std::os::windows::process::CommandExt;
     let exe = std::env::current_exe()?;
     // (only the file manager's exe answers the argument: another one would show a window)
@@ -350,7 +609,8 @@ pub fn go(dialog: isize, folder: &Path) -> anyhow::Result<Went> {
     let address = address_box(&children(window)).map(|(a, _)| HWND(a as *mut _)).filter(|a| unsafe { IsWindowEnabled(*a) }.as_bool());
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let none = std::process::Stdio::null;
-    let status = std::process::Command::new(exe).arg(ARG).arg(dialog.to_string()).arg(folder).creation_flags(CREATE_NO_WINDOW).stdin(none()).stdout(none()).stderr(none()).status()?;
+    let more = opened.map(|o| [(unsafe { GetTickCount64() } + o.left().as_millis() as u64).to_string(), o.mark.to_string()]);
+    let status = std::process::Command::new(exe).arg(ARG).arg(dialog.to_string()).arg(folder).args(more.into_iter().flatten()).creation_flags(CREATE_NO_WINDOW).stdin(none()).stdout(none()).stderr(none()).status()?;
     if let Some(went) = Went::ALL.into_iter().find(|w| status.code() == Some(*w as i32)) {
         return Ok(went);
     }
@@ -364,7 +624,15 @@ pub fn go(dialog: isize, folder: &Path) -> anyhow::Result<Went> {
 
 /// The helper process ([`ARG`]) with what follows the argument; what it returns is the process' exit code ([`Went`]).
 pub fn helper_main(args: &[std::ffi::OsString]) -> i32 {
-    let [dialog, folder] = args else { return 1 };
+    let (dialog, folder, opened) = match args {
+        [dialog, folder] => (dialog, folder, None),
+        [dialog, folder, end, mark] => {
+            let number = |s: &std::ffi::OsString| s.to_str().and_then(|s| s.parse::<u64>().ok());
+            let (Some(end), Some(mark)) = (number(end), number(mark)) else { return 1 };
+            (dialog, folder, Some((Instant::now() + left_until(end, unsafe { GetTickCount64() }), mark)))
+        }
+        _ => return 1,
+    };
     let Some(dialog) = dialog.to_str().and_then(|d| d.parse::<isize>().ok()) else { return 1 };
     // one at a time for a window: the keys pressed again while it is on its way
     let name: Vec<u16> = format!("Local\\rustyfiles-dialog-jump-{dialog}").encode_utf16().chain([0]).collect();
@@ -373,7 +641,7 @@ pub fn helper_main(args: &[std::ffi::OsString]) -> i32 {
     if mine.is_err() || unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
         return Went::Busy as i32;
     }
-    go_here(dialog, Path::new(folder)) as i32
+    go_here(dialog, Path::new(folder), opened) as i32
 }
 
 /// Waits up to `limit` for `done`.
@@ -412,8 +680,8 @@ fn arrive(dialog: HWND, address: HWND, folder: &Path, before: &Place) -> bool {
     false
 }
 
-/// [`go`] in this process.
-pub fn go_here(dialog: isize, folder: &Path) -> Went {
+/// [`go_once`] in this process. `opened`: until when, and what was in the window at first ([`mark_of`]).
+pub fn go_here(dialog: isize, folder: &Path, opened: Option<(Instant, u64)>) -> Went {
     if !fits(folder) {
         return Went::Unfit;
     }
@@ -430,7 +698,8 @@ pub fn go_here(dialog: isize, folder: &Path) -> Went {
         return Went::There;
     }
     // (Ctrl of Ctrl+G is still down when a quick program has come this far, and the box would read Ctrl+Enter)
-    if !wait_for(LET_GO, || !modifiers_down()) {
+    let let_go = opened.map_or(LET_GO, |(until, _)| until.saturating_duration_since(Instant::now()));
+    if !wait_for(let_go, || !modifiers_down()) {
         return Went::KeysDown;
     }
     // (0: windows are changing places)
@@ -464,6 +733,13 @@ pub fn go_here(dialog: isize, folder: &Path) -> Went {
         Some(true) if !typing() => {}
         Some(_) => return Went::Typing,
         None => return Went::Silent,
+    }
+    if let Some((until, mark)) = opened {
+        match mark_of(dialog) {
+            Some(now) if now == mark && !clicked_elsewhere(dialog) && Instant::now() < until => {}
+            Some(_) => return Went::TooLate,
+            None => return Went::Silent,
+        }
     }
     // SENT, not posted: from the queue the window's own loop would take it first, as Enter pressed in the window, and that is its Open /
     // Save button.
@@ -556,6 +832,80 @@ mod tests {
     }
 
     #[test]
+    fn a_window_goes_by_itself_once_and_only_at_first() {
+        let (mut seen, t) = (Seen(Vec::new()), Instant::now());
+        let at = |ms: u64| t + Duration::from_millis(ms);
+        seen.front(1, t, |_| true);
+        seen.shown(1, t);
+        assert!(!seen.over(1, at(999)) && seen.over(1, at(1000)), "a second");
+        assert!(seen.over(3, t), "one that was never in front");
+        assert_eq!((seen.start(1, 7), seen.start(1, 7)), (Some(7), None), "not twice at a time");
+        seen.set(1, State::Done);
+        seen.front(0, at(100), |_| true);
+        seen.front(1, at(200), |_| true);
+        assert!(seen.over(1, at(200)) && seen.start(1, 7).is_none(), "back in front");
+        seen.front(1, at(300), |h| h != 1);
+        seen.shown(1, at(300));
+        assert!(!seen.over(1, at(300)), "another window under the handle of one that closed");
+    }
+
+    /// Windows puts a new window in front half a second before it shows it, and another one may lie over it at first.
+    #[test]
+    fn only_the_time_a_window_is_seen_in_front_counts() {
+        let (mut seen, t) = (Seen(Vec::new()), Instant::now());
+        let at = |ms: u64| t + Duration::from_millis(ms);
+        seen.front(1, t, |_| true);
+        assert_eq!(seen.left(1, at(5000)), AT_START, "not shown yet");
+        seen.shown(1, at(5000));
+        assert_eq!(seen.start(1, 7), Some(7));
+        // another window over it before it went
+        seen.front(0, at(5300), |_| true);
+        seen.set(1, State::Waits);
+        assert_eq!(seen.left(1, at(9000)), Duration::from_millis(700));
+        seen.front(1, at(9000), |_| true);
+        seen.shown(1, at(9000));
+        assert_eq!(seen.start(1, 8), Some(7), "compared with what was in it at first, not with what was typed since");
+        seen.set(1, State::Waits);
+        assert!(!seen.over(1, at(9699)) && seen.over(1, at(9700)), "a second in all");
+    }
+
+    #[test]
+    fn what_is_typed_in_a_window_that_waits_for_its_turn_counts() {
+        let (mut seen, t) = (Seen(Vec::new()), Instant::now());
+        let at = |ms: u64| t + Duration::from_millis(ms);
+        seen.front(1, t, |_| true);
+        assert!(seen.unread(1) && !seen.unread(2));
+        // read as another window came over it, before it was looked at in front
+        seen.read(1, 7);
+        assert!(!seen.unread(1));
+        seen.front(0, at(10), |_| true);
+        seen.front(1, at(1500), |_| true);
+        seen.shown(1, at(1500));
+        assert_eq!(seen.start(1, 8), Some(7), "not what somebody typed meanwhile");
+        // Windows says that another window is in front, the watch was not told
+        seen.behind(1, at(1700));
+        seen.behind(1, at(1900));
+        assert_eq!(seen.left(1, at(5000)), Duration::from_millis(800), "its time stands still");
+        seen.shown(1, at(5000));
+        assert!(!seen.over(1, at(5799)) && seen.over(1, at(5800)));
+    }
+
+    #[test]
+    fn the_time_the_helper_took_to_start_counts() {
+        assert_eq!(left_until(5_000, 4_300), Duration::from_millis(700));
+        assert_eq!(left_until(5_000, 5_000), Duration::ZERO);
+        assert_eq!(left_until(5_000, 9_000), Duration::ZERO, "it started late");
+        assert_eq!(left_until(u64::MAX, 0), AT_START, "never longer than that");
+    }
+
+    #[test]
+    fn a_window_that_asks_for_a_folder_has_no_box_for_a_name() {
+        assert_eq!(name_box(&[child(1, "Edit", 41477, "ComboBox"), child(2, "Edit", 1148, "ComboBox")]), Some(2), "Open");
+        assert_eq!(name_box(&[child(3, "Edit", 1001, "ComboBox")]), Some(3), "Save");
+        assert_eq!(name_box(&[child(4, "Edit", 1152, "#32770"), child(1, "Edit", 41477, "ComboBox")]), None, "a folder");
+    }
+
+    #[test]
     fn the_helper_refuses_what_it_does_not_know() {
         assert_eq!(helper_main(&[]), 1);
         assert_eq!(helper_main(&["x".into(), r"C:\".into()]), 1);
@@ -564,6 +914,6 @@ mod tests {
 
     #[test]
     fn a_window_that_is_gone_is_asked_nothing() {
-        assert_eq!(go_here(0, Path::new(r"C:\")), Went::NoAddressBar);
+        assert_eq!(go_here(0, Path::new(r"C:\"), None), Went::NoAddressBar);
     }
 }

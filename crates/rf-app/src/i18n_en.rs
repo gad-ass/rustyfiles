@@ -1622,6 +1622,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Bu kısayolu değiştirmek yönetici izni ister", "Changing this shortcut needs administrator rights"),
     ("Windows'un Aç / Kaydet pencerelerinde de açık klasöre git", "Go to the open folder in Windows' own Open / Save windows too"),
     ("rustyfiles penceresini kullanmayan programlarda da: Windows'un Aç ya da Kaydet penceresindeyken {keys} pencereyi rustyfiles'ta açık olan klasöre götürür. Dosya adı kalır. Klasörleri gizlenmiş Kaydet pencerelerinde, adres çubuğu olmayan eski pencerelerde ve yönetici olarak çalışan programlarda işe yaramaz.", "For programs that do not use rustyfiles' window: in Windows' Open or Save window, {keys} takes it to the folder that is open in rustyfiles. The file name stays. It does nothing in Save windows with their folders hidden, in the oldest windows, without an address bar, and in programs that run as administrator."),
+    ("Pencere açılınca kendiliğinden gitsin", "Go there by itself when the window opens"),
+    ("Pencere önce programın klasörünü gösterir, bir saniye içinde sizinkine geçer. Hemen Enter tuşuna basarsanız dosya ikisinden birine gidebilir: kaydetmeden önce klasöre bakın. Klasör seçme pencereleri olduğu yerde kalır. Pencere kendiliğinden gitmediyse {keys} götürür.", "The window shows the program's folder first and changes to yours within a second. If you press Enter at once, the file may go to either one: look at the folder before you save. Windows that ask for a folder stay where they are. When a window did not go by itself, {keys} takes it there."),
     ("Windows'un Aç / Kaydet penceresini alan programlar", "Programs that get Windows' own Open / Save window"),
     ("Ayarlar ve Geri Dönüşüm Kutusu yeni sekmede açılsın", "Open Settings and the Recycle Bin in a new tab"),
     ("Açık klasör yerinde kalır. Giriş sayfasından ya da bu iki sayfadan birinden açılınca aynı sekmede açılırlar.", "The open folder stays where it is. From Home or from one of the two pages they open in the same tab."),
@@ -4583,6 +4585,12 @@ pub const EN: &[(&str, &str)] = &[
     // Auto-jump to active rustyfiles folder when Open / Save dialog opens (issue 5544)
     ("Aç / Kaydet penceresi açık rustyfiles klasöründe başlasın", "Start Open / Save dialogs in the active rustyfiles folder"),
     ("Açıkken pencere, son etkin rustyfiles sekmesinin klasöründe açılır; program için sabitlenmiş bir klasör varsa o öne geçer. Kaydet pencerelerindeki dosya adı korunur.", "When on, dialogs open in the last active rustyfiles tab's folder unless a folder is pinned for the app. Pre-filled file names in Save dialogs are preserved."),
+    // The steps under the switch for Windows' own Open / Save windows, shown when asked for
+    ("rustyfiles'ta, ihtiyacınız olan klasörü açın.", "Open the folder you need in rustyfiles."),
+    ("Başka bir programda, örneğin Not Defteri'nde, Dosya › Aç ya da Farklı kaydet'i seçin.", "In another program, for example Notepad, choose File › Open or Save as."),
+    ("Pencere bir saniye içinde kendiliğinden o klasöre geçer: dosyayı seçin ya da kaydedin.", "The window changes to that folder by itself within a second: pick the file, or save it."),
+    ("Pencerede {keys} tuşlarına basın: o klasöre gider.", "Press {keys} in that window: it goes to that folder."),
+    ("rustyfiles'ta başka bir klasör açtıysanız {keys} pencereyi oraya götürür.", "If you have opened another folder in rustyfiles since, {keys} takes the window to that one."),
     // Separate theme icon for empty folders (issue 3583)
     ("Boş klasörler için ayrı tema simgesi kullan", "Use a separate theme icon for empty folders"),
     ("Açıkken, seçili tema klasöründeki icons\\folder-empty simgesi boş yerel klasörlerde kullanılır.", "When on, the selected theme folder's icons\\folder-empty icon is used for empty local folders."),
