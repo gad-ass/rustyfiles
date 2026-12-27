@@ -47,7 +47,7 @@ fn to_bgra(img: RgbaImage) -> Bgra {
 }
 
 /// En uzun kenarı `max_side`'ı aşmayacak boyut.
-fn fit(w: u32, h: u32, max_side: u32) -> (u32, u32) {
+pub(super) fn fit(w: u32, h: u32, max_side: u32) -> (u32, u32) {
     let m = w.max(h);
     if m <= max_side || m == 0 {
         return (w, h);
@@ -133,7 +133,7 @@ fn srgb_byte(v: f32) -> u8 {
 
 /// OpenEXR and Radiance pictures keep light as it is (linear), the screen wants sRGB: put on it unchanged, a render looks far too
 /// dark. An EXR's colours are also already multiplied by its alpha, which our pictures are not.
-fn linear_to_srgb(img: DynamicImage) -> RgbaImage {
+pub(super) fn linear_to_srgb(img: DynamicImage) -> RgbaImage {
     let (w, h) = (img.width(), img.height());
     let mut out = Vec::with_capacity(w as usize * h as usize * 4);
     let mut put = |r: f32, g: f32, b: f32, a: f32| {
@@ -633,6 +633,10 @@ pub fn dimensions(path: &Path) -> Option<(u32, u32)> {
             return Some(d);
         }
     }
+    // (a file with nothing but named layers has a size too)
+    if ext == "exr" && let Ok(file) = super::exr::layers(path) {
+        return Some(file.size);
+    }
     if !is_raw(&ext) {
         if let Ok(r) = image::ImageReader::open(path).and_then(|r| r.with_guessed_format()) {
             if let Ok(mut d) = r.into_decoder() {
@@ -843,6 +847,25 @@ pub(crate) fn own_picture_thumbnail(path: &Path, size: u32) -> Option<Bgra> {
 /// keeps its icon).
 const OWN_THUMBNAIL_MAX_FILE: u64 = 256 << 20;
 
+/// A layer of an EXR file; `None` is the one it begins with. It is read at its own size and made smaller like every other picture; only
+/// one too large for that is made smaller while it is read.
+pub fn exr_picture(path: &Path, layer: Option<&str>, max_side: u32, cancel: Option<&std::sync::atomic::AtomicBool>) -> anyhow::Result<Decoded> {
+    let (w, h) = super::exr::layers(path)?.size;
+    let whole = u64::from(w) * u64::from(h) * 4 <= 512 << 20;
+    let ask = super::exr::Request { layer, max_side: if whole { u32::MAX } else { max_side }, threads: super::exr::threads(), range: None, cancel };
+    let (mut d, _) = super::exr::read(path, &ask)?;
+    if fit(w, h, max_side) != (w, h) && whole {
+        d.frames = d.frames.into_iter().filter_map(|(b, ms)| Some((bgra_shrunk(b, max_side)?, ms))).collect();
+    }
+    Ok(d)
+}
+
+/// (the resizer treats the four bytes alike but for the alpha, so their order does not matter to it)
+fn bgra_shrunk(b: Bgra, max_side: u32) -> Option<Bgra> {
+    let img = shrink(RgbaImage::from_raw(b.width, b.height, b.data)?, max_side);
+    Some(Bgra { width: img.width(), height: img.height(), data: img.into_raw() })
+}
+
 fn decode_full_with_orientation(
     path: &Path,
     max_side: u32,
@@ -862,6 +885,14 @@ fn decode_full_with_orientation(
         if let Some(b) = crate::psd_thumb::thumbnail(path, max_side.min(2048)) {
             let (width, height) = (b.width, b.height);
             return Ok(Decoded { source: DecodedSource::Image, frames: vec![(b, 0)], orientation: 1, exif: Vec::new(), width, height });
+        }
+    }
+    // (before reading the file: a render with its layers is hundreds of MB, and one layer of it is shown; the converter keeps to files
+    // that hold a plain picture)
+    if ext == "exr" && shell_fallback.is_some() {
+        match exr_picture(path, None, max_side, None) {
+            Ok(d) => return Ok(d),
+            Err(e) => log::debug!("exr {}: {e:#}", path.display()),
         }
     }
     let raw = is_raw(&ext);
@@ -1258,6 +1289,44 @@ mod tests {
         image::codecs::hdr::HdrEncoder::new(&mut hdr).encode(&[image::Rgb([0.5f32, 0.5, 0.5]); 4], 2, 2).unwrap();
         let hdr = with_image_crate(&hdr, 64).unwrap();
         assert!(hdr.frames[0].0.data.chunks_exact(4).all(|p| p == [188, 188, 188, 255]));
+    }
+
+    #[test]
+    fn a_plain_exr_looks_the_same_as_the_image_crate_reads_it() {
+        use super::super::exr::tests::{ZIP, part, save};
+        use exr::prelude::*;
+        let (w, h) = (150usize, 70usize);
+        let value = |i: usize, seed: usize| ((i * 7919 + seed * 104_729) % 1009) as f32 / 700.;
+        let whole = IntegerBounds::from_dimensions((w, h));
+        let lines = |compression| Encoding { compression, ..ZIP };
+        let tiles = Encoding { blocks: Blocks::Tiles((32, 16).into()), ..ZIP };
+        // (larger than its picture on one side and smaller on another, as a crop or an overscan is)
+        let moved = IntegerBounds::new((20, -10), (w, h));
+        for (n, (encoding, shown)) in [Compression::Uncompressed, Compression::RLE, Compression::ZIP1, Compression::ZIP16, Compression::PIZ, Compression::PXR24]
+            .map(|c| (lines(c), whole))
+            .into_iter()
+            .chain([(tiles, whole), (ZIP, moved), (tiles, moved)])
+            .enumerate()
+        {
+            for (half, alpha) in [(true, true), (true, false), (false, true), (false, false)] {
+                let samples = |seed: usize| {
+                    let all = (0..w * h).map(|i| value(i, seed));
+                    if half { FlatSamples::F16(all.map(f16::from_f32).collect()) } else { FlatSamples::F32(all.collect()) }
+                };
+                let channels = ["R", "G", "B", "A"][..if alpha { 4 } else { 3 }].iter().zip(1..).map(|(c, i)| (*c, samples(i))).collect();
+                let path = save(&format!("plain-{n}-{half}-{alpha}"), shown, vec![part("", (w, h), encoding, channels)]);
+                let bytes = std::fs::read(&path).unwrap();
+                for max_side in [8192, 64] {
+                    let (new, old) = (exr_picture(&path, None, max_side, None).unwrap(), with_image_crate(&bytes, max_side).unwrap());
+                    assert_eq!((new.width, new.height, new.orientation), (old.width, old.height, old.orientation));
+                    let (new, old) = (&new.frames[0].0, &old.frames[0].0);
+                    assert_eq!((new.width, new.height), (old.width, old.height));
+                    assert!(new.data == old.data, "{encoding:?} {shown:?} half {half} alpha {alpha} {max_side}");
+                }
+                assert_eq!(dimensions(&path), Some((w as u32, h as u32)));
+                std::fs::remove_file(path).unwrap();
+            }
+        }
     }
 
     #[test]
