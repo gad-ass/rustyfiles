@@ -99,21 +99,32 @@ fn model_ogawa_reads_first_mesh_sample() {
 }
 
 #[test]
-fn model_gltf_finds_its_file_beside_it_and_nowhere_else() {
+fn model_gltf_finds_its_file_in_its_folder_and_nowhere_else() {
     let dir = std::env::temp_dir().join(format!("rf-model-side-{}",std::process::id()));
-    std::fs::create_dir_all(dir.join("in")).unwrap();
+    std::fs::create_dir_all(dir.join("in/data/more")).unwrap();
+    std::fs::create_dir_all(dir.join("in/folder.bin")).unwrap();
     let bytes: Vec<u8> = [0f32,0.,0.,1.,0.,0.,0.,1.,0.].iter().flat_map(|n| n.to_le_bytes()).collect();
     std::fs::write(dir.join("in").join("a part.bin"),&bytes).unwrap();
-    std::fs::write(dir.join("other.bin"),&bytes).unwrap();
+    for name in ["in/data/chair.bin","in/data/more/a part.bin","other.bin"] { std::fs::write(dir.join(name),&bytes).unwrap(); }
+    // a folder in the model's folder that is somewhere else in truth
+    #[cfg(windows)]
+    {
+        rf_win::junction::point(&dir.join("in/link"),&dir).unwrap();
+        assert!(dir.join("in/link/other.bin").is_file());
+    }
     let read = |uri: &str| {
         let doc = format!(r#"{{"buffers":[{{"byteLength":36,"uri":"{uri}"}}],"bufferViews":[{{"buffer":0,"byteLength":36}}],
             "accessors":[{{"bufferView":0,"componentType":5126,"type":"VEC3","count":3}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}}}}]}}]}}"#);
         Mesh::read(&dir.join("in").join("m.gltf"),"gltf",doc.as_bytes()).is_ok()
     };
-    let found = [read("a part.bin"), read("a%20part.bin")];
-    let outside = [read("../other.bin"), read("..%2Fother.bin"), read("..%5cother.bin"), read("C%3Aother.bin")];
+    let full = dir.join("other.bin").display().to_string().replace('\\',"/");
+    let found = ["a part.bin","a%20part.bin","./a part.bin","data/chair.bin","./data/./chair.bin","data%2Fmore/a%20part.bin"].map(read);
+    let outside = ["../other.bin","..%2Fother.bin","%2e%2e/other.bin","%2E%2E%2Fother.bin","data/../../other.bin","data/%2e%2e/%2e%2e/other.bin",
+        ".. /other.bin",".../other.bin","..%5cother.bin","..\\\\other.bin","data\\\\chair.bin","C%3Aother.bin","C:other.bin",&full,"/other.bin",
+        "//localhost/other.bin","%5c%5clocalhost%5cother.bin","link/other.bin","link/in/a part.bin","folder.bin","data//chair.bin","a part.bin/","data/chair.bin%00"].map(|uri| (uri,read(uri)));
     std::fs::remove_dir_all(&dir).unwrap();
-    assert_eq!((found,outside),([true; 2],[false; 4]));
+    assert_eq!(found,[true; 6]);
+    assert!(outside.iter().all(|(_, found)| !found), "{outside:?}");
 }
 
 #[test]

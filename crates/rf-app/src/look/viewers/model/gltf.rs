@@ -1,7 +1,7 @@
-//! Uncompressed triangle primitives, each where its node stands in the scene. A sidecar buffer must be a sibling, never a URL.
+//! Uncompressed triangle primitives, each where its node stands in the scene. A sidecar buffer is in or below the model's folder, never at a URL.
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use super::mesh::{Mesh, MAX, PARTS, xyz, u32_at};
 use super::place::Place;
 
@@ -35,6 +35,25 @@ fn plain(uri: &str) -> String {
         i += if code.is_some() { 3 } else { 1 };
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// A file that the model names: in the model's own folder or in a folder inside it (`data/chair.bin`). None for everything else, as a
+/// model from somebody else must not open files in other places, or ask another computer for them.
+fn inside(model: &Path, name: &str) -> Option<PathBuf> {
+    // (for Windows `\` is a slash too, and `:` stands after a drive or before a hidden part of a file)
+    if name.contains(['\\', ':', '\0']) { return None; }
+    let mut at = model.parent()?.to_path_buf();
+    let mut steps = name.split('/').filter(|s| *s != ".").peekable();
+    while let Some(step) = steps.next() {
+        // nothing before the first slash is the root; `..` leads out, and Windows drops dots and spaces at the end of any name
+        if step.is_empty() || step.ends_with(['.', ' ']) { return None; }
+        at.push(step);
+        // a link is not followed: it can lead anywhere
+        let kind = at.symlink_metadata().ok()?.file_type();
+        if steps.peek().is_none() { return kind.is_file().then_some(at); }
+        if !kind.is_dir() { return None; }
+    }
+    None
 }
 
 /// About the most memory a JSON text takes once it is read: a list of a few letters takes hundreds of bytes. (Measured, for the shapes
@@ -133,10 +152,9 @@ pub fn read(path: &Path, data: &[u8], mesh: &mut Mesh) -> Result<()> {
         } else {
             // (looked at as it will be opened: `%2F` is a slash too)
             let name = plain(uri);
-            ensure!(!name.contains(['/', '\\', ':', '\0']) && name.to_ascii_lowercase().ends_with(".bin"));
-            let side = path.with_file_name(name);
-            let meta = side.symlink_metadata()?;
-            ensure!(meta.is_file() && meta.len() <= 128 << 20);
+            ensure!(name.to_ascii_lowercase().ends_with(".bin"));
+            let side = inside(path,&name).context("side file")?;
+            ensure!(side.symlink_metadata()?.len() <= 128 << 20);
             use std::io::Read;
             let mut buf = Vec::new();
             std::fs::File::open(side)?.take(128 << 20).read_to_end(&mut buf)?;
