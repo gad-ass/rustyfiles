@@ -1641,6 +1641,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Ayırıcı ekle", "Add a separator"),
     ("Varsayılan sıra", "Default order"),
     ("Bu kısayolu değiştirmek yönetici izni ister", "Changing this shortcut needs administrator rights"),
+    ("Windows'un Aç / Kaydet pencerelerinde de açık klasöre git", "Go to the open folder in Windows' own Open / Save windows too"),
+    ("rustyfiles penceresini kullanmayan programlarda da: Windows'un Aç ya da Kaydet penceresindeyken {keys} pencereyi rustyfiles'ta açık olan klasöre götürür. Dosya adı kalır. Klasörleri gizlenmiş Kaydet pencerelerinde, adres çubuğu olmayan eski pencerelerde ve yönetici olarak çalışan programlarda işe yaramaz.", "For programs that do not use rustyfiles' window: in Windows' Open or Save window, {keys} takes it to the folder that is open in rustyfiles. The file name stays. It does nothing in Save windows with their folders hidden, in the oldest windows, without an address bar, and in programs that run as administrator."),
     ("Windows'un Aç / Kaydet penceresini alan programlar", "Programs that get Windows' own Open / Save window"),
     ("Ayarlar ve Geri Dönüşüm Kutusu yeni sekmede açılsın", "Open Settings and the Recycle Bin in a new tab"),
     ("Açık klasör yerinde kalır. Giriş sayfasından ya da bu iki sayfadan birinden açılınca aynı sekmede açılırlar.", "The open folder stays where it is. From Home or from one of the two pages they open in the same tab."),
