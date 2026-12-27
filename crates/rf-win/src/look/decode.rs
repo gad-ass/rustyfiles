@@ -109,7 +109,7 @@ fn exif_fields(raw: &[u8], default_orientation: u8) -> (u8, Vec<(String, String)
 ///
 /// WHY a table: a 4K frame has 25 million samples and `powf` takes several times as long as reading the file. The table is indexed by
 /// the number's own bits (exponent and 11 bits of the fraction) from 2^-13 up, where the curve's result is still under half a step.
-fn srgb_byte(v: f32) -> u8 {
+pub(super) fn srgb_byte(v: f32) -> u8 {
     const FIRST: u32 = 0x3900_0000; // 2^-13
     const ONE: u32 = 0x3f80_0000;
     const SHIFT: u32 = 12;
@@ -254,6 +254,29 @@ fn with_image_crate_frames(
         let (width, height) = (frames[0].0.width, frames[0].0.height);
         return Ok(Decoded { source: DecodedSource::Image, frames, orientation: 1, exif: Vec::new(), width, height });
     }
+    still_of(reader, format, max_side, default_orientation, resize, manage_jpeg)
+}
+
+/// One picture of a format already known: a frame of a sequence (`super::frame`), an animation's first frame alone.
+pub(super) fn still(bytes: &[u8], format: image::ImageFormat, max_side: u32) -> anyhow::Result<Decoded> {
+    let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
+    reader.limits(decode_limits());
+    still_of(reader, format, max_side, 1, shrink, true)
+}
+
+/// Whether a picture of this many bytes is more than [`decode_limits`] lets a decoder take.
+pub(super) fn too_large(bytes: u64) -> bool {
+    decode_limits().reserve(bytes).is_err()
+}
+
+fn still_of(
+    reader: image::ImageReader<Cursor<&[u8]>>,
+    format: image::ImageFormat,
+    max_side: u32,
+    default_orientation: u8,
+    resize: fn(RgbaImage, u32) -> RgbaImage,
+    manage_jpeg: bool,
+) -> anyhow::Result<Decoded> {
     let mut dec = reader.into_decoder()?;
     let (orientation, exif) = dec.exif_metadata().ok().flatten().map(|r| exif_fields(&r, default_orientation)).unwrap_or((default_orientation, Vec::new()));
     // DirectLook decodes JPEGs here, bypassing the pane's colour transform (#2171).

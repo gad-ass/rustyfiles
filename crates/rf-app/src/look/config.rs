@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use gpui::{App, Global};
 use serde::{Deserialize, Serialize};
 
-use crate::settings::{LookBackdrop, LookImageTheme};
+use crate::settings::{LookBackdrop, LookImageTheme, LookSequenceOpen};
 
 /// DirectLook ayarları (varsayılanlar QuickLook'unkiler).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -48,6 +48,10 @@ pub struct LookSettings {
     /// it is another program, and keeps a processor core busy while it is open.
     pub look_f3d: bool,
     pub look_loop: bool,
+    /// What opening a frame of an image sequence does (it shows the frame, as any other picture).
+    pub look_sequence_open: LookSequenceOpen,
+    /// The speed last chosen for sequences, in frames per second.
+    pub look_sequence_fps: f32,
     /// Start video previews without audio.
     pub look_muted: bool,
     pub look_volume: f32,
@@ -85,6 +89,8 @@ impl Default for LookSettings {
             look_svg_web: true,
             look_f3d: false,
             look_loop: false,
+            look_sequence_open: LookSequenceOpen::Show,
+            look_sequence_fps: 24.0,
             look_muted: false,
             look_volume: 1.0,
             look_text_line_numbers: true,

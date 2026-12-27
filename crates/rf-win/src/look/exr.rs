@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex, PoisonError};
@@ -32,7 +32,7 @@ const MAX_SIZE: u32 = 1 << 18;
 
 /// How the numbers of a layer become a picture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
+pub(super) enum Kind {
     /// Linear light, shown in the screen's colours.
     Colour,
     /// Distances: stretched over the range they have. Small is dark.
@@ -51,10 +51,10 @@ pub struct Layer {
     pub name: String,
     /// "RGBA", "XYZ", "Z".
     pub channels: String,
-    kind: Kind,
-    part: usize,
+    pub(super) kind: Kind,
+    pub(super) part: usize,
     /// Channel numbers in the part, in the order they are shown.
-    picks: Vec<usize>,
+    pub(super) picks: Vec<usize>,
 }
 
 impl Layer {
@@ -109,7 +109,7 @@ pub fn threads() -> usize {
 
 /// The layers of a file, from its header.
 pub fn layers(path: &Path) -> anyhow::Result<Layers> {
-    let (meta, _) = header(path, None)?;
+    let (meta, _) = header(open(path)?, None)?;
     let list = list(&meta.headers);
     let first = list.first().ok_or_else(|| anyhow!("no channels"))?;
     Ok(Layers { size: shown_size(&meta.headers[first.part])?, list })
@@ -117,8 +117,17 @@ pub fn layers(path: &Path) -> anyhow::Result<Layers> {
 
 /// One layer of a file as a picture, with the numbers shown as black and as white when it is no light (see [`Request::range`]).
 pub fn read(path: &Path, ask: &Request) -> anyhow::Result<(Decoded, Option<(f32, f32)>)> {
+    read_input(open(path)?, ask)
+}
+
+/// [`read`] of a file that is in memory already (a frame of a sequence).
+pub fn read_in(bytes: &[u8], ask: &Request) -> anyhow::Result<(Decoded, Option<(f32, f32)>)> {
+    read_input((Box::new(Cursor::new(bytes)), bytes.len() as u64), ask)
+}
+
+fn read_input<'a>(file: Input<'a>, ask: &Request<'a>) -> anyhow::Result<(Decoded, Option<(f32, f32)>)> {
     let read = || {
-        let (meta, mut file) = header(path, ask.cancel)?;
+        let (meta, mut file) = header(file, ask.cancel)?;
         let list = list(&meta.headers);
         let layer = match ask.layer {
             Some(name) => list.iter().find(|l| l.name == name).with_context(|| format!("no layer {name}"))?,
@@ -139,7 +148,7 @@ pub fn read(path: &Path, ask: &Request) -> anyhow::Result<(Decoded, Option<(f32,
 /// come together: a strip has them all, and unpacking it is nearly the whole work.
 pub fn thumbnails(path: &Path, max_side: u32, threads: usize, cancel: Option<&AtomicBool>, mut ready: impl FnMut(usize, Bgra)) -> anyhow::Result<()> {
     let mut read = || {
-        let (meta, mut file) = header(path, cancel)?;
+        let (meta, mut file) = header(open(path)?, cancel)?;
         let start = file.stream_position()?;
         let list = list(&meta.headers);
         let mut parts: Vec<usize> = Vec::new();
@@ -173,9 +182,22 @@ fn or_cancelled<T>(cancel: Option<&AtomicBool>, result: anyhow::Result<T>) -> an
     result.map_err(|e| if is_set(cancel) { Cancelled.into() } else { e })
 }
 
+trait ReadSeek: Read + Seek + Send {}
+impl<T: Read + Seek + Send> ReadSeek for T {}
+
+/// A file and its length.
+type Input<'a> = (Box<dyn ReadSeek + 'a>, u64);
+
+fn open(path: &Path) -> anyhow::Result<Input<'static>> {
+    let file = File::open(path)?;
+    let len = file.metadata()?.len();
+    Ok((Box::new(file), len))
+}
+
 /// The file, read a megabyte at a time: a strip can be large and the drive slow, and a picture given up must not wait for it.
 struct Source<'a> {
-    file: File,
+    file: Box<dyn ReadSeek + 'a>,
+    len: u64,
     cancel: Option<&'a AtomicBool>,
 }
 
@@ -196,17 +218,24 @@ impl Seek for Source<'_> {
 }
 
 /// The file's header, and the file right behind it.
-fn header<'a>(path: &Path, cancel: Option<&'a AtomicBool>) -> anyhow::Result<(MetaData, BufReader<Source<'a>>)> {
+fn header<'a>((file, len): Input<'a>, cancel: Option<&'a AtomicBool>) -> anyhow::Result<(MetaData, BufReader<Source<'a>>)> {
     ensure!(!is_set(cancel), Cancelled);
-    let mut file = BufReader::with_capacity(64 << 10, Source { file: File::open(path)?, cancel });
-    let meta = MetaData::read_from_buffered(&mut file, false)?;
-    MetaData::validate(&meta.headers, false)?;
+    let mut file = BufReader::with_capacity(64 << 10, Source { file, len, cancel });
+    let meta = header_of(&mut file)?;
     Ok((meta, file))
+}
+
+pub(super) fn header_of(file: &mut impl Read) -> anyhow::Result<MetaData> {
+    let meta = MetaData::read_from_buffered(file, false)?;
+    MetaData::validate(&meta.headers, false)?;
+    Ok(meta)
 }
 
 /// Reads all the strips of one part and puts them into the pictures. The file stands behind the header.
 fn fill(meta: &MetaData, part: usize, file: &mut BufReader<Source>, pictures: &mut [Picture], threads: usize) -> anyhow::Result<()> {
-    let strips = strips(meta, part, file)?;
+    let len = file.get_ref().len;
+    let mut strips = table(meta, part, file, len)?;
+    strips.sort_unstable();
     let block = block_bytes(&meta.headers[part])?;
     // (a worker holds its strip packed, unpacked and as numbers)
     let workers = threads.min(LIMIT / (block * 3)).min(strips.len()).max(1);
@@ -264,7 +293,7 @@ fn fill(meta: &MetaData, part: usize, file: &mut BufReader<Source>, pictures: &m
 }
 
 /// The size a picture is shown at: its display window. What lies outside it is cut off, what is missing in it is empty.
-fn shown_size(part: &Header) -> anyhow::Result<(u32, u32)> {
+pub(super) fn shown_size(part: &Header) -> anyhow::Result<(u32, u32)> {
     let size = part.shared_attributes.display_window.size;
     let (w, h) = (u32::try_from(size.0)?, u32::try_from(size.1)?);
     ensure!(w > 0 && h > 0, "an empty picture");
@@ -272,10 +301,10 @@ fn shown_size(part: &Header) -> anyhow::Result<(u32, u32)> {
     Ok((w, h))
 }
 
-/// Where the strips (or tiles) of a part's full-size picture begin, in the order they lie in the file.
-fn strips(meta: &MetaData, part: usize, file: &mut BufReader<Source>) -> anyhow::Result<Vec<u64>> {
+/// Where the strips (or tiles) of a part's full-size picture begin in a file of `len` bytes, the picture's top first. `file` stands
+/// behind the header.
+pub(super) fn table(meta: &MetaData, part: usize, file: &mut (impl Read + Seek), len: u64) -> anyhow::Result<Vec<u64>> {
     let start = file.stream_position()?;
-    let len = file.get_ref().file.metadata()?.len();
     let before: usize = meta.headers[..part].iter().map(|h| h.chunk_count).sum();
     let h = &meta.headers[part];
     // (the smaller copies of a tiled picture come after its full size)
@@ -288,8 +317,7 @@ fn strips(meta: &MetaData, part: usize, file: &mut BufReader<Source>) -> anyhow:
     file.seek(SeekFrom::Start(start + before as u64 * 8))?;
     let mut table = vec![0; count * 8];
     file.read_exact(&mut table)?;
-    let mut at: Vec<u64> = table.as_chunks().0.iter().map(|b| u64::from_le_bytes(*b)).collect();
-    at.sort_unstable();
+    let at: Vec<u64> = table.as_chunks().0.iter().map(|b| u64::from_le_bytes(*b)).collect();
     // (a renderer writes the table last: strips not there yet are at 0, and the rest of the picture is not to pass for the whole)
     let data = start + (before + count) as u64 * 8;
     ensure!(at.iter().all(|at| (data..len).contains(at)), "the file is not finished");
@@ -297,7 +325,7 @@ fn strips(meta: &MetaData, part: usize, file: &mut BufReader<Source>) -> anyhow:
 }
 
 /// What one unpacked strip or tile takes, all its channels together.
-fn block_bytes(part: &Header) -> anyhow::Result<usize> {
+pub(super) fn block_bytes(part: &Header) -> anyhow::Result<usize> {
     let (w, h) = match part.blocks {
         BlockDescription::ScanLines => (part.layer_size.0, part.compression.scan_lines_per_block()),
         BlockDescription::Tiles(t) => (t.tile_size.0, t.tile_size.1),
@@ -310,7 +338,7 @@ fn block_bytes(part: &Header) -> anyhow::Result<usize> {
 
 // ---- the list ----
 
-fn list(parts: &[Header]) -> Vec<Layer> {
+pub(super) fn list(parts: &[Header]) -> Vec<Layer> {
     let mut found: Vec<(u32, Layer)> = Vec::new();
     'parts: for (part, h) in parts.iter().enumerate() {
         let part_name = h.own_attributes.layer_name.as_ref().map(|n| n.to_string()).unwrap_or_default();

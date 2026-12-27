@@ -54,7 +54,7 @@ impl Preview {
         let (hash_under, hash_side) = if inner.actions_w.is_some() { (None, hash_el) } else { (hash_el, None) };
 
         // ---- the picture, and under it the player bar
-        let bar_h = if playable { 36. + 8. } else { 0. };
+        let bar_h = if playable { 36. + 8. } else if self.has_film() { super::film::STRIP } else { 0. };
         let (vw, vh) = (inner.visual_w, (inner.visual_h - bar_h).max(40.));
         let visual: AnyElement = if video_on {
             let me = cx.entity().downgrade();
@@ -98,7 +98,8 @@ impl Preview {
                 .into_any_element()
         } else {
             self.hide_host();
-            let thumb = self.thumb_or_hold(&dir, &e, PREVIEW_PX, cx);
+            self.look_for_film(&path, &e, PREVIEW_PX, cx);
+            let thumb = self.film_picture(cx).or_else(|| self.thumb_or_hold(&dir, &e, PREVIEW_PX, cx));
             let inside: AnyElement = match thumb {
                 Some(im) => img(im).w_full().h_full().object_fit(ObjectFit::Contain).into_any_element(),
                 None => Icon::new(icons::icon_for(cat)).size(px((vh * 0.5).clamp(32., 72.))).text_color(theme::kind_color(cat, p.dark)).into_any_element(),
@@ -122,7 +123,8 @@ impl Preview {
             .h_full()
             .gap_2()
             .child(visual)
-            .when(playable, |c| c.child(self.render_player_bar(&p, video, cx)));
+            .when(playable, |c| c.child(self.render_player_bar(&p, video, cx)))
+            .children(self.film_bar(!p.dark, vw, cx));
 
         // ---- the name and the properties in columns
         let rows = self.property_rows(&path, &e, cx);

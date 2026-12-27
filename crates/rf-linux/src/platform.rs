@@ -4531,6 +4531,7 @@ pub mod look {
             anyhow::bail!("not on Linux yet")
         }
     }
+    pub use crate::look_frame as frame;
 
     pub mod decode {
         use std::path::Path;
@@ -4587,6 +4588,26 @@ pub mod look {
                 .ok_or_else(|| anyhow::anyhow!("no picture could be made for {}", path.display()))?;
             let (width, height) = (t.width, t.height);
             Ok(Decoded { source: DecodedSource::ShellThumbnail, frames: vec![(t, 0)], orientation: 1, exif: Vec::new(), width, height })
+        }
+
+        /// One picture of a format already known, for a frame of a sequence (`look::frame`).
+        pub(crate) fn still(bytes: &[u8], format: image::ImageFormat, max_side: u32) -> anyhow::Result<Decoded> {
+            use image::ImageDecoder;
+            let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+            reader.limits(image::Limits::default());
+            let mut decoder = reader.into_decoder()?;
+            let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+            image::Limits::default().reserve(decoder.total_bytes())?;
+            let mut img = image::DynamicImage::from_decoder(decoder)?;
+            img.apply_orientation(orientation);
+            let img = img.into_rgba8();
+            let (width, height) = img.dimensions();
+            let frame = crate::thumbnails::to_bgra(&crate::thumbnails::fit(img, max_side));
+            Ok(Decoded { source: DecodedSource::Image, frames: vec![(frame, 0)], orientation: 1, exif: Vec::new(), width, height })
+        }
+
+        pub(crate) fn too_large(bytes: u64) -> bool {
+            image::Limits::default().reserve(bytes).is_err()
         }
 
         #[cfg(test)]

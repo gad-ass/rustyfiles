@@ -149,6 +149,12 @@ fn short_names(names: &[&str]) -> Vec<SharedString> {
     names.iter().enumerate().map(|(i, n)| SharedString::from(if i == 0 { n.to_string() } else { n[cut..].to_owned() })).collect()
 }
 
+/// What to show of a film's frame once it has stopped.
+pub(super) enum Chosen {
+    Layer(usize),
+    Channel(String),
+}
+
 pub(super) struct Layers {
     list: Vec<exr::Layer>,
     /// See [`short_names`].
@@ -209,6 +215,11 @@ impl Layers {
         &self.list[self.shown]
     }
 
+    /// Whether the finished picture is the one on show.
+    pub(super) fn on_first(&self) -> bool {
+        self.shown == 0
+    }
+
     /// Whether another layer than the one the file opened with was asked for.
     pub(super) fn chosen(&self) -> bool {
         self.reading.is_some()
@@ -267,9 +278,11 @@ impl ImageView {
         l.all = false;
         cx.notify();
         // (one that could not be read may be tried again)
-        if (i == l.shown && !matches!(self.state, State::Failed(_))) || i >= l.list.len() {
+        let there = i == l.shown && !matches!(self.state, State::Failed(_));
+        if there || i >= l.list.len() || self.stop_film_for(Chosen::Layer(i), cx) {
             return;
         }
+        let Some(l) = &mut self.layers else { return };
         if l.list[i].is_depth() && !l.on_show().is_depth() {
             l.before_depth = l.shown;
         }
@@ -322,6 +335,39 @@ impl ImageView {
         let busy = matches!(self.state, State::Loading) || self.redraw_task.is_some() || self.channels.busy();
         if let Some(l) = self.layers.as_mut().filter(|_| !busy) {
             (l.waiting, l.slow) = (None, false);
+        }
+    }
+
+    /// A film plays its finished pictures: when it moves, the bar and the title go back to them, so that they never name a layer that is
+    /// not on the screen.
+    pub(super) fn back_to_first_layer(&mut self, cx: &mut Context<Self>) {
+        self.drop_channel(cx);
+        if let Some(l) = self.layers.as_mut().filter(|l| l.shown > 0) {
+            l.shown = 0;
+            l.cancel.store(true, Ordering::Relaxed);
+            (l.cancel, l.reading) = (Arc::default(), None);
+            (l.waiting, l.slow) = (None, false);
+            // (what is loaded is the other layer's picture: the film's next stop loads its frame, even when it is the same one)
+            self.state = State::Loading;
+            cx.notify();
+        }
+    }
+
+    /// A layer or a channel chosen while the film runs stops it, and is shown of the frame it stopped at. False when none runs.
+    pub(super) fn stop_film_for(&mut self, chosen: Chosen, cx: &mut Context<Self>) -> bool {
+        let Some(player) = self.player.clone().filter(|p| p.read(cx).moving()) else { return false };
+        self.after_stop = Some(chosen);
+        player.update(cx, |p, cx| p.pause(cx));
+        true
+    }
+
+    pub(super) fn show_chosen(&mut self, cx: &mut Context<Self>) {
+        match self.after_stop.take() {
+            Some(Chosen::Layer(i)) => self.show_layer(i, cx),
+            Some(Chosen::Channel(key)) => {
+                self.channel_key(&key, cx);
+            }
+            None => {}
         }
     }
 

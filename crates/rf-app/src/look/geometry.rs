@@ -77,6 +77,11 @@ pub fn relocate(old: Rect, new_size: (f32, f32), work: Rect) -> Rect {
     clamp(r, work)
 }
 
+/// The window with `more` added under its content (or taken away). What it shows stays where it is, unless the screen ends there.
+pub fn grow_down(old: Rect, more: f32, work: Rect) -> Rect {
+    clamp(Rect { h: (old.h + more).min(work.h.max(old.h)), ..old }, work)
+}
+
 fn clamp(mut r: Rect, work: Rect) -> Rect {
     r.x = r.x.min(work.x + work.w - r.w).max(work.x);
     r.y = r.y.min(work.y + work.h - r.h).max(work.y);
@@ -113,6 +118,17 @@ mod tests {
 
     fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
         Rect { x, y, w, h }
+    }
+
+    #[test]
+    fn room_under_the_picture_leaves_the_picture_where_it_is() {
+        let work = rect(0., 0., 1920., 1040.);
+        assert_eq!(grow_down(rect(220., 104., 1479., 832.), 40., work), rect(220., 104., 1479., 872.));
+        assert_eq!(grow_down(rect(0., 400., 800., 640.), 40., work), rect(0., 360., 800., 680.), "at the bottom edge it goes up");
+        assert_eq!(grow_down(rect(0., 0., 800., 1030.), 40., work), rect(0., 0., 800., 1040.), "and never beyond the screen");
+        // there and back again, any number of times: nothing moves
+        let (alone, with) = (rect(220., 104., 1479., 832.), rect(220., 104., 1479., 872.));
+        assert_eq!((grow_down(alone, 40., work), grow_down(with, -40., work)), (with, alone));
     }
 
     #[test] fn fits_to_80_percent() { assert_eq!(fit((3840., 2160.), rect(0.,0.,1920.,1040.), 0.8), (1479.1, 832.0)); }

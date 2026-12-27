@@ -8,6 +8,7 @@ use gpui::*;
 use rf_win::look::exr;
 use rf_win::thumbs::Bgra;
 
+use super::layers::Chosen;
 use super::{ImageView, State, pixels_of, render_image_owned};
 use crate::t;
 
@@ -86,7 +87,7 @@ impl ImageView {
                 let wanted = key.chars().next();
                 if wanted.and_then(|k| layer.channel(k)).is_none() {
                     self.say(format!("{}: {}", key.to_ascii_uppercase(), t!("yok")).into(), cx);
-                } else {
+                } else if !self.stop_film_for(Chosen::Channel(key.to_owned()), cx) {
                     self.channels.wanted = if self.channels.wanted == wanted { None } else { wanted };
                     // (with a bar it stands beside the layer's name)
                     if self.layers.is_none() {
@@ -134,6 +135,14 @@ impl ImageView {
                 cx.notify();
             });
         }));
+    }
+
+    /// Back to the colours.
+    pub(super) fn drop_channel(&mut self, cx: &mut Context<Self>) {
+        if self.channels.wanted.take().is_some() {
+            self.set_channel_picture(None, cx);
+            cx.notify();
+        }
     }
 
     /// (one that is still being made is of the picture as it was before)

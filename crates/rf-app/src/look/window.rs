@@ -89,6 +89,8 @@ pub struct LookWindow {
     programmatic: (f32, f32),
     /// Kullanıcı pencereyi elle boyutladıysa o boyut (bu pencere açık kaldıkça korunur).
     user_size: Option<(f32, f32)>,
+    /// How much of the window's height is there for `Viewer::below`.
+    below: f32,
     /// Az önce biz boyutladık: bu süre içindeki boyut değişikliği bizimdir, kullanıcının değil.
     resizing_until: Option<std::time::Instant>,
 }
@@ -332,6 +334,7 @@ impl LookWindow {
             viewer,
             programmatic: (0.0, 0.0),
             user_size: None,
+            below: 0.,
             resizing_until: None,
         };
         let b = window.bounds();
@@ -413,8 +416,14 @@ impl LookWindow {
                 Some((r, _)) => Rect { x: r[0] as f32 / scale, y: r[1] as f32 / scale, w: (r[2] - r[0]) as f32 / scale, h: (r[3] - r[1]) as f32 / scale },
                 None => Rect { x: f32::from(b.origin.x), y: f32::from(b.origin.y), w: cur.0, h: cur.1 },
             };
+            // The room under the content is left out here and added again: with it in, every change between a sequence and a picture would
+            // move the window by half of it. Where it is not known yet whether it is needed, it stays, see `render`.
+            let (old, cur) = (Rect { h: old.h - self.below, ..old }, (cur.0, cur.1 - self.below));
+            self.below = self.viewer.below(cx).unwrap_or(self.below);
             // (the size is the client area's: the window's own frame is added, see `outer_for_client`)
-            let r = geometry::relocate(old, geometry::outer_for_client(size, old, cur), work);
+            let r = geometry::grow_down(geometry::relocate(old, geometry::outer_for_client(size, old, cur), work), self.below, work);
+            let size = (size.0, size.1 + self.below);
+            let cur = (f32::from(b.size.width), f32::from(b.size.height));
             self.resizing_until = Some(std::time::Instant::now() + Duration::from_millis(400));
             // Not from inside this update: SetWindowPos delivers the new size at once, while the
             // app is still borrowed, and GPUI drops it ("handling resize: RefCell already
@@ -444,6 +453,26 @@ impl LookWindow {
         }
         self.title = prepared.title.into();
         self.load(window, cx, !draw_after_resize);
+    }
+
+    /// Makes the window higher for controls that came under the picture, or lower again. Without it the picture is fitted into what is
+    /// left, and bars stand beside it (as in issue 1262).
+    fn make_room(&mut self, below: f32, window: &mut Window, cx: &mut Context<Self>) {
+        if window.is_fullscreen() || window.is_maximized() || self.user_size.is_some() {
+            return;
+        }
+        let (hwnd, scale, more) = (self.hwnd, window.scale_factor(), below - self.below);
+        self.below = below;
+        self.resizing_until = Some(std::time::Instant::now() + Duration::from_millis(400));
+        // Not from inside this update, see `apply`. The window is measured there too: what `apply` asked for just now may still wait.
+        cx.spawn_in(window, async move |_, _| {
+            let Some((r, _)) = rf_win::window::rect(hwnd) else { return };
+            let w = rf_win::look::win::work_area_of(hwnd);
+            let old = Rect { x: r[0] as f32 / scale, y: r[1] as f32 / scale, w: (r[2] - r[0]) as f32 / scale, h: (r[3] - r[1]) as f32 / scale };
+            let new = geometry::grow_down(old, more, Rect { x: w[0], y: w[1], w: w[2], h: w[3] });
+            rf_win::look::win::set_rect(hwnd, [new.x, new.y, new.w, new.h], scale);
+        })
+        .detach();
     }
 
     /// Yeni dosyayı gösterir (aynı pencerede).
@@ -488,7 +517,7 @@ impl LookWindow {
                 last = now;
                 if reload {
                     let _ = this.update_in(cx, |v, window, cx| {
-                        if v.path == path {
+                        if v.path == path && !v.viewer.follows_files() {
                             v.reload_viewer(false, window, cx);
                         }
                     });
@@ -572,26 +601,30 @@ impl LookWindow {
         if self.other.is_some() || !super::system::from_app(cx) {
             return;
         }
-        crate::look::app::delete(self.path.clone(), permanently);
+        let Some(path) = self.viewer.current(&self.path, cx) else { return };
+        crate::look::app::delete(path, permanently);
     }
 
-    fn open_file(&self) {
-        let p = self.path.clone();
+    /// False when there is no file to open (a missing frame of a sequence): the window stays then.
+    fn open_file(&self, cx: &App) -> bool {
+        let Some(p) = self.viewer.current(&self.path, cx) else { return false };
         rf_win::sta::run(move |_| {
             crate::open_rules_page::follow_file();
             if let Err(e) = rf_win::openrules::open(&p) {
                 log::warn!("look open: {e:#}");
             }
         });
+        true
     }
 
     /// Windows' share sheet for the shown file, over DirectLook's window (`rf_win::share`, issue 48).
     fn share(&self, window: &Window, cx: &mut App) {
-        crate::share::open(hwnd_of(window), vec![self.path.clone()], cx);
+        let Some(path) = self.viewer.current(&self.path, cx) else { return };
+        crate::share::open(hwnd_of(window), vec![path], cx);
     }
 
-    fn open_with(&self) {
-        let p = self.path.clone();
+    fn open_with(&self, cx: &App) {
+        let Some(p) = self.viewer.current(&self.path, cx) else { return };
         rf_win::sta::run(move |_| {
             if let Err(e) = rf_win::shell::open_with(&p) {
                 log::warn!("look open with: {e:#}");
@@ -679,11 +712,12 @@ impl LookWindow {
             // (the menu's "Open with" picture: the arrow out of a square looked the same as Open's, Discord thread 1578286199330836593)
             .child(
                 self.button("look-openwith", L::LayoutGrid, t!("Birlikte aç").into(), false, p)
-                    .on_click(cx.listener(|v, _, _, _| v.open_with())),
+                    .on_click(cx.listener(|v, _, _, cx| v.open_with(cx))),
             )
-            .child(self.button("look-open", L::ExternalLink, run_tip, false, p).on_click(cx.listener(|v, _, window, _| {
-                v.open_file();
-                window.remove_window();
+            .child(self.button("look-open", L::ExternalLink, run_tip, false, p).on_click(cx.listener(|v, _, window, cx| {
+                if v.open_file(cx) {
+                    window.remove_window();
+                }
             })))
             .when(show_reload, |d| {
                 d.child(self.button("look-reload", L::RefreshCw, t!("Yeniden yükle").into(), false, p).on_click(cx.listener(|v, _, window, cx| {
@@ -760,7 +794,9 @@ impl LookWindow {
                 })))
             })
             .child(item("more-copy", t!("Yolu kopyala")).on_click(cx.listener(|v, _, _, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(v.path.to_string_lossy().into_owned()));
+                if let Some(path) = v.viewer.current(&v.path, cx) {
+                    cx.write_to_clipboard(ClipboardItem::new_string(path.to_string_lossy().into_owned()));
+                }
                 v.more_open = false;
                 cx.notify();
             })))
@@ -821,6 +857,13 @@ fn file_title(p: &std::path::Path) -> SharedString {
 impl Render for LookWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         super::trace::mark("pencere çizildi");
+        if let Some(title) = self.viewer.title(cx).filter(|t| *t != self.title.as_ref()) {
+            window.set_window_title(&title);
+            self.title = title.into();
+        }
+        if let Some(below) = self.viewer.below(cx).filter(|b| *b != self.below) {
+            self.make_room(below, window, cx);
+        }
         let p = Palette::for_window(window).on_material(super::backdrop(cx.global::<LookSettings>()), window);
         let overlay = self.overlay_titlebar;
         let show_bar = !overlay || self.chrome_shown || self.more_open;
@@ -877,8 +920,9 @@ impl Render for LookWindow {
                     "escape" if v.viewer.on_key(k, m, window, cx) => cx.notify(),
                     "escape" | "space" => window.remove_window(),
                     "enter" => {
-                        v.open_file();
-                        window.remove_window();
+                        if v.open_file(cx) {
+                            window.remove_window();
+                        }
                     }
                     // Delete: the shown file is deleted from the list it was opened from (the list asks, as its own Delete does), and
                     // the next one is shown. A viewer that uses the key itself has it first.
@@ -912,7 +956,11 @@ impl Render for LookWindow {
                             crate::look::app::step(matches!(k, "right" | "down"));
                         }
                     }
-                    _ => {}
+                    _ => {
+                        if v.viewer.on_key(k, m, window, cx) {
+                            cx.notify();
+                        }
+                    }
                 }
             }))
             .map(|d| {

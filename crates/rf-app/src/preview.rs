@@ -18,6 +18,9 @@ use crate::theme::{self, Palette};
 // the same pane laid out for a wide and low box (setting preview_position = bottom)
 #[path = "preview_wide.rs"]
 mod wide;
+// a frame of an image sequence plays the sequence
+#[path = "preview_film.rs"]
+mod film;
 
 const TEXT_LIMIT: usize = 48 * 1024;
 /// A longer line is shown in pieces (see `break_long_lines`).
@@ -93,6 +96,7 @@ pub struct Preview {
     large: bool,
     /// Quick Look: size of the visual box (measured while painting).
     ql_box: std::cell::Cell<(f32, f32)>,
+    film: Option<film::Film>,
     /// Archive top level / shortcut target for the current target.
     extra: Option<(PathBuf, Extra)>,
     _extra_task: Option<Task<()>>,
@@ -457,6 +461,7 @@ impl Preview {
             _visibility_sub: None,
             large: false,
             ql_box: Default::default(),
+            film: None,
             extra: None,
             _extra_task: None,
             player: None,
@@ -654,7 +659,8 @@ impl Preview {
                 .into_any_element()
         } else {
             self.hide_host();
-            let thumb = self.thumb_or_hold(&dir, &e, 1280, cx);
+            self.look_for_film(&path, &e, 1280, cx);
+            let thumb = self.film_picture(cx).or_else(|| self.thumb_or_hold(&dir, &e, 1280, cx));
             match thumb {
                 Some(im) => {
                     // fit by hand: GPUI sizes images by their aspect ratio from the width, which
@@ -717,6 +723,7 @@ impl Preview {
             // absolute child = a definite box, so `contain` fits instead of overflowing
             .child(div().flex_1().min_h_0().w_full().relative().overflow_hidden().child(div().absolute().inset_0().child(visual)))
             .when(playable, |c| c.child(self.render_player_bar(&p, video, cx)))
+            .children(self.film_bar(!p.dark, self.ql_box.get().0, cx))
             .child(
                 h_flex()
                     .w_full()
@@ -1513,6 +1520,7 @@ impl Preview {
             let _ = this.update(cx, |_, cx| cx.notify());
         }));
         self.stop_player();
+        self.film = None;
         self.pdf = None;
         self.exr = None;
         self._autoplay_task = None;
@@ -2101,7 +2109,8 @@ impl Preview {
                 };
                 pane_picture_px(logical * window.scale_factor())
             };
-            let thumb = self.thumb_or_hold(&dir, &e, want, cx);
+            self.look_for_film(&path, &e, want, cx);
+            let thumb = self.film_picture(cx).or_else(|| self.thumb_or_hold(&dir, &e, want, cx));
             // Settings › "Windows' icons while pictures load" › "Preview pane": what has no picture shows Windows' own big icon for its
             // type (a folder's, a program's own), as Explorer's preview pane does, instead of ours
             let preview_win_icons = cx.global::<crate::settings::Settings>().effective_windows_preview_icons().applies(e.is_dir());
@@ -2136,6 +2145,7 @@ impl Preview {
         // A horizontal line under the picture starts a drag that makes the picture taller or shorter (issue 1133). Where the picture
         // fills the pane (no file details) there is no line: it already takes the pane's whole height.
         let resizable_picture = !fill && !text_only;
+        let pane_w = cx.global::<crate::settings::Settings>().preview_width - 24.;
         col = col
             .when(!text_only, |c| {
                 if !resizable_picture {
@@ -2156,6 +2166,7 @@ impl Preview {
                 }
             })
             .when(playable, |c| c.child(self.render_player_bar(&p, video, cx)))
+            .children(self.film_bar(!p.dark, pane_w, cx))
             .child(
                 div()
                     .text_sm()
