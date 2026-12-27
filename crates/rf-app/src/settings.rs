@@ -1827,6 +1827,14 @@ dock_own_notifications = 3
         assert!(Settings::parse_lenient(&toml::to_string_pretty(&custom).unwrap()).unwrap().dual_pane_status);
     }
 
+    /// Both panes look alike until the user asks for a difference.
+    #[test]
+    fn dim_inactive_pane_defaults_off_and_round_trips() {
+        assert!(!Settings::default().dim_inactive_pane);
+        let custom = Settings { dim_inactive_pane: true, ..Default::default() };
+        assert!(Settings::parse_lenient(&toml::to_string_pretty(&custom).unwrap()).unwrap().dim_inactive_pane);
+    }
+
     /// The panes' own Back and Up buttons are a new way of the strip: off until the user turns them on, and kept once on.
     #[test]
     fn pane_nav_buttons_default_off_and_round_trip() {

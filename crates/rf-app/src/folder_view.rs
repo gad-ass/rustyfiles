@@ -2112,6 +2112,8 @@ pub struct FolderView {
     network_share_password: Option<(String, String)>,
     /// Set by the workspace while this view is one of two panes.
     pub(crate) dual: bool,
+    /// Set by the workspace: the other pane is in front and Settings → `dim_inactive_pane` mutes this one.
+    pub(crate) behind: bool,
     /// Set by the workspace while the two panes of this view's tab are compared (Shift+F2).
     pub(crate) compare: Option<compare::CompareLink>,
     /// Set by the workspace: this is the pane that owns the settings page's glass lens (the focused pane, when it shows Settings). The
@@ -2818,6 +2820,7 @@ impl FolderView {
             #[cfg(target_os = "linux")]
             network_share_password: None,
             dual: false,
+            behind: false,
             compare: None,
             lens_owner: false,
             library_save: None,
@@ -3619,13 +3622,18 @@ impl FolderView {
         .detach();
     }
 
+    /// The window's palette; muted in a pane that stands back (`behind`).
+    fn palette(&self, window: &Window) -> Palette {
+        Palette::for_pane(window, self.behind)
+    }
+
     fn render_col_rows(&mut self, range: std::ops::Range<usize>, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let list_text = crate::settings::list_text_px(window);
         let hover_select = cx.global::<crate::settings::Settings>().select_on_hover;
         let ext = ExtDisplay::from_settings(cx.global::<crate::settings::Settings>());
         let alternating = cx.global::<crate::settings::Settings>().alternating_rows;
         let heat_now = cx.global::<crate::settings::Settings>().heatmap.then(now_ms);
-        let p = Palette::for_window(window);
+        let p = self.palette(window);
         let row_icons = icons::RowIcons::new(cx.global::<crate::settings::Settings>(), p.dark, px(COL_ROW_H));
         // Settings › "Colour file names by type" (issue 2324)
         let name_colors = crate::themes::name_colors(cx.global::<crate::settings::Settings>().file_type_colors, p.dark);
@@ -7616,7 +7624,7 @@ impl FolderView {
         let last = self.list_cols.partition_point(|&(x, _)| x <= off + width);
         let mut g = GridCellCtx {
             hover_select: cx.global::<crate::settings::Settings>().select_on_hover,
-            p: Palette::for_window(window),
+            p: self.palette(window),
             tile_w: px(LIST_COL_MIN),
             row_h,
             thumb_px: picture_px(self.grid_thumb_px(), px(20.), window.scale_factor()),
@@ -7624,7 +7632,7 @@ impl FolderView {
             visual_px: px(20.),
             ext,
             renamed: self.renamed.clone(),
-            hover: Palette::for_window(window).hover,
+            hover: self.palette(window).hover,
             compare_marks: self.compare_marks(cx),
             heat_now: cx.global::<crate::settings::Settings>().heatmap.then(now_ms),
             a11y: window.is_a11y_active(),
@@ -7872,7 +7880,7 @@ impl FolderView {
     /// by the units above it, and the rest of its units only keep its height (as the grouped Grid's slices do).
     fn render_photo_units(&mut self, range: std::ops::Range<usize>, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let layout = self.photo_layout_now();
-        let p = Palette::for_window(window);
+        let p = self.palette(window);
         let hover_select = cx.global::<crate::settings::Settings>().select_on_hover;
         let scale = window.scale_factor();
         let step = GRID_SIZES[self.grid_size as usize].2;
@@ -7950,7 +7958,7 @@ impl FolderView {
         }
         let hover_select = cx.global::<crate::settings::Settings>().select_on_hover;
         let alternating = cx.global::<crate::settings::Settings>().alternating_rows;
-        let p = Palette::for_window(window);
+        let p = self.palette(window);
         let cols = self.grid_cols.max(1);
         let (tile_w, row_h, thumb_px) = (self.grid_cell_w(cx), self.grid_row_h(), self.grid_thumb_px());
         let style = self.grid_style;
@@ -8551,7 +8559,7 @@ impl FolderView {
             // (the picture hides the cell's own fill: the selection is drawn over it, never more opaque than a theme's own accent wash.
             // WHY: a theme may set `selection` to a solid colour (theme.toml), fine under a row's text, but laid over a picture it hid
             // the picture: the selected one drew as an empty box, Discord thread 1584598267558232173)
-            .when(selected && !renaming_here, |d| d.child(div().absolute().inset_0().rounded(px(4.)).border_2().border_color(p.accent).bg(photo_wash(theme::selected_item(&p, cx)))))
+            .when(selected && !renaming_here, |d| d.child(div().absolute().inset_0().rounded(px(4.)).border_2().border_color(p.selection_accent()).bg(photo_wash(theme::selected_item(&p, cx)))))
             .when_some(sync_mark, |d, mark| {
                 d.child(mark.absolute().right(px(6.)).bottom(px(6.)).size(px(22.)).rounded_full().bg(gpui::black().opacity(0.8)).justify_center())
             })
@@ -8606,7 +8614,7 @@ impl FolderView {
             .rounded(theme::RADIUS)
             // tiles: quiet fill + a thin accent outline (a pill would read as a crop)
             // (while it is renamed the text box's frame is the only one: two frames, one inside the other, discussion 610)
-            .when(selected && !renaming_here, |d| d.bg(theme::selected_item(&p, cx)).border_1().border_color(p.selection_border))
+            .when(selected && !renaming_here, |d| d.bg(theme::selected_item(&p, cx)).border_1().border_color(p.selected_border()))
             .when(selected && renaming_here, |d| d.bg(theme::selected_item(&p, cx)).border_1().border_color(transparent_black()))
             .when(!selected, |d| d.border_1().border_color(transparent_black()))
             // the keyboard cursor during a Ctrl+arrow walk: an inner accent ring, and a stronger accent wash on a selected item (see
@@ -9615,7 +9623,7 @@ impl FolderView {
                 .text_color(p.text)
                 .cursor_pointer()
                 .aria_label("..")
-                .when(focused, |d| d.bg(p.selection).border_1().border_color(p.selection_border))
+                .when(focused, |d| d.bg(p.selected_fill()).border_1().border_color(p.selected_border()))
                 .when(!focused, |d| d.hover(|s| s.bg(p.hover)))
                 .on_mouse_down(
                     MouseButton::Left,
@@ -12148,7 +12156,7 @@ impl FolderView {
         }
         // (the empty lines after the last one draw nothing: see `tail_lines`)
         let range = range.start.min(total)..range.end.min(total);
-        let p = Palette::for_window(window);
+        let p = self.palette(window);
         // the items a copy or a move is still writing here (a folder copied in shows up before its files are all in)
         let arriving = self.location().path().map(crate::status_center::arriving_names_in).unwrap_or_default();
         let list_text = crate::settings::list_text_px(window);
@@ -12462,7 +12470,7 @@ impl FolderView {
                 // the focused one of several outside a focus walk: quiet accent outline, an overlay as above (issue 276)
                 // (with Total Commander's keys the arrows walk too, so the ring above covers its cursor)
                 .when(!self.focus_walk && cursor_outline(is_cursor, selected, self.selected.len(), false, self.tc_on), |d| {
-                    d.child(div().absolute().inset_0().rounded(theme::RADIUS_SM).border_1().border_color(p.selection_border))
+                    d.child(div().absolute().inset_0().rounded(theme::RADIUS_SM).border_1().border_color(p.selected_border()))
                 })
                 .on_mouse_down(
                     MouseButton::Left,
@@ -13616,7 +13624,7 @@ impl FolderView {
                     } else {
                         crate::rtl::at_start(div().text_sm(), labels[i].clone())
                     })
-                    .when(picked(0, i, &path), |d| d.bg(p.selection).border_color(p.accent).child(home_reveal_probe(home_probe_view.clone())))
+                    .when(picked(0, i, &path), |d| d.bg(p.selected_fill()).border_color(p.selection_accent()).child(home_reveal_probe(home_probe_view.clone())))
                     .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| this.home_tile_click(path.clone(), ev, cx)))
                     // the sidebar's menu for the folder (Open in a new tab, Remove from the sidebar, …), as the drive tiles have it
                     // (a Discord report: Quick access items had no right-click menu)
@@ -13735,7 +13743,7 @@ impl FolderView {
                                 .child(Icon::new(L::ChartPie).size(icon::SM).text_color(p.text_secondary))
                                 .into_any_element()
                         })
-                        .when(picked(drive_tile.0, drive_tile.1, &root), |d| d.bg(p.selection).border_color(p.accent).child(home_reveal_probe(home_probe_view.clone())))
+                        .when(picked(drive_tile.0, drive_tile.1, &root), |d| d.bg(p.selected_fill()).border_color(p.selection_accent()).child(home_reveal_probe(home_probe_view.clone())))
                         .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| this.home_tile_click(root.clone(), ev, cx)))
                         .on_mouse_down(
                             MouseButton::Right,
@@ -13829,7 +13837,7 @@ impl FolderView {
                                 )
                             }),
                     )
-                    .when(picked(drive_tile.0, drive_tile.1, &root), |d| d.bg(p.selection).border_color(p.accent).child(home_reveal_probe(home_probe_view.clone())))
+                    .when(picked(drive_tile.0, drive_tile.1, &root), |d| d.bg(p.selected_fill()).border_color(p.selection_accent()).child(home_reveal_probe(home_probe_view.clone())))
                     .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| this.home_tile_click(root.clone(), ev, cx)))
                     .on_mouse_down(
                         MouseButton::Right,
@@ -13946,7 +13954,7 @@ impl FolderView {
                                     .child(div().text_xs().text_color(p.text_secondary).overflow_hidden().text_ellipsis().whitespace_nowrap().child(shown_target)),
                             ),
                     )
-                    .when(picked(4, i, &target), |d| d.bg(p.selection).border_color(p.accent).child(home_reveal_probe(home_probe_view.clone())))
+                    .when(picked(4, i, &target), |d| d.bg(p.selected_fill()).border_color(p.selection_accent()).child(home_reveal_probe(home_probe_view.clone())))
                     .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| this.home_tile_click(target.clone(), ev, cx))),
             );
         }
@@ -16135,13 +16143,13 @@ fn empty_state(p: &Palette, icon: L, title: String, sub: &'static str) -> impl I
 /// from the selection's own thin outline (and from a Photos picture's 2 px selection ring at the edge), and it follows the user's
 /// accent and the light and dark themes. Absolutely placed: the item's content does not move.
 fn focus_ring(p: &Palette, radius: Pixels) -> Div {
-    div().absolute().top(px(2.)).bottom(px(2.)).left(px(2.)).right(px(2.)).rounded(radius - px(2.)).border_2().border_color(p.accent)
+    div().absolute().top(px(2.)).bottom(px(2.)).left(px(2.)).right(px(2.)).rounded(radius - px(2.)).border_2().border_color(p.selection_accent())
 }
 
 /// A selected item under the walking cursor: the selection's fill with a little more of the accent, a step above its selected
 /// neighbours (a little more in the dark theme, where a pale wash disappears, as in `theme::accent_wash_amount`).
 fn focus_walk_fill(p: &Palette) -> Hsla {
-    theme::wash(p.selection, p.accent, if p.dark { 0.16 } else { 0.12 })
+    theme::wash(p.selected_fill(), p.selection_accent(), if p.dark { 0.16 } else { 0.12 })
 }
 
 /// How far a tile's rename field is lifted when it stands in a row: its first line sat 2 px lower than the name (issue 1146).
@@ -16362,7 +16370,7 @@ impl Render for FolderView {
                 }
             });
         }
-        let p = Palette::for_window(window);
+        let p = self.palette(window);
         if self.view_mode == ViewMode::Details {
             self.refresh_auto_cols(window, cx);
         }
@@ -16424,6 +16432,13 @@ impl Render for FolderView {
             }
             Location::RecycleBin => {
                 let rv = self.bin_view(cx);
+                if rv.read(cx).behind != self.behind {
+                    let behind = self.behind;
+                    rv.update(cx, |r, cx| {
+                        r.behind = behind;
+                        cx.notify();
+                    });
+                }
                 self.wrap_nav_anim(div().size_full().child(rv).into_any_element(), true)
             }
             _ => self.render_details(&p, window, cx),

@@ -1688,6 +1688,9 @@ pub struct Settings {
     pub dual_pane_tab_card: bool,
     /// In dual pane each pane has its folders, files and selection under it, not only the active one's in the status bar. Off.
     pub dual_pane_status: bool,
+    /// In dual pane the pane not in front stands back: its ground a shade off and its selection weaker, so the bright selection is the
+    /// one the keys act on. Off.
+    pub dim_inactive_pane: bool,
     /// The share of the tab the first pane takes (the left one, or the upper one when stacked): the divider between the two panes is
     /// dragged (issue 284: "I kept trying to drag the middle divider, but I cannot"). 0.5 is the middle.
     pub dual_pane_split: f32,
@@ -3149,6 +3152,7 @@ impl Default for Settings {
             dual_pane_tab_titles: false,
             dual_pane_tab_card: false,
             dual_pane_status: false,
+            dim_inactive_pane: false,
             dual_pane_split: 0.5,
             menu: MenuPrefs::default(),
             convert_defaults: Default::default(),
