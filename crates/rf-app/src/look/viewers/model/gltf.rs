@@ -1,9 +1,9 @@
 //! Uncompressed triangle primitives, each where its node stands in the scene. A sidecar buffer is in or below the model's folder, never at a URL.
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
-use std::{path::{Path, PathBuf}, sync::atomic::Ordering::Relaxed};
-use super::{FILE, read_all, mesh::{Alpha, Corner, Material, Mesh, MAX, PARTS, PLAIN, Point, TooLarge, xyz, u32_at}};
-use super::place::Place;
+use std::{collections::HashMap, path::{Path, PathBuf}, sync::atomic::Ordering::Relaxed};
+use super::{FILE, read_all, mesh::{Alpha, Corner, Material, Mesh, MAX, PARTS, Point, TooLarge, xyz, u32_at}};
+use super::{folder::Folder, place::Place, texture::Source};
 
 fn base64(s: &str) -> Result<Vec<u8>> {
     let mut out = Vec::new();
@@ -68,7 +68,7 @@ fn accessor<'a>(doc: &Value, data: &'a [u8], id: &Value, kind: &str) -> Result<(
     ensure!(view["buffer"] == 0 && a["sparse"].is_null());
     ensure!(a["type"] == kind, "type");
     let size = match (num(&a["componentType"])?, kind) {
-        (5126, "VEC3") => 12,
+        (5126, "VEC3") => 12, (5126, "VEC2") => 8,
         (5121, "SCALAR") => 1, (5123, "SCALAR") => 2, (5125, "SCALAR") => 4,
         _ => anyhow::bail!("type"),
     };
@@ -162,18 +162,43 @@ pub fn read(path: &Path, data: &[u8], mesh: &mut Mesh) -> Result<()> {
         };
         owned.as_slice()
     } else { bin };
-    let materials: Vec<u16> = doc["materials"].as_array().into_iter().flatten().map(|m| {
+    let mut folder = None;
+    let mut load = |mesh: &mut Mesh, image: &Value| -> Option<usize> {
+        let source = if let Some(uri) = image["uri"].as_str() {
+            if uri.starts_with("data:") { Source::bytes(base64(uri.split_once(";base64,")?.1).ok()?) }
+            else { Source::File(folder.get_or_insert_with(|| Folder::of(path)).find(&plain(uri))?) }
+        } else {
+            let view = &doc["bufferViews"][image["bufferView"].as_u64()? as usize];
+            if view["buffer"] != 0 { return None; }
+            let from = view["byteOffset"].as_u64().unwrap_or(0) as usize;
+            let part = bytes.get(from..)?.get(..view["byteLength"].as_u64()? as usize)?;
+            // (a damaged file can give the same bytes to thousands of pictures)
+            mesh.room.take(part.len()).ok()?;
+            Source::bytes(part.to_vec())
+        };
+        mesh.picture(source)
+    };
+    // (one that cannot be read is not tried again for every material that names it)
+    let mut known: HashMap<usize, Option<usize>> = HashMap::new();
+    let mut picture = |mesh: &mut Mesh, id: &Value| -> Option<usize> {
+        let texture = &doc["textures"][id["index"].as_u64()? as usize];
+        let number = texture["source"].as_u64().or_else(|| texture["extensions"]["EXT_texture_webp"]["source"].as_u64())? as usize;
+        *known.entry(number).or_insert_with(|| load(mesh, &doc["images"][number]))
+    };
+    // (as many as can have a number; the rest look as if they had none)
+    let materials = doc["materials"].as_array().into_iter().flatten().take(u16::MAX as usize).map(|m| {
+        ensure!(!mesh.closed.load(Relaxed), "closed");
         let factor = &m["pbrMetallicRoughness"]["baseColorFactor"];
+        let texture = picture(mesh, &m["pbrMetallicRoughness"]["baseColorTexture"]);
         let through = m["extensions"]["KHR_materials_transmission"]["transmissionFactor"].as_f64().unwrap_or(0.) as f32;
         let alpha = match m["alphaMode"].as_str() {
+            Some("MASK") => Alpha::Cut(m["alphaCutoff"].as_f64().unwrap_or(0.5) as f32),
             Some("BLEND") => Alpha::Glass(factor[3].as_f64().unwrap_or(1.) as f32*(1.-0.6*through)),
             _ if through > 0. => Alpha::Glass(1.-0.6*through),
             _ => Alpha::None,
         };
-        // (a picture is not read, and white would be wrong for it)
-        let painted = !m["pbrMetallicRoughness"]["baseColorTexture"].is_null();
-        mesh.add(Material { color: if painted { PLAIN } else { std::array::from_fn(|k| factor[k].as_f64().unwrap_or(1.) as f32) }, alpha })
-    }).collect();
+        Ok(mesh.add(Material { color: std::array::from_fn(|k| factor[k].as_f64().unwrap_or(1.) as f32), texture, alpha }))
+    }).collect::<Result<Vec<u16>>>()?;
     let (mut budget, mut parts) = (12*MAX, PARTS);
     let room = mesh.room;
     for (id, place) in scene(&doc)? {
@@ -204,9 +229,15 @@ pub fn read(path: &Path, data: &[u8], mesh: &mut Mesh) -> Result<()> {
                 normals = mesh.room.list(points.len())?;
                 for b in all.take(points.len()) { normals.push(facing.direction(xyz(b,0)?.map(f64::from)).map(|v| v as f32)); }
             }
+            let set = p["material"].as_u64().map_or(0, |m| doc["materials"][m as usize]["pbrMetallicRoughness"]["baseColorTexture"]["texCoord"].as_u64().unwrap_or(0));
+            let mut uvs: Vec<[f32; 2]> = Vec::new();
+            if let Ok((_, all)) = accessor(&doc, bytes, &p["attributes"][format!("TEXCOORD_{set}")], "VEC2") {
+                uvs = mesh.room.list(points.len())?;
+                for b in all.take(points.len()) { uvs.push([f32::from_bits(u32_at(b,0)?), f32::from_bits(u32_at(b,4)?)]); }
+            }
             let material = p["material"].as_u64().and_then(|m| materials.get(m as usize)).copied().unwrap_or(0);
             for tri in ids.chunks_exact(3) {
-                let corners = [0,1,2].map(|k| Corner { normal: normals.get(tri[k]).copied().unwrap_or_default() });
+                let corners = [0,1,2].map(|k| Corner { normal: normals.get(tri[k]).copied().unwrap_or_default(), uv: uvs.get(tri[k]).copied().unwrap_or_default() });
                 mesh.dressed(&points,tri,&corners,material)?;
             }
         }

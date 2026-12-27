@@ -4,6 +4,7 @@ mod place;
 mod room;
 mod folder;
 mod smooth;
+mod texture;
 mod fbx;
 mod gltf;
 mod raster;
@@ -156,7 +157,7 @@ struct Model {
     /// Waits until the model has stopped turning.
     still: Option<Task<()>>,
     quality: Quality,
-    /// Its rounded shapes came after the last drawing began.
+    /// Its pictures came after the last drawing began.
     changed: bool,
     image: Option<Arc<RenderImage>>,
 }
@@ -171,7 +172,7 @@ impl Model {
         self.paint(mesh, self.image.is_none(), cx);
     }
 
-    /// The model is shown first; its rounded shapes come when they are ready.
+    /// The model is shown first; its pictures and rounded shapes come when they are ready.
     fn finish(&mut self, mesh: Arc<Mesh>, cx: &mut Context<Self>) {
         let quality = self.quality;
         let work = cx.background_spawn(async move { mesh.finish(&quality) });

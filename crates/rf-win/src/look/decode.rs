@@ -778,7 +778,8 @@ pub const TEXTURE_FILE: usize = (256 << 20) + 4096;
 /// known before it is read.
 pub fn decode_texture(bytes: &[u8], max_side: u32) -> anyhow::Result<Decoded> {
     use image::ImageFormat as F;
-    /// Pictures from 32 million pixels up are read one at a time: a set of 8K ones would take gigabytes together.
+    /// Pictures from 32 million pixels or 128 MB up are read one at a time, and those in linear light always: a set of them would
+    /// take gigabytes together.
     static LARGE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     anyhow::ensure!(bytes.len() <= TEXTURE_FILE, "too large");
     let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
@@ -789,11 +790,15 @@ pub fn decode_texture(bytes: &[u8], max_side: u32) -> anyhow::Result<Decoded> {
     anyhow::ensure!(format != F::OpenExr || exr_window_fits(bytes), "too large");
     reader.set_format(format);
     reader.limits(decode_limits());
-    let (w, h) = reader.into_dimensions()?;
+    let (w, h, unpacked) = {
+        let decoder = reader.into_decoder()?;
+        let (w, h) = decoder.dimensions();
+        (w, h, decoder.total_bytes())
+    };
     let pixels = u64::from(w) * u64::from(h);
     // 8K, or 4K where a pixel takes 16 bytes
     anyhow::ensure!(pixels > 0 && pixels <= if light { 1 << 24 } else { 1 << 26 }, "too large");
-    let _turn = (pixels >= 1 << 25).then(|| LARGE.lock().unwrap_or_else(|e| e.into_inner()));
+    let _turn = (light || pixels >= 1 << 25 || unpacked >= 1 << 27).then(|| LARGE.lock().unwrap_or_else(|e| e.into_inner()));
     let mut decoded = if format == F::Tga {
         let whole = DynamicImage::from_decoder(image::codecs::tga::TgaDecoder::new(Cursor::new(bytes))?)?;
         let frames = vec![(to_bgra(shrink(whole.into_rgba8(), max_side)), 0)];

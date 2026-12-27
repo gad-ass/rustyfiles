@@ -4539,6 +4539,9 @@ pub mod look {
             let (width, height) = reader.into_dimensions()?;
             let pixels = u64::from(width) * u64::from(height);
             anyhow::ensure!(pixels > 0 && pixels <= 1 << 26, "too large");
+            // (large ones one at a time: a set of them would take gigabytes together)
+            static LARGE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let _turn = (pixels >= 1 << 24).then(|| LARGE.lock().unwrap_or_else(|e| e.into_inner()));
             let img = open()?.decode()?.into_rgba8();
             let frame = crate::thumbnails::to_bgra(&crate::thumbnails::fit(img, max_side.max(16)));
             Ok(Decoded { source: DecodedSource::Image, frames: vec![(frame, 0)], orientation: 1, exif: Vec::new(), width, height })

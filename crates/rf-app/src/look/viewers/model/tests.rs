@@ -303,11 +303,11 @@ fn model_lists_share_one_limit() {
     assert!(room.list::<u32>(20).is_ok() && room.list::<u32>(6).is_err() && room.list::<u32>(5).is_ok() && room.take(1).is_err());
     assert!(Room::default().list::<u32>(usize::MAX/2).is_err());
     // one cube fits, and any number of them after each other; not its lists all at once
-    let cube = |parts: &[(i64, i64, &str)], bytes| { let mut m = Mesh { room: Room::of(bytes), ..Mesh::default() }; super::fbx::read(fbx(parts).as_bytes(), &mut m).map(|_| m.triangles.len()) };
+    let cube = |parts: &[(i64, i64, &str)], bytes| { let mut m = Mesh { room: Room::of(bytes), ..Mesh::default() }; super::fbx::read(Path::new("x"), fbx(parts).as_bytes(), &mut m).map(|_| m.triangles.len()) };
     assert_eq!(cube(&[(2,0,"")],928).unwrap(),12);
     assert!(cube(&[(2,0,"")],500).is_err());
     let many: Vec<_> = (2..100).map(|i| (i,0,"")).collect();
-    assert_eq!(cube(&many,98*384+544).unwrap(),98*12);
+    assert_eq!(cube(&many,98*384+600).unwrap(),98*12);
 }
 
 #[test]
@@ -431,7 +431,155 @@ fn model_fills_the_picture_and_stays_inside_while_it_turns() {
     assert!((720..=745).contains(&widest), "{widest}");
 }
 
+/// A picture of four fields: red and green above, blue and white below.
+fn fields() -> Vec<u8> {
+    const N: u32 = 64;
+    let mut b = b"BM".to_vec();
+    for n in [54+N*N*4, 0, 54, 40, N, N] { b.extend(n.to_le_bytes()); }
+    for n in [1u16, 32] { b.extend(n.to_le_bytes()); }
+    for n in [0, N*N*4, 2835, 2835, 0, 0] { b.extend(n.to_le_bytes()); }
+    // (the lowest line first)
+    for y in 0..N { for x in 0..N {
+        b.extend(match (y < N/2, x < N/2) { (false,true) => [0,0,255,255], (false,false) => [0,255,0,255], (true,true) => [255,0,0,255], _ => [255; 4] });
+    } }
+    b
+}
+
 const FRONT: Camera = Camera { yaw: 0., pitch: 0., zoom: 1., wire: false };
+
+/// The colours in the middle of the four fields, as red, green and blue; None where nothing is drawn.
+fn four(m: &Mesh) -> [Option<[u8; 3]>; 4] {
+    let d = draw(m,FRONT);
+    let shown: Vec<_> = (0..480_000).filter(|i| d.data[i*4+3] != 0).map(|i| (i%800, i/800)).collect();
+    let (l, r) = (shown.iter().map(|p| p.0).min().unwrap(), shown.iter().map(|p| p.0).max().unwrap());
+    let (t, b) = (shown[0].1, shown[shown.len()-1].1);
+    [(1,1),(3,1),(1,3),(3,3)].map(|(x,y)| {
+        let p = &d.data[((t+(b-t)*y/4)*800+l+(r-l)*x/4)*4..][..4];
+        (p[3] != 0).then(|| [p[2],p[1],p[0]])
+    })
+}
+
+fn has_the_fields(m: &Mesh) -> bool {
+    let bright = four(m).map(|p| p.unwrap().map(|v| v > 100));
+    bright == [[true,false,false],[false,true,false],[false,false,true],[true; 3]]
+}
+
+struct Files(std::path::PathBuf);
+impl Files {
+    fn new(name: &str) -> Self {
+        let folder = std::env::temp_dir().join(format!("rf-model-{name}-{}",std::process::id()));
+        std::fs::create_dir_all(folder.join("model/textures")).unwrap();
+        Self(folder)
+    }
+    fn put(&self, name: &str, bytes: impl AsRef<[u8]>) { std::fs::write(self.0.join(name),bytes).unwrap(); }
+    fn open(&self, name: &str) -> Mesh {
+        let path = self.0.join(name);
+        let mesh = read(&path,path.extension().unwrap().to_str().unwrap(),&std::fs::read(&path).unwrap()).unwrap();
+        mesh.finish(&Default::default());
+        mesh
+    }
+}
+impl Drop for Files { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+
+const WALL: &str = "mtllib wall.mtl\nv 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nusemtl wall\nf 1/1 2/2 3/3 4/4\n";
+
+#[test]
+fn model_obj_pictures_come_from_its_own_folder_only() {
+    let files = Files::new("obj");
+    files.put("model/wall.obj",WALL);
+    // a path on another computer: only the name counts, in capitals or not
+    files.put("model/wall.mtl","newmtl wall\nKd 0 0 0\nmap_Kd -s 1 1 1 D:\\work\\Fields.BMP\n");
+    files.put("model/textures/fields.bmp",fields());
+    assert!(has_the_fields(&files.open("model/wall.obj")));
+    // one that is there, but not in the model's folder
+    files.put("outside.bmp",fields());
+    let grey = four(&mesh("obj",WALL));
+    for name in ["../outside.bmp".to_string(), files.0.join("outside.bmp").display().to_string()] {
+        files.put("model/wall.mtl",format!("newmtl wall\nmap_Kd {name}\n"));
+        let m = files.open("model/wall.obj");
+        assert!(m.sources.is_empty() && four(&m) == grey, "{name}");
+    }
+    // no picture at all in the file with the picture's name
+    files.put("model/textures/fields.bmp","nothing");
+    files.put("model/wall.mtl","newmtl wall\nmap_Kd fields.bmp\n");
+    assert_eq!(four(&files.open("model/wall.obj")),grey);
+}
+
+#[test]
+fn model_cut_out_shows_what_is_behind() {
+    // the shape is a picture of its own: bright is there. (Of the four fields green and white have the brightness it looks at.)
+    let files = Files::new("cut");
+    files.put("model/wall.obj",WALL);
+    files.put("model/wall.mtl","newmtl wall\nKd 1 1 1\nmap_d -s 1 1 1 fields.bmp\nd 0.5\n");
+    files.put("model/fields.bmp",fields());
+    let m = files.open("model/wall.obj");
+    let d = draw(&m,FRONT).data;
+    let covered = d.chunks_exact(4).filter(|p| p[3] != 0).count();
+    let whole = draw(&mesh("obj",WALL),FRONT).data.chunks_exact(4).filter(|p| p[3] != 0).count();
+    assert!(covered.abs_diff(whole/2) < whole/50, "{covered} of {whole}");
+}
+
+#[test]
+fn model_smaller_picture_leaves_out_what_cannot_be_seen() {
+    let half = |data: Vec<u8>| super::texture::half(&rf_win::thumbs::Bgra { width: 2, height: 1, data }).data;
+    // green, and black with an alpha of 0 beside it
+    assert_eq!(half(vec![0,200,0,255, 0,0,0,0]),[0,200,0,127]);
+    assert_eq!(half(vec![0,200,0,255, 0,0,0,255]),[0,100,0,255]);
+    assert_eq!(half(vec![0,200,0,0, 0,0,0,0]),[0,100,0,0]);
+}
+
+#[test]
+fn model_tiny_triangle_keeps_its_own_colour() {
+    // four pixels wide in the middle of the red field, and much smaller than a pixel on the screen
+    let t = super::texture::Texture::load(&super::texture::Source::bytes(fields()),64,&Default::default()).unwrap();
+    let [r,g,b] = super::texture::color(t.level(1./256.,0.001),0.25,0.25);
+    assert!(r > 0.9 && g < 0.1 && b < 0.1, "{r} {g} {b}");
+}
+
+#[test]
+fn model_pictures_have_a_limit() {
+    let mut m = Mesh::default();
+    let name = |i: usize| super::texture::Source::File(format!("{i}.png").into());
+    assert_eq!((0..5000).filter(|&i| m.picture(name(i)).is_some()).count(),4096);
+    // one that is known already is no new one
+    assert_eq!(m.picture(name(7)),Some(7));
+    // the same bytes under fifty names are one picture, and a file of materials ends where their numbers do
+    let list = |n: usize, one: &dyn Fn(usize) -> String| (0..n).map(one).collect::<Vec<_>>().join(",");
+    let m = mesh("gltf",&format!(r#"{{"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"material":0}}]}}],"accessors":[{{"bufferView":0,"componentType":5126,"type":"VEC3","count":3}}],
+        "bufferViews":[{{"buffer":0,"byteLength":36}}],"buffers":[{{"byteLength":36,"uri":"data:;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAA"}}],"images":[{}],"textures":[{}],"materials":[{}]}}"#,
+        list(50,&|_| r#"{"bufferView":0}"#.into()), list(50,&|i| format!(r#"{{"source":{i}}}"#)),
+        list(70_000,&|i| format!(r#"{{"pbrMetallicRoughness":{{"baseColorTexture":{{"index":{}}}}}}}"#,i%60))));
+    assert_eq!((m.triangles.len(),m.sources.len(),m.materials.len()),(1,1,1<<16));
+}
+
+#[test]
+fn model_glb_picture_inside_the_file() {
+    let picture = fields();
+    let mut bin: Vec<u8> = Vec::new();
+    for n in [0f32,0.,0., 1.,0.,0., 1.,1.,0., 0.,0.,0., 1.,1.,0., 0.,1.,0.] { bin.extend(n.to_le_bytes()); }
+    // (counted from the top)
+    for n in [0f32,1., 1.,1., 1.,0., 0.,1., 1.,0., 0.,0.] { bin.extend(n.to_le_bytes()); }
+    bin.extend(&picture);
+    let glb = |length: usize| {
+        let mut json = format!(r#"{{"buffers":[{{"byteLength":{}}}],"bufferViews":[{{"buffer":0,"byteLength":72}},{{"buffer":0,"byteOffset":72,"byteLength":48}},{{"buffer":0,"byteOffset":120,"byteLength":{length}}}],
+            "accessors":[{{"bufferView":0,"componentType":5126,"type":"VEC3","count":6}},{{"bufferView":1,"componentType":5126,"type":"VEC2","count":6}}],
+            "images":[{{"bufferView":2}}],"textures":[{{"source":0}}],"materials":[{{"pbrMetallicRoughness":{{"baseColorTexture":{{"index":0}}}}}}],
+            "meshes":[{{"primitives":[{{"attributes":{{"POSITION":0,"TEXCOORD_0":1}},"material":0}}]}}]}}"#,bin.len()).into_bytes();
+        while json.len()%4 != 0 { json.push(b' '); }
+        let mut glb = b"glTF".to_vec();
+        for n in [2, (28+json.len()+bin.len()) as u32, json.len() as u32, 0x4e4f534a] { glb.extend(n.to_le_bytes()); }
+        glb.extend(json);
+        glb.extend((bin.len() as u32).to_le_bytes());
+        glb.extend(b"BIN\0");
+        glb.extend(&bin);
+        let m = read(Path::new("test.glb"),"glb",&glb).unwrap();
+        m.finish(&Default::default());
+        m
+    };
+    assert!(has_the_fields(&glb(picture.len())));
+    // half a picture, or one that ends after the file: the model is still there
+    for length in [picture.len()/2, picture.len()+1] { assert!(four(&glb(length)).iter().all(Option::is_some)); }
+}
 
 #[test]
 fn model_round_is_smooth_and_an_edge_stays() {
@@ -540,7 +688,7 @@ fn model_fbx_corners_say_no_more_than_there_are() {
 fn model_fbx_layers_that_do_not_fit_cost_only_the_looks() {
     use super::room::Room;
     let text = fbx(&[(2,0,"")]).replacen("PolygonVertexIndex",&format!("LayerElementNormal: 0 {{\nMappingInformationType: \"AllSame\"\nReferenceInformationType: \"Direct\"\nNormals: *3 {{ a: 0,1,0{} }}\n}}\nPolygonVertexIndex",",0".repeat(60)),1);
-    let read = |bytes| { let mut m = Mesh { room: Room::of(bytes), ..Mesh::default() }; super::fbx::read(text.as_bytes(),&mut m).map(|_| m.normals.len()) };
+    let read = |bytes| { let mut m = Mesh { room: Room::of(bytes), ..Mesh::default() }; super::fbx::read(Path::new("x"), text.as_bytes(),&mut m).map(|_| m.normals.len()) };
     assert_eq!(read(1328).unwrap(),12);
     assert_eq!(read(978).unwrap(),0);
     assert!(read(300).is_err());

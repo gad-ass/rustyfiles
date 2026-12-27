@@ -1,5 +1,6 @@
 //! An orthographic depth buffer, filled by several threads. Which triangle is seen where is found first; the light is worked out
 //! afterwards, once for each pixel, so its cost depends on the window and not on the model.
+use super::texture;
 use super::mesh::{Alpha, Mesh, PLAIN, Point, unpack};
 use rf_win::thumbs::Bgra;
 use std::sync::{Mutex, atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering::Relaxed}};
@@ -56,12 +57,14 @@ pub struct Canvas(Vec<AtomicU64>);
 pub struct Quality {
     /// Of a pixel, when the picture stands still: 1, 2 or 4. While it turns it is always 1.
     pub samples: usize,
+    /// The longest side of a material's picture.
+    pub texture: u32,
     /// Rounded shapes for files that have none, and less light in grooves.
     pub smooth: bool,
 }
 
 impl Default for Quality {
-    fn default() -> Self { Self { samples: 4, smooth: true } }
+    fn default() -> Self { Self { samples: 4, texture: 2048, smooth: true } }
 }
 
 pub fn draw(mesh: &Mesh, cam: Camera, width: usize, height: usize, still: bool, quality: &Quality, canvas: &mut Canvas) -> Picture {
@@ -94,7 +97,7 @@ pub fn draw(mesh: &Mesh, cam: Camera, width: usize, height: usize, still: bool, 
         let mut done = 0;
         for (i, tri) in mesh.triangles[from..mesh.triangles.len().min(from+SHARE)].iter().enumerate() {
             let tri = tri.map(project);
-            let holes = if solid { None } else { Holes::of(mesh, from+i) };
+            let holes = if solid { None } else { Holes::of(mesh, from+i, &tri) };
             done += triangle(&tri, (from+i+1) as u64, cam.wire.then_some(ky as f32*0.6), holes, w, h, seen) as i64;
             if done > 1<<20 && work.fetch_sub(std::mem::take(&mut done), Relaxed) < 0 { incomplete.store(true, Relaxed); return; }
         }
@@ -240,8 +243,10 @@ fn srgb(v: f32) -> u8 {
 }
 
 /// A triangle that is seen, ready to give the colour of its pixels.
-struct Face {
+struct Face<'a> {
     a: Point,
+    /// The picture on it, and the place in it of each corner.
+    picture: Option<(&'a Bgra, [[f32; 2]; 3])>,
     /// The shares of the corners b and c, as in `triangle`.
     shares: [f32; 4],
     normals: [Point; 3],
@@ -249,8 +254,8 @@ struct Face {
     color: [f32; 3],
 }
 
-impl Face {
-    fn new(mesh: &Mesh, i: usize, project: &impl Fn(Point) -> Point, turn: &Turn) -> Self {
+impl<'a> Face<'a> {
+    fn new(mesh: &'a Mesh, i: usize, project: &impl Fn(Point) -> Point, turn: &Turn) -> Self {
         let [a,b,c] = mesh.triangles[i].map(project);
         let (x, y, u, v) = (b[0]-a[0], b[1]-a[1], c[0]-a[0], c[1]-a[1]);
         let area = x*v-y*u;
@@ -267,18 +272,30 @@ impl Face {
             if n[0]*own[0]+n[1]*own[1]+n[2]*own[2] < 0. { n.map(|v| -v) } else { n }
         });
         let material = mesh.materials.get(mesh.material.get(i).copied().unwrap_or(0) as usize);
-        let color = material.map_or(PLAIN, |m| m.color);
-        Self { a, shares: [v/area, -u/area, -y/area, x/area], normals, flat, color: if flat { light(own, color) } else { color } }
+        let texture = material.and_then(|m| m.texture).and_then(|t| mesh.textures[t].get()?.as_ref());
+        let color = material.filter(|m| texture.is_some() || m.texture.is_none()).map_or(PLAIN, |m| m.color);
+        let picture = texture.zip(mesh.uv.get(i)).map(|(t, &uv)| {
+            (t.level(turned(&uv), area.abs()), uv)
+        });
+        let mut face = Self { a, picture, shares: [v/area, -u/area, -y/area, x/area], normals, flat, color };
+        if flat && picture.is_none() { face.color = light(own, color); }
+        face
     }
 
     fn color(&self, x: f32, y: f32) -> [f32; 3] {
-        if self.flat { return self.color; }
+        if self.flat && self.picture.is_none() { return self.color; }
         let (dx, dy, [bx,by,cx,cy]) = (x-self.a[0], y-self.a[1], self.shares);
         // (a pixel at the edge lies a little outside)
         let b = (dx*bx+dy*by).max(0.).min(1.);
         let c = (dx*cx+dy*cy).min(1.-b).max(0.);
         let [n,o,p] = &self.normals;
-        light(unit(std::array::from_fn(|k| n[k]*(1.-b-c)+o[k]*b+p[k]*c)), self.color)
+        let mut color = self.color;
+        if let Some((level, [d,e,f])) = self.picture {
+            let [u,v] = std::array::from_fn(|k| d[k]*(1.-b-c)+e[k]*b+f[k]*c);
+            let [r,g,b] = texture::color(level,u,v);
+            color = [color[0]*r, color[1]*g, color[2]*b];
+        }
+        light(unit(std::array::from_fn(|k| n[k]*(1.-b-c)+o[k]*b+p[k]*c)), color)
     }
 }
 
@@ -298,23 +315,48 @@ fn light(n: Point, color: [f32; 3]) -> [f32; 3] {
     std::array::from_fn(|k| lit[k]*color[k])
 }
 
-/// Glass: a share of its pixels is drawn, spread evenly. Never less than a quarter: it has to be seen.
-struct Holes { share: f32 }
+/// A triangle that is not there everywhere.
+struct Holes<'a> {
+    /// The picture that says where, whether by its own alpha, and the places of the corners in it.
+    shape: Option<(&'a Bgra, bool, [[f32; 2]; 3])>,
+    /// Less than this is nothing. None: a share of the pixels, as many as there is alpha, is drawn.
+    cut: Option<f32>,
+    share: f32,
+}
 
-impl Holes {
-    fn of(mesh: &Mesh, i: usize) -> Option<Self> {
-        match mesh.materials[mesh.material.get(i).copied().unwrap_or(0) as usize].alpha {
-            Alpha::None => None,
-            Alpha::Glass(share) => Some(Self { share: share.max(0.25) }),
-        }
+impl<'a> Holes<'a> {
+    fn of(mesh: &'a Mesh, i: usize, &[a,b,c]: &[Point; 3]) -> Option<Self> {
+        let material = &mesh.materials[mesh.material.get(i).copied().unwrap_or(0) as usize];
+        let read = |t: usize| mesh.textures[t].get()?.as_ref();
+        let picture = material.texture.and_then(read);
+        let (picture, cut, share) = match material.alpha {
+            Alpha::None => return None,
+            Alpha::Guess => (Some(picture.filter(|t| t.cutout)?), Some(0.5), 1.),
+            Alpha::Cut(at) => (Some(picture.filter(|t| t.alpha)?), Some(at), 1.),
+            // (never less than a quarter: a glass has to be seen)
+            Alpha::Glass(share) => (picture.filter(|t| t.alpha), None, share.max(0.25)),
+            Alpha::Picture(t) => (Some(read(t)?), Some(0.5), 1.),
+        };
+        let shape = picture.zip(mesh.uv.get(i)).map(|(t, &uv)| {
+            let pixels = ((b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0])).abs();
+            (t.level(turned(&uv), pixels), t.alpha, uv)
+        });
+        Some(Self { shape, cut, share })
     }
 
     #[inline(always)]
-    fn there(&self, x: usize, y: usize) -> bool {
+    fn there(&self, x: usize, y: usize, a: f32, b: f32, c: f32) -> bool {
+        let alpha = self.share * self.shape.map_or(1., |(level, own, [p,q,r])| {
+            let [u,v] = std::array::from_fn(|k| p[k]*a+q[k]*b+r[k]*c);
+            texture::alpha(level,own,u,v)
+        });
         const ORDER: [u8; 16] = [0,8,2,10, 12,4,14,6, 3,11,1,9, 15,7,13,5];
-        self.share >= (ORDER[(y&3)*4+(x&3)] as f32+0.5)/16.
+        alpha >= self.cut.unwrap_or_else(|| (ORDER[(y&3)*4+(x&3)] as f32+0.5)/16.)
     }
 }
+
+/// The area of a triangle in its picture, twice.
+fn turned([[p,q],[r,s],[t,o]]: &[[f32; 2]; 3]) -> f32 { ((r-p)*(o-q)-(s-q)*(t-p)).abs() }
 
 /// The bits of a float, put into an order that whole numbers have too.
 #[inline(always)]
@@ -375,7 +417,7 @@ fn triangle(&[a,b,c]: &[Point; 3], id: u64, wire: Option<f32>, holes: Option<Hol
             let pa = 1.-pb-pc;
             if pa < EDGE || pb < EDGE || pc < EDGE { continue; }
             if let Some([ta,tb,tc]) = thin && pa > ta && pb > tb && pc > tc { continue; }
-            if let Some(holes) = &holes && !holes.there(i, j) { continue; }
+            if let Some(holes) = &holes && !holes.there(i, j, pa, pb, pc) { continue; }
             let value = (order(a[2]+pb*z+pc*q) as u64) << 32 | id;
             let pixel = &seen[row+i];
             if value > pixel.load(Relaxed) { pixel.fetch_max(value, Relaxed); }

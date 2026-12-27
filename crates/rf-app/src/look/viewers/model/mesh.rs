@@ -1,6 +1,6 @@
 use anyhow::{Result, ensure, bail, Context};
-use std::{borrow::Cow, collections::HashMap, path::Path, sync::{Arc, OnceLock, atomic::{AtomicBool, Ordering::Relaxed}}};
-use super::{fbx, gltf, raster::{Camera, Quality}, folder::Folder, room::Room};
+use std::{borrow::Cow, collections::HashMap, path::Path, sync::{Arc, OnceLock, atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed}}};
+use super::{fbx, gltf, raster::{Camera, Quality}, folder::Folder, room::Room, texture::{Source, Texture}};
 
 pub type Point = [f32; 3];
 pub type Triangle = [Point; 3];
@@ -17,16 +17,22 @@ impl std::fmt::Display for TooLarge {
 }
 impl std::error::Error for TooLarge {}
 
+/// The most pictures of one model. All of them share the memory of a few large ones: with more, each would be a stamp.
+const PICTURES: usize = 4096;
+
 /// What a file says about one corner of a face, besides where it is.
 #[derive(Clone, Copy, Default)]
 pub struct Corner {
     /// Where the surface faces there, of any length. Zero: the file does not say.
     pub normal: Point,
+    pub uv: [f32; 2],
 }
 
 pub struct Material {
     /// Linear light.
     pub color: [f32; 3],
+    /// Which of the mesh's textures.
+    pub texture: Option<usize>,
     pub alpha: Alpha,
 }
 
@@ -34,15 +40,22 @@ pub struct Material {
 #[derive(Clone, Copy, PartialEq)]
 pub enum Alpha {
     None,
-    /// Glass: a share of the surface.
+    /// Unless the picture is plainly a cut-out: these files do not say what its alpha is.
+    Guess,
+    /// Nothing where the picture's alpha is below this.
+    Cut(f32),
+    /// Glass: a share of the surface, times the picture's alpha.
     Glass(f32),
+    /// The shape comes from a picture of its own.
+    Picture(usize),
 }
 
-/// A calm light grey, for what has no material.
+/// While its picture is not there (yet).
 pub const PLAIN: [f32; 3] = [0.42,0.43,0.45];
 
 impl Default for Material {
-    fn default() -> Self { Self { color: PLAIN, alpha: Alpha::None } }
+    /// A calm light grey, for what has no material.
+    fn default() -> Self { Self { color: PLAIN, texture: None, alpha: Alpha::None } }
 }
 
 /// A direction in 32 bits: ten for each axis, and the last bit says that there is one.
@@ -62,9 +75,13 @@ pub struct Mesh {
     pub normals: Vec<[u32; 3]>,
     /// Worked out after the model is shown, if the file has none.
     pub smooth: OnceLock<Vec<[u32; 3]>>,
+    pub uv: Vec<[[f32; 2]; 3]>,
     pub material: Vec<u16>,
     /// The first one is for the triangles without a material.
     pub materials: Vec<Material>,
+    /// The pictures of the materials; they are read after the model is shown.
+    pub sources: Vec<Source>,
+    pub textures: Vec<OnceLock<Option<Texture>>>,
     /// How far the model comes from the middle of the picture while it turns once around, to the side and up or down.
     pub reach: [f32; 2],
     /// Set when the preview was closed.
@@ -84,14 +101,20 @@ impl Mesh {
         Ok(())
     }
 
-    /// The same with normals and a material.
+    /// The same with normals, places in the texture and a material.
     pub fn dressed(&mut self, points: &[Point], ids: &[usize], corners: &[Corner], material: u16) -> Result<()> {
         let first = self.triangles.len();
         self.face(points, ids)?;
         let last = self.triangles.len();
-        if corners.len() == ids.len() && corners.iter().any(|c| c.normal != [0.; 3]) {
-            self.normals.resize(first, [0; 3]);
-            for k in 1..=last-first { self.normals.push([0,k,k+1].map(|k| pack(corners[k].normal))); }
+        if corners.len() == ids.len() {
+            if corners.iter().any(|c| c.normal != [0.; 3]) {
+                self.normals.resize(first, [0; 3]);
+                for k in 1..=last-first { self.normals.push([0,k,k+1].map(|k| pack(corners[k].normal))); }
+            }
+            if corners.iter().any(|c| c.uv != [0.; 2]) {
+                self.uv.resize(first, [[0.; 2]; 3]);
+                for k in 1..=last-first { self.uv.push([0,k,k+1].map(|k| corners[k].uv)); }
+            }
         }
         if material > 0 {
             self.material.resize(first, 0);
@@ -100,9 +123,34 @@ impl Mesh {
         Ok(())
     }
 
+    /// The number of a picture, or none if the model has too many.
+    pub fn picture(&mut self, source: Source) -> Option<usize> {
+        if let Some(i) = self.sources.iter().position(|s| *s == source) { return Some(i); }
+        if self.sources.len() == PICTURES { return None; }
+        self.sources.push(source);
+        self.textures.push(OnceLock::new());
+        Some(self.sources.len()-1)
+    }
+
     /// What can wait until the model is on the screen. True if it looks different now.
     pub fn finish(&self, quality: &Quality) -> bool {
-        self.normals.is_empty() && quality.smooth && !self.smooth.get_or_init(|| super::smooth::normals(&self.triangles, &self.closed)).is_empty()
+        let smooth = self.normals.is_empty() && quality.smooth && !self.smooth.get_or_init(|| super::smooth::normals(&self.triangles, &self.closed)).is_empty();
+        self.load_textures(quality.texture);
+        smooth || !self.sources.is_empty()
+    }
+
+    /// Reads the pictures, none with a side longer than `side`; many of them share the memory that a dozen large ones take.
+    fn load_textures(&self, side: u32) {
+        const BYTES: usize = 256 << 20;
+        let share = BYTES/self.sources.len().max(1);
+        let side = side.min(((share*3/16) as f64).sqrt() as u32).max(64);
+        let next = AtomicUsize::new(0);
+        let work = || loop {
+            let i = next.fetch_add(1, Relaxed);
+            let Some(source) = self.sources.get(i).filter(|_| !self.closed.load(Relaxed)) else { break };
+            self.textures[i].get_or_init(|| Texture::load(source, side, &self.closed));
+        };
+        std::thread::scope(|s| { for _ in 1..self.sources.len().min(4) { s.spawn(work); } work(); });
     }
 
     /// The number of a new material. (Past 65,535 of them the rest look as if they had none.)
@@ -124,7 +172,7 @@ impl Mesh {
                 for p in mesh.triangles.iter_mut().flatten() { *p = [p[0], p[2], -p[1]]; }
             }
             "gltf" | "glb" => gltf::read(path, bytes, &mut mesh)?,
-            "fbx" => fbx::read(bytes, &mut mesh)?,
+            "fbx" => fbx::read(path, bytes, &mut mesh)?,
             "usd" | "usda" => mesh.usda(std::str::from_utf8(bytes)?)?,
             _ => bail!("format"),
         }
@@ -146,7 +194,7 @@ impl Mesh {
     }
 
     fn obj(&mut self, path: &Path, text: &[u8]) -> Result<()> {
-        let (mut pts, mut normals) = (Vec::new(), Vec::new());
+        let (mut pts, mut uvs, mut normals) = (Vec::new(), Vec::new(), Vec::new());
         let (mut materials, mut material) = (HashMap::new(), 0);
         let (mut ids, mut corners) = (Vec::new(), Vec::new());
         let mut libraries: Vec<String> = Vec::new();
@@ -163,6 +211,11 @@ impl Mesh {
                     pts.push(point(&mut words)?);
                 }
                 Some("vn") if normals.len() < MAX*3 && self.room.take(36).is_ok() => normals.push(point(&mut words).unwrap_or_default()),
+                Some("vt") if uvs.len() < MAX*3 && self.room.take(24).is_ok() => {
+                    let mut next = || words.next().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.);
+                    // (counted from the bottom of the picture)
+                    uvs.push([next(), 1.-next()]);
+                }
                 Some("f") => {
                     ids.clear();
                     corners.clear();
@@ -174,9 +227,11 @@ impl Mesh {
                         // from the start, or back from the latest one
                         let at = |i: i64, n: usize| if i < 0 { (n as i64+i) as usize } else { i as usize - 1 };
                         ids.push(at(i, pts.len()));
-                        // (in between stands the place in a picture)
-                        let normal = parts.nth(1).and_then(|v| v.parse::<i64>().ok()).filter(|&i| i != 0).and_then(|i| normals.get(at(i,normals.len())));
-                        corners.push(Corner { normal: normal.copied().unwrap_or_default() });
+                        let mut other = |n: usize| parts.next().and_then(|v| v.parse::<i64>().ok()).filter(|&i| i != 0).map(|i| at(i,n));
+                        corners.push(Corner {
+                            uv: other(uvs.len()).and_then(|i| uvs.get(i)).copied().unwrap_or_default(),
+                            normal: other(normals.len()).and_then(|i| normals.get(i)).copied().unwrap_or_default(),
+                        });
                     }
                     self.dressed(&pts, &ids, &corners, material)?;
                 }
@@ -201,6 +256,7 @@ impl Mesh {
         let Ok(text) = std::fs::read(file) else { return };
         let mut now = 0;
         for line in String::from_utf8_lossy(&text).lines() {
+            if self.closed.load(Relaxed) { return; }
             let line = line.trim();
             let (word, rest) = line.split_once(char::is_whitespace).unwrap_or((line,""));
             if word == "newmtl" {
@@ -210,11 +266,23 @@ impl Mesh {
                 materials.insert(rest.trim().to_string(), now);
             }
             if now == 0 { continue; }
+            // options may stand before the name of a picture: `-s 1 1 1 wood.png`
+            let name = if rest.trim_start().starts_with('-') { rest.split_whitespace().last().unwrap_or("") } else { rest };
             match word {
-                "Kd" => if let Ok(c) = point(&mut rest.split_whitespace()) { self.materials[now as usize].color = c; },
+                "Kd" => if let Ok(c) = point(&mut rest.split_whitespace()) { if self.materials[now as usize].texture.is_none() { self.materials[now as usize].color = c; } },
                 "d" => if let Some(d) = rest.split_whitespace().last().and_then(|d| d.parse::<f32>().ok()).filter(|&d| d < 0.99) {
-                    self.materials[now as usize].alpha = Alpha::Glass(d);
+                    // (a picture of the shape says more)
+                    let alpha = &mut self.materials[now as usize].alpha;
+                    if !matches!(alpha,Alpha::Picture(_)) { *alpha = Alpha::Glass(d); }
                 },
+                "map_d" => if let Some(picture) = folder.find(name).and_then(|file| self.picture(Source::File(file))) {
+                    self.materials[now as usize].alpha = Alpha::Picture(picture);
+                },
+                "map_Kd" => {
+                    if let Some(texture) = folder.find(name).and_then(|file| self.picture(Source::File(file))) {
+                        self.materials[now as usize] = Material { color: [1.; 3], texture: Some(texture), alpha: match self.materials[now as usize].alpha { Alpha::None => Alpha::Guess, a => a } };
+                    }
+                }
                 _ => {}
             }
         }

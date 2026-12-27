@@ -3,12 +3,11 @@
 //! A file is a tree of named nodes, written as text or in a binary form. Nothing is built from it: [`Doc::nodes`] walks one level of
 //! a range of the file, so a damaged or hostile file cannot make the reader go deep or allocate for what it only claims to hold.
 use super::mesh::{Alpha, Corner, MAX, Material, Mesh, PARTS, PLAIN, Point, TooLarge, u32_at};
-use super::place::{Place, Vec3};
-use super::room::Room;
+use super::{folder::Folder, place::{Place, Vec3}, room::Room, texture::Source};
 use anyhow::{Result, Context, anyhow, bail, ensure};
 use std::collections::HashMap;
 use std::io::Read;
-use std::ops::Range;
+use std::{ops::Range, path::Path};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 /// One value of a node. Objects name each other by number (FBX 7) or by name (FBX 6).
@@ -392,7 +391,7 @@ fn axes(doc: &Doc, settings: &Node) -> Result<Place> {
     Ok(place)
 }
 
-/// Something a geometry says about its corners, points or faces: normals, materials.
+/// Something a geometry says about its corners, points or faces: normals, places in the texture, materials.
 #[derive(Default)]
 struct Layer { by: u8, index: Vec<u32>, values: Vec<f32> }
 
@@ -443,6 +442,7 @@ fn draw(doc: &Doc, geometry: &Node, places: &[(Place, &[u16])], budget: &mut usi
     // (what is said about the corners is not longer than they are, or not read at all)
     let most = ends.len().max(points.len()/3);
     let normals = Layer::read(doc, geometry, "LayerElementNormal", "Normals", Some("NormalsIndex"), most, &mut mesh.room);
+    let uvs = Layer::read(doc, geometry, "LayerElementUV", "UV", Some("UVIndex"), most, &mut mesh.room);
     // (this one is a list of numbers of the part's materials, whatever it says about an index)
     let materials = Layer::read(doc, geometry, "LayerElementMaterial", "Materials", None, most, &mut mesh.room);
     for (place, own) in places {
@@ -457,7 +457,11 @@ fn draw(doc: &Doc, geometry: &Node, places: &[(Place, &[u16])], budget: &mut usi
             // the last corner of a polygon is written as its complement
             let point = if i < 0 { !i } else { i } as usize;
             face.push(point);
-            corners.push(Corner { normal: normals.get(at,point,polygon).map_or([0.; 3], |n| facing.direction(n.map(f64::from)).map(|v| v as f32)) });
+            corners.push(Corner {
+                normal: normals.get(at,point,polygon).map_or([0.; 3], |n| facing.direction(n.map(f64::from)).map(|v| v as f32)),
+                // (counted from the bottom of the picture)
+                uv: uvs.get(at,point,polygon).map_or([0.; 2], |[u,v]| [u, 1.-v]),
+            });
             if i < 0 {
                 let material = materials.get(at,point,polygon).map_or(0, |[m]| m as usize);
                 mesh.dressed(&all, &face, &corners, own.get(material).copied().unwrap_or(0))?;
@@ -469,6 +473,22 @@ fn draw(doc: &Doc, geometry: &Node, places: &[(Place, &[u16])], budget: &mut usi
     }
     mesh.room = before;
     Ok(())
+}
+
+fn picture(doc: &Doc, folder: &Folder, texture: &Node, video: Option<&Node>, room: &mut Room) -> Result<Option<Source>> {
+    if let Some(video) = video && let Some(content) = doc.child(video,"Content")? && let Some(Field::Text(bytes)) = doc.fields(&content,1)?.first()
+        && doc.wide.is_some() && bytes.len() > 16 {
+        room.take(bytes.len())?;
+        return Ok(Some(Source::bytes(bytes.to_vec())));
+    }
+    for object in [Some(texture), video].into_iter().flatten() {
+        for name in ["RelativeFilename","FileName","Filename"] {
+            let Some(node) = doc.child(object,name)? else { continue };
+            let Some(Field::Text(name)) = doc.fields(&node,1)?.first().copied() else { continue };
+            if let Some(file) = folder.find(&String::from_utf8_lossy(name)) { return Ok(Some(Source::File(file))); }
+        }
+    }
+    Ok(None)
 }
 
 fn material(doc: &Doc, object: &Node) -> Result<Material> {
@@ -485,7 +505,7 @@ fn material(doc: &Doc, object: &Node) -> Result<Material> {
     })?;
     let opacity = opacity.unwrap_or(1.-clear*share) as f32;
     let alpha = if opacity < 0.99 { Alpha::Glass(opacity) } else { Alpha::None };
-    Ok(Material { color: color.map_or(PLAIN, |c| c.map(|v| (v*factor).clamp(0.,1.) as f32)), alpha })
+    Ok(Material { color: color.map_or(PLAIN, |c| c.map(|v| (v*factor).clamp(0.,1.) as f32)), texture: None, alpha })
 }
 
 /// The place of a part's geometry in the scene, and whether the file hides it.
@@ -508,7 +528,7 @@ fn stand<'a>(part: Key<'a>, root: Place, models: &HashMap<Key<'a>, Model>, paren
     Ok((world.place.of(&model.shape), world.hidden || model.hidden != Hidden::No))
 }
 
-pub fn read(bytes: &[u8], mesh: &mut Mesh) -> Result<()> {
+pub fn read(path: &Path, bytes: &[u8], mesh: &mut Mesh) -> Result<()> {
     let closed = mesh.closed.clone();
     let (doc, all) = Doc::open(bytes,&closed)?;
     let mut root = Place::HERE;
@@ -517,6 +537,10 @@ pub fn read(bytes: &[u8], mesh: &mut Mesh) -> Result<()> {
     let mut models: HashMap<Key, Model> = HashMap::new();
     let mut geometries: Vec<(Key, Node)> = Vec::new();
     let mut materials: HashMap<Key, u16> = HashMap::new();
+    // a texture names a file, and the picture itself (a "video") may be inside this one
+    let mut pictures: HashMap<Key, Node> = HashMap::new();
+    let mut inside: HashMap<Key, Key> = HashMap::new();
+    let mut painted: Vec<(Key, u16, bool)> = Vec::new();
     // child, parent
     let mut links: Vec<(Key, Key)> = Vec::new();
     let mut objects = 0;
@@ -537,13 +561,17 @@ pub fn read(bytes: &[u8], mesh: &mut Mesh) -> Result<()> {
                 let object = object?;
                 match object.name {
                     b"GlobalSettings" => { root = axes(&doc, &object)?; continue; }
-                    b"Geometry" | b"Model" | b"Material" => {}
+                    b"Geometry" | b"Model" | b"Material" | b"Texture" | b"Video" => {}
                     _ => continue,
                 }
                 let Some(key) = doc.fields(&object,1)?.first().and_then(|f| f.key()) else { continue };
                 // (the objects count and not their names: a damaged file can give all of them one)
                 objects += 1;
                 ensure!(objects <= PARTS, TooLarge);
+                if matches!(object.name, b"Texture" | b"Video") {
+                    pictures.insert(key, object);
+                    continue;
+                }
                 if object.name == b"Material" {
                     materials.insert(key, mesh.add(material(&doc,&object)?));
                     continue;
@@ -558,17 +586,45 @@ pub fn read(bytes: &[u8], mesh: &mut Mesh) -> Result<()> {
             b"Connections" => for link in doc.nodes(section.body.clone()) {
                 let link = link?;
                 if !matches!(link.name, b"C" | b"Connect") { continue; }
-                if let [kind, child, parent, ..] = doc.fields(&link,3)?[..] && kind.is("OO")
-                    && let (Some(child), Some(parent)) = (child.key(), parent.key()) && models.contains_key(&parent) {
-                    // (with the tables made from them below)
-                    mesh.room.take(384)?;
-                    links.push((child,parent));
+                let fields = doc.fields(&link,4)?;
+                let [kind, child, parent, ref to @ ..] = fields[..] else { continue };
+                let (Some(child), Some(parent)) = (child.key(), parent.key()) else { continue };
+                let (part, picture) = (kind.is("OO") && models.contains_key(&parent), pictures.contains_key(&child));
+                // (with the tables made from them below)
+                if part || picture { mesh.room.take(384)?; }
+                if part { links.push((child,parent)); }
+                else if picture {
+                    if pictures.contains_key(&parent) { inside.insert(parent,child); }
+                    else if let (Some(&m), Some(Field::Text(b"TransparentColor" | b"TransparencyFactor" | b"Opacity" | b"Maya|opacity"
+                        | b"Maya|TEX_opacity_map" | b"3dsMax|Parameters|cutout_map"))) = (materials.get(&parent), to.first()) {
+                        painted.push((child,m,true));
+                    }
+                    else if let (Some(&m), Some(Field::Text(b"DiffuseColor" | b"Maya|baseColor" | b"Maya|base_color" | b"Maya|TEX_color_map"
+                        | b"3dsMax|Parameters|base_color_map" | b"3dsMax|Parameters|basecolor_map"))) = (materials.get(&parent), to.first()) {
+                        painted.push((child,m,false));
+                    }
                 }
             },
             _ => {}
         }
     }
 
+    let folder = (!painted.is_empty()).then(|| Folder::of(path));
+    let mut known: HashMap<Key, Option<usize>> = HashMap::new();
+    for (texture, material, shape) in painted {
+        ensure!(!closed.load(Relaxed), "closed");
+        let file = inside.get(&texture).copied();
+        // (many textures can share one file, and it can be inside this one: it is copied once)
+        let found = *known.entry(file.unwrap_or(texture)).or_insert_with(|| folder.as_ref()
+            .and_then(|f| picture(&doc, f, &pictures[&texture], file.map(|v| &pictures[&v]), &mut mesh.room).ok().flatten()).and_then(|s| mesh.picture(s)));
+        // (the picture takes the place of the colour, it is not tinted by it; 0 is what has no material)
+        let Some(picture) = found.filter(|_| material > 0) else { continue };
+        let m = &mut mesh.materials[material as usize];
+        if shape { m.alpha = Alpha::Picture(picture); } else {
+            (m.color, m.texture) = ([1.; 3], Some(picture));
+            if m.alpha == Alpha::None { m.alpha = Alpha::Guess; }
+        }
+    }
     let mut parent_of = HashMap::new();
     let mut shown_by: HashMap<Key, Vec<Key>> = HashMap::new();
     // a part's materials, in the order its faces count them
