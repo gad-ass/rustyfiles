@@ -1707,6 +1707,9 @@ pub struct Settings {
     /// Folder name of a freedesktop pack under `%APPDATA%\rustyfiles\icon-themes` (empty = none).
     pub icon_theme_pack: String,
     pub animations: AnimPref,
+    /// Lists make room for what is dragged over them: a place opens where it would land, as for a dragged tab, instead of a line (off).
+    /// The sidebar's pinned folders do so far.
+    pub drag_makes_room: bool,
     /// How long the desktop selection rectangle fades after the button comes up, in ms (0 = gone at once).
     /// The default is KDE Kirigami's short duration, as Plasma's rubber band uses.
     #[serde(default = "default_selection_fade_ms")]
@@ -3158,6 +3161,7 @@ impl Default for Settings {
             icon_theme: IconThemePref::Windows,
             icon_theme_pack: String::new(),
             animations: AnimPref::System,
+            drag_makes_room: false,
             selection_fade_ms: default_selection_fade_ms(),
             folder_animations: FolderAnimPref::Off,
             folder_animations_on_tabs: true,
