@@ -39,13 +39,16 @@ fn model_leaves_other_files_with_the_same_ending() {
     assert!(ours("obj",b"# a cube\nv 0 0 0\n") && !ours("obj",b"\x64\x86\x04\0\xb9\x95\x40\xe3\xa6\x01\0\0\x0c\0\0\0"));
     // sheet music
     assert!(ours("abc",b"Ogawa\xff\0\x01\x30\0\0\0\0\0\0\0") && !ours("abc",b"X:1\nT:A tune\nM:4/4\nK:G\n"));
+    // the log of a borehole, a Photo CD
+    assert!(ours("las",b"LASF\0\0") && !ours("las",b"~Version Information\nVERS. 2.0\n"));
+    assert!(ours("pcd",b"# .PCD v.7\nVERSION .7\nFIELDS x y z\n") && !ours("pcd",&[0; 64]));
 }
 
 #[test]
 fn model_fbx_and_usd_geometry() {
     let fbx = b"Objects: {\nGeometry: 1, \"Geometry::m\", \"Mesh\" {\nVertices: *9 { a: 0,0,0,1,0,0,0,1,0 }\nPolygonVertexIndex: *3 { a: 0,1,-3 }\n}\n}";
     let usd = b"def Mesh \"m\" { point3f[] points = [(0,0,0),(1,0,0),(0,1,0)]\nint[] faceVertexCounts = [3]\nint[] faceVertexIndices = [0,1,2] }";
-    let ply = b"ply\nformat ascii 1.0\nelement vertex 3\nelement face 1\nend_header\n0 0 0\n1 0 0\n0 1 0\n3 0 1 2";
+    let ply = b"ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n0 0 0\n1 0 0\n0 1 0\n3 0 1 2";
     for (ext, bytes) in [("fbx",&fbx[..]),("usda",&usd[..]),("ply",&ply[..])] {
         assert_eq!(read(Path::new("mesh"),ext,bytes).unwrap().triangles.len(),1);
     }
@@ -732,4 +735,129 @@ fn model_fbx_layers_that_do_not_fit_cost_only_the_looks() {
 fn model_obj_names_in_any_encoding() {
     let m = read(Path::new("x"),"obj",b"o St\xfchle\r\nv 0 0 0\r\nv 1 0 0\r\nv 0 1 0\r\nusemtl \xfc\r\nf 1 2 3").unwrap();
     assert_eq!(m.triangles.len(),1);
+}
+
+/// A wall of points, red below and green above, as records and as text.
+fn wall_points() -> Vec<([f32; 3], [u8; 3])> {
+    (0..200).flat_map(|j| (0..200).map(move |i| ([i as f32/200.,0.,j as f32/200.], if j < 100 { [250,0,0] } else { [0,250,0] }))).collect()
+}
+
+fn cloud(name: &str, bytes: &[u8]) -> anyhow::Result<super::cloud::Cloud> {
+    let files = Files::new(&format!("cloud-{name}"));
+    files.put(name,bytes);
+    let path = files.0.join(name);
+    super::cloud::Cloud::open(&path,path.extension().unwrap().to_str().unwrap(),&Default::default(),None)
+}
+
+/// Seen from the front: green in the upper half, red in the lower, and no holes. (PLY does not say that z points up, so there the wall
+/// lies on its back and is seen from below.)
+fn is_the_wall(c: &super::cloud::Cloud, ply: bool) -> bool {
+    let d = c.draw(Camera { pitch: if ply { -std::f32::consts::FRAC_PI_2 } else { 0. }, ..FRONT },800,600,false,&Default::default(),usize::MAX,&mut Default::default()).image.data;
+    let row = |y: usize| d[(y*800+400-60)*4..][..480].chunks_exact(4).all(|p| p[3] != 0 && if y < 300 { p[1] > 150 && p[2] < 60 } else { p[2] > 150 && p[1] < 60 });
+    c.shown == 40_000 && c.all == 40_000 && [150,220,380,450].into_iter().all(row)
+}
+
+#[test]
+fn model_cloud_is_read_from_every_kind_of_file() {
+    let wall = wall_points();
+    let head = |form: &str, float: &str| format!("ply\nformat {form} 1.0\ncomment x\nelement vertex 40000\nproperty {float} x\nproperty {float} y\nproperty {float} z\nproperty uchar red\nproperty uchar green\nproperty uchar blue\nend_header\n").into_bytes();
+    let (mut little, mut big, mut text) = (head("binary_little_endian","float"), head("binary_big_endian","double"), head("ascii","float"));
+    let mut list = b"40000\r\n".to_vec();
+    let mut pcd = b"# .PCD v0.7\nVERSION 0.7\nFIELDS x y z rgb\nSIZE 4 4 4 4\nTYPE F F F F\nCOUNT 1 1 1 1\nWIDTH 40000\nHEIGHT 1\nPOINTS 40000\nDATA binary_compressed\n".to_vec();
+    let mut las = vec![0u8; 227];
+    las[..4].copy_from_slice(b"LASF");
+    (las[24], las[25], las[104]) = (1, 2, 2);
+    las[94..96].copy_from_slice(&227u16.to_le_bytes());
+    las[96..100].copy_from_slice(&227u32.to_le_bytes());
+    las[105..107].copy_from_slice(&26u16.to_le_bytes());
+    las[107..111].copy_from_slice(&40_000u32.to_le_bytes());
+    // (a place on a map: a float cannot tell its centimetres apart)
+    for (k, v) in [0.001f64,0.001,0.001,500_000.,5_400_000.,100.].into_iter().enumerate() { las[131+k*8..139+k*8].copy_from_slice(&v.to_le_bytes()); }
+    let mut columns: [Vec<u8>; 4] = Default::default();
+    for (at, c) in &wall {
+        for (k, v) in at.iter().enumerate() { little.extend(v.to_le_bytes()); big.extend((*v as f64).to_be_bytes()); columns[k].extend(v.to_le_bytes()); }
+        little.extend(c); big.extend(c);
+        columns[3].extend([c[2],c[1],c[0],0]);
+        text.extend(format!("{} {} {} {} {} {}\n",at[0],at[1],at[2],c[0],c[1],c[2]).bytes());
+        list.extend(format!("{}, {}, {}, 17.5, {}, {}, {}\r\n",at[0],at[1],at[2],c[0],c[1],c[2]).bytes());
+        for v in at { las.extend(((v*1000.) as i32).to_le_bytes()); }
+        las.extend([0; 8]);
+        for v in c { las.extend((*v as u16*257).to_le_bytes()); }
+    }
+    // packed: new bytes only, and at the end a copy of what came before
+    let all = columns.concat();
+    let (new, copied) = all.split_at(all.len()-9);
+    assert!(copied == &new[new.len()-8..new.len()].repeat(2)[..9]);
+    let mut packed: Vec<u8> = new.chunks(32).flat_map(|c| [&[c.len() as u8-1][..],c].concat()).collect();
+    packed.extend([7<<5,0,7]);
+    pcd.extend((packed.len() as u32).to_le_bytes());
+    pcd.extend((all.len() as u32).to_le_bytes());
+    pcd.extend(packed);
+    for (name, bytes) in [("little.ply",&little),("text.ply",&text),("list.xyz",&list),("list.pts",&list),("scan.las",&las),("packed.pcd",&pcd)] {
+        assert!(is_the_wall(&cloud(name,bytes).unwrap(),name.ends_with("ply")), "{name}");
+    }
+    assert!(is_the_wall(&cloud("big.ply",&big).unwrap(),true));
+    // grey with an alpha of 255, as the Point Cloud Library writes it: no number as a float
+    let mut grey = b"FIELDS x y z rgb\nSIZE 4 4 4 4\nTYPE F F F F\nPOINTS 40000\nDATA binary\n".to_vec();
+    for (at, _) in &wall { for v in at { grey.extend(v.to_le_bytes()); } grey.extend([130,130,130,255]); }
+    let d = cloud("grey.pcd",&grey).unwrap().draw(FRONT,800,600,false,&Default::default(),usize::MAX,&mut Default::default()).image.data;
+    let seen: Vec<_> = d.chunks_exact(4).filter(|p| p[3] != 0).collect();
+    assert!(seen.len() > 50_000 && seen.iter().all(|p| p[0] == p[1] && p[1] == p[2]));
+    assert!(super::cloud::is_cloud(&little) && super::cloud::is_list(&list));
+}
+
+#[test]
+fn model_cloud_that_is_damaged_or_something_else() {
+    // atoms, and a table with a date
+    assert!(!super::cloud::is_list(b"3\nwater\nO 0 0 0\nH 0 0 1\nH 0 1 0\n"));
+    assert!(!super::cloud::is_list(b"2024-01-01 1 2 3\n2024-01-02 1 2 3\n2024-01-03 1 2 3\n2024-01-04 1 2 3\n"));
+    // cut off in the middle: what is there is shown
+    let head = b"ply\nformat binary_little_endian 1.0\nelement vertex 4000000000\nproperty float x\nproperty float y\nproperty float z\nend_header\n".to_vec();
+    let some: Vec<u8> = wall_points().iter().take(2000).flat_map(|p| p.0).flat_map(f32::to_le_bytes).collect();
+    let c = cloud("cut.ply",&[&head[..],&some,&[1,2,3]].concat()).unwrap();
+    assert_eq!((c.shown, c.all), (2000, 4_000_000_000));
+    // points that are nowhere
+    let c = cloud("nan.xyz",b"nan 0 0\n0 0 0\n1 0 1\ninf 1 1\n1 1 0\n").unwrap();
+    assert_eq!(c.shown,3);
+    for (name, bytes) in [("a.ply",&head[..]),("b.las",&[b'L',b'A',b'S',b'F'][..]),("c.las",&[&b"LASF"[..],&[255; 300]].concat()),("d.pcd",b"FIELDS x y z\nSIZE 0 0 0\nTYPE F F F\nPOINTS 9\nDATA binary_compressed\n\0\0\0\0\0\0\0\0"),
+        ("e.pcd",b"FIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nPOINTS 99999999999999999\nDATA binary\nabc"),("f.pcd",b"FIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nPOINTS 1\nDATA binary_compressed\n\x03\0\0\0\x0c\0\0\0\xff\xff\xff"),
+        ("g.xyz",b""),("h.xyz",b"nan nan nan\n"),("i.pcd",b"DATA ascii\n1 2 3\n")] {
+        assert!(cloud(name,bytes).is_err(), "{name}");
+    }
+}
+
+#[test]
+fn model_binary_ply_mesh() {
+    let mut b = b"ply\nformat binary_big_endian 1.0\nelement vertex 4\nproperty float x\nproperty float y\nproperty float z\nproperty uchar red\nelement face 1\nproperty list uchar int vertex_indices\nproperty uchar flags\nend_header\n".to_vec();
+    for p in [[0f32,0.,0.],[1.,0.,0.],[1.,1.,0.],[0.,1.,0.]] { for v in p { b.extend(v.to_be_bytes()); } b.push(9); }
+    b.push(4);
+    for i in 0..4i32 { b.extend(i.to_be_bytes()); }
+    b.push(0);
+    assert!(!super::cloud::is_cloud(&b));
+    let m = read(Path::new("a"),"ply",&b).unwrap();
+    assert_eq!((m.triangles.len(),m.uv.len(),m.normals.len()),(2,0,0));
+    assert!(read(Path::new("a"),"ply",&b[..b.len()-4]).is_err());
+    // the points stand in one list, and one that says more than the file can hold is not made room for
+    let text = |head: &str, body: &str| read(Path::new("a"),"ply",format!("ply\nformat ascii 1.0\n{head}element face 1\nproperty list uchar int vertex_indices\nend_header\n{body}3 0 1 2\n").as_bytes()).map(|m| m.triangles.len());
+    let list = |n: usize| format!("element vertex {n}\nproperty float x\nproperty float y\nproperty float z\n");
+    let three = "0 0 0\n1 0 0\n0 1 0\n";
+    assert_eq!(text(&list(3),three).unwrap(),1);
+    assert!(text(&list(3).repeat(2),&three.repeat(2)).is_err() && text(&list(9_000_000),three).is_err());
+}
+
+#[test]
+fn model_cloud_colours_as_shares_in_text() {
+    // the wall again, with 0 to 1 instead of 0 to 255
+    let mut text = b"ply\nformat ascii 1.0\nelement vertex 40000\nproperty float x\nproperty float y\nproperty float z\nproperty float red\nproperty float green\nproperty float blue\nend_header\n".to_vec();
+    for (at, c) in wall_points() { text.extend(format!("{} {} {} {} {} 0\n",at[0],at[1],at[2],c[0] as f32/250.,c[1] as f32/250.).bytes()); }
+    assert!(is_the_wall(&cloud("shares.ply",&text).unwrap(),true));
+}
+
+#[test]
+fn model_cloud_keeps_no_more_than_it_may() {
+    // the first lines are long and say that there are few of them; then come many short ones
+    let mut list: Vec<u8> = (0..1100).flat_map(|i| format!("{i} 0 1 {}\n"," ".repeat(1000)).into_bytes()).collect();
+    for i in 0..400_000 { list.extend(format!("{} {} 0\n",i%1000,i/1000).bytes()); }
+    let c = cloud("many.xyz",&list).unwrap();
+    assert!((60_000..=80_000).contains(&c.shown) && c.all == 401_100, "{} of {}",c.shown,c.all);
 }

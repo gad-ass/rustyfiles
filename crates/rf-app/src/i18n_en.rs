@@ -222,6 +222,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Cihazdan kopyalanıyor:", "Copying from device:"),
     ("Son kullanılanlar", "Recent"),
     ("üçgen", "triangles"),
+    ("nokta", "points"),
+    ("{all} noktanın {shown} tanesi gösteriliyor", "Showing {shown} of {all} points"),
     ("Kaydedilmiş önizleme", "Saved preview"),
     ("Model önizleme için çok büyük", "The model is too large to preview"),
     ("Çok yoğun: modelin bir kısmı çizilmedi", "Very dense: part of the model is not drawn"),

@@ -34,15 +34,15 @@ const WORK: i64 = 2_000_000_000;
 const SHARE: usize = 4096;
 
 /// The model turned towards the viewer: x to the right, y up, z to the viewer.
-struct Turn { s: f32, c: f32, t: f32, d: f32 }
+pub struct Turn { s: f32, c: f32, t: f32, d: f32 }
 
 impl Turn {
-    fn new(cam: Camera) -> Self {
+    pub fn new(cam: Camera) -> Self {
         let ((s,c),(t,d)) = (cam.yaw.sin_cos(), cam.pitch.sin_cos());
         Self { s, c, t, d }
     }
     #[inline(always)]
-    fn point(&self, [x,y,z]: Point) -> Point {
+    pub fn point(&self, [x,y,z]: Point) -> Point {
         let away = z*self.c - x*self.s;
         [x*self.c + z*self.s, y*self.d - away*self.t, y*self.t + away*self.d]
     }
@@ -50,7 +50,31 @@ impl Turn {
 
 /// The depth buffer. It is kept from picture to picture: fresh memory for each one took as long as finding the triangles.
 #[derive(Default)]
-pub struct Canvas(Vec<AtomicU64>);
+pub struct Canvas(Vec<AtomicU64>, Vec<AtomicU64>);
+
+impl Canvas {
+    pub fn clean(&mut self, size: usize, threads: usize) -> &[AtomicU64] {
+        self.0.resize_with(size, AtomicU64::default);
+        std::thread::scope(|s| for part in self.0.chunks_mut(size.div_ceil(threads)) {
+            s.spawn(|| for p in part { *p.get_mut() = 0; });
+        });
+        &self.0
+    }
+
+    pub fn pixels(&self) -> &[AtomicU64] { &self.0 }
+
+    /// Every pixel anew, from what they all are now.
+    pub fn copy(&mut self, threads: usize, value: impl Fn(&[AtomicU64], usize) -> u64 + Sync) {
+        let size = self.0.len();
+        self.1.resize_with(size, AtomicU64::default);
+        let share = size.div_ceil(threads).max(1);
+        let (from, value) = (&self.0[..], &value);
+        std::thread::scope(|s| for (n, part) in self.1.chunks_mut(share).enumerate() {
+            s.spawn(move || for (i, p) in part.iter_mut().enumerate() { *p.get_mut() = value(from, n*share+i); });
+        });
+        std::mem::swap(&mut self.0, &mut self.1);
+    }
+}
 
 /// What the picture costs, in one place.
 #[derive(Clone, Copy, PartialEq)]
@@ -79,11 +103,7 @@ pub fn draw(mesh: &Mesh, cam: Camera, width: usize, height: usize, still: bool, 
     // Depth in the upper half, the triangle's number + 1 in the lower: the larger of two values is the nearer one, whichever thread
     // comes first, so the threads need no lock and the picture does not depend on their order. 0 is the background.
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 12);
-    canvas.0.resize_with(w*h, AtomicU64::default);
-    std::thread::scope(|s| for part in canvas.0.chunks_mut((w*h).div_ceil(threads)) {
-        s.spawn(|| for p in part { *p.get_mut() = 0; });
-    });
-    let seen = &canvas.0;
+    let seen = canvas.clean(w*h, threads);
     let (next, work, incomplete) = (AtomicUsize::new(0), AtomicI64::new(WORK), AtomicBool::new(false));
     let project = |p: Point| {
         let [x,y,z] = turn.point(p);
@@ -170,7 +190,7 @@ pub fn draw(mesh: &Mesh, cam: Camera, width: usize, height: usize, still: bool, 
 ///
 /// Each pair of them is in another direction and at another distance, as a few that are equally far show an edge again as steps in the
 /// light beside it. A pixel looks at eight pairs, the one after it at the other eight, and both take what the two have found.
-struct Hollow { pairs: [[Pair; 8]; 2], w: usize, h: usize, margin: usize, deep: f32 }
+pub struct Hollow { pairs: [[Pair; 8]; 2], w: usize, h: usize, margin: usize, deep: f32 }
 
 /// How far to the side, up and in the list of pixels, and what turns a depth over that distance into a slope.
 #[derive(Clone, Copy, Default)]
@@ -178,10 +198,10 @@ struct Pair { x: isize, y: isize, step: isize, slope: f32 }
 
 /// What the pixel before has found.
 #[derive(Clone, Copy)]
-struct Found { x: usize, depth: f32, sum: f32, half: usize }
+pub struct Found { x: usize, depth: f32, sum: f32, half: usize }
 
 impl Hollow {
-    fn new(w: usize, h: usize, kx: usize, ky: usize, scale: f32) -> Self {
+    pub fn new(w: usize, h: usize, kx: usize, ky: usize, scale: f32) -> Self {
         let mut pairs = [[Pair::default(); 8]; 2];
         // (in pixels of the finished picture)
         let reach = ((h/ky) as f32*0.022).max(2.);
@@ -197,7 +217,7 @@ impl Hollow {
         Self { pairs, w, h, margin: (reach.ceil() as usize+1)*2, deep: if scale > 0. { 2.*reach/scale } else { 0. } }
     }
 
-    fn at(&self, seen: &[AtomicU64], x: usize, y: usize, before: &mut Option<Found>) -> f32 {
+    pub fn at(&self, seen: &[AtomicU64], x: usize, y: usize, before: &mut Option<Found>) -> f32 {
         let depth = near(seen[y*self.w+x].load(Relaxed));
         let (half, other) = match before {
             Some(b) if x-b.x <= 4 && (b.depth-depth).abs() < self.deep => (1-b.half, b.sum),
@@ -360,14 +380,14 @@ fn turned([[p,q],[r,s],[t,o]]: &[[f32; 2]; 3]) -> f32 { ((r-p)*(o-q)-(s-q)*(t-p)
 
 /// The bits of a float, put into an order that whole numbers have too.
 #[inline(always)]
-fn order(z: f32) -> u32 {
+pub fn order(z: f32) -> u32 {
     let bits = z.to_bits();
     if bits>>31 == 1 { !bits } else { bits | 1<<31 }
 }
 
 /// The depth of a pixel that shows something.
 #[inline(always)]
-fn near(value: u64) -> f32 {
+pub fn near(value: u64) -> f32 {
     let bits = (value>>32) as u32;
     f32::from_bits(if bits>>31 == 1 { bits & !(1<<31) } else { !bits })
 }

@@ -9,6 +9,8 @@ mod fbx;
 mod gltf;
 mod raster;
 mod ogawa;
+mod ply;
+mod cloud;
 #[cfg(test)]
 mod tests;
 
@@ -18,6 +20,7 @@ use rf_ui::{Icon, IconName as L, h_flex, v_flex};
 use crate::{look::viewer::{Prepared, Probe, Viewer, looks_like_text}, t};
 use rf_win::thumbs::Bgra;
 use super::image::render_image_owned;
+use cloud::Cloud;
 use mesh::{Mesh, TooLarge};
 use raster::{Camera, Canvas, Quality};
 
@@ -54,13 +57,18 @@ fn read_all(mut from: impl Read, size: u64, most: u64, closed: &AtomicBool) -> a
     }
 }
 
-enum Asset { Geometry(Mesh), Picture(Bgra) }
+enum Asset { Geometry(Mesh), Cloud(Cloud), Picture(Bgra) }
+
+/// Files that hold points and nothing else. (A las can also be the log of a borehole, and a pcd a Photo CD.)
+fn is_cloud(ext: &str, head: &[u8]) -> bool {
+    match ext { "ply" => cloud::is_cloud(head), "las" => head.starts_with(b"LASF"), "pcd" => head.windows(6).any(|w| w == b"FIELDS"), "xyz" | "pts" => cloud::is_list(head), _ => false }
+}
 
 fn read(path: &Path, ext: &str, closed: Arc<AtomicBool>) -> anyhow::Result<Asset> {
     use std::io::{BufRead, BufReader};
     let file = std::fs::File::open(path)?;
     let size = file.metadata()?.len();
-    let mut input = BufReader::new(file);
+    let mut input = BufReader::with_capacity(ply::HEAD,file);
     let mut bytes = Vec::new();
     if ext == "blend" {
         let head = input.fill_buf()?;
@@ -74,6 +82,8 @@ fn read(path: &Path, ext: &str, closed: Arc<AtomicBool>) -> anyhow::Result<Asset
         stream.by_ref().take(18<<20).read_to_end(&mut bytes)?;
         return thumbnail(&bytes).map(Asset::Picture).ok_or_else(|| anyhow::anyhow!("TEST"));
     }
+    // (of any size: only a part of a very large one is kept)
+    if is_cloud(ext, input.fill_buf()?) { return Ok(Asset::Cloud(Cloud::open(path,ext,&closed,None)?)); }
     anyhow::ensure!(size <= FILE, TooLarge);
     let bytes = read_all(input,size,FILE,&closed)?;
     Ok(Asset::Geometry(Mesh::read(path,ext,&bytes,closed)?))
@@ -89,15 +99,17 @@ impl Viewer for ModelViewer {
         // (an obj that is not text comes from a compiler, and an abc that is text is sheet music)
         let text = looks_like_text(&f.head);
         if f.ext == "obj" && !text || f.ext == "abc" && text { return false; }
+        // (a list of atoms has the same ending as a list of points, and stays a text)
         // (a usd that is not text stays with F3D, `crate::f3d`)
-        f.is_file() && !f.head.starts_with(b"PXR-USDC") && matches!(f.ext.as_str(),"obj"|"ply"|"stl"|"fbx"|"gltf"|"glb"|"usd"|"usda"|"abc"|"blend")
+        f.is_file() && !f.head.starts_with(b"PXR-USDC") && (matches!(f.ext.as_str(),"obj"|"ply"|"stl"|"fbx"|"gltf"|"glb"|"usd"|"usda"|"abc"|"blend") || is_cloud(&f.ext,&f.head))
     }
     fn prepare(&mut self, f: &Probe, cx: &mut App) -> Prepared {
         let (path, ext) = (f.path.clone(), f.ext.clone());
         self.0 = Some(cx.new(|cx| {
             let closed = Arc::new(AtomicBool::new(false));
             let stop = closed.clone();
-            let work = cx.background_spawn(async move { read(&path,&ext,stop) });
+            let work = cx.background_spawn({ let (path, ext) = (path.clone(), ext.clone()); async move { read(&path,&ext,stop) } });
+            let stop = closed.clone();
             cx.spawn(async move |this: WeakEntity<Model>, cx| {
                 let result = work.await;
                 let _ = this.update(cx, |v, cx| {
@@ -105,9 +117,21 @@ impl Viewer for ModelViewer {
                         Ok(Asset::Geometry(mesh)) => {
                             v.status = format!("{} {}", mesh.triangles.len(), t!("üçgen"));
                             let mesh = Arc::new(mesh);
-                            v.mesh = Some(mesh.clone());
+                            v.thing = Some(Thing::Mesh(mesh.clone()));
                             v.draw(cx);
-                            v.finish(mesh, cx);
+                            let quality = v.quality;
+                            let work = cx.background_spawn(async move { mesh.finish(&quality).then_some(Thing::Mesh(mesh)) });
+                            v.finish(work, cx);
+                        }
+                        Ok(Asset::Cloud(cloud)) => {
+                            v.status = points(&cloud);
+                            let cloud = Arc::new(cloud);
+                            v.thing = Some(Thing::Cloud(cloud.clone()));
+                            v.draw(cx);
+                            if cloud.partial {
+                                let work = cx.background_spawn(async move { Cloud::open(&path,&ext,&stop,Some(&cloud)).ok().map(|c| Thing::Cloud(Arc::new(c))) });
+                                v.finish(work, cx);
+                            }
                         }
                         Ok(Asset::Picture(pic)) => {
                             crate::look::trace::mark("blend thumbnail");
@@ -141,10 +165,23 @@ const FRAME: f32 = 0.016;
 /// The model stands still: time for the full picture.
 const STILL: Duration = Duration::from_millis(100);
 
+/// What is drawn.
+#[derive(Clone)]
+enum Thing { Mesh(Arc<Mesh>), Cloud(Arc<Cloud>) }
+
+/// How many points are drawn, and of how many.
+fn points(cloud: &Cloud) -> String {
+    if cloud.shown >= cloud.all { return format!("{} {}", cloud.shown, t!("nokta")); }
+    t!("{all} noktanın {shown} tanesi gösteriliyor").replace("{all}",&cloud.all.to_string()).replace("{shown}",&cloud.shown.to_string())
+}
+
+/// So many points are drawn at first while a cloud turns; then as many as there is time for.
+const POINTS: f32 = 1_500_000.;
+
 #[derive(Default)]
 struct Model {
     status: String,
-    mesh: Option<Arc<Mesh>>,
+    thing: Option<Thing>,
     camera: Camera,
     drag: Option<Point<Pixels>>,
     busy: bool,
@@ -166,31 +203,35 @@ impl Model {
     fn draw(&mut self, cx: &mut Context<Self>) {
         // (the size comes with the first layout, and with it the first picture)
         if self.busy || self.size == (0,0) { return; }
-        let Some(mesh) = self.mesh.clone() else { return };
+        let Some(thing) = self.thing.clone() else { return };
         self.still = None;
         // (the first picture has nothing to keep up with)
-        self.paint(mesh, self.image.is_none(), cx);
+        self.paint(thing, self.image.is_none(), cx);
     }
 
-    /// The model is shown first; its pictures and rounded shapes come when they are ready.
-    fn finish(&mut self, mesh: Arc<Mesh>, cx: &mut Context<Self>) {
-        let quality = self.quality;
-        let work = cx.background_spawn(async move { mesh.finish(&quality) });
+    /// The model is shown first; its pictures and rounded shapes, or the rest of the points, come when they are ready.
+    fn finish(&mut self, work: Task<Option<Thing>>, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            if work.await { let _ = this.update(cx, |v, cx| { v.changed = true; v.dress(cx); }); }
+            let Some(thing) = work.await else { return };
+            let _ = this.update(cx, |v, cx| {
+                if let Thing::Cloud(cloud) = &thing { v.status = points(cloud); }
+                v.thing = Some(thing);
+                v.changed = true;
+                v.dress(cx);
+            });
         }).detach();
     }
 
     /// Draws what has just come at full quality, so a model that stands still does not blink.
     fn dress(&mut self, cx: &mut Context<Self>) {
         if self.busy || self.size == (0,0) || !std::mem::take(&mut self.changed) { return; }
-        let Some(mesh) = self.mesh.clone() else { return };
+        let Some(thing) = self.thing.clone() else { return };
         self.still = None;
-        self.paint(mesh, self.drag.is_none(), cx);
+        self.paint(thing, self.drag.is_none(), cx);
     }
 
     /// While the model turns, a plain picture; once it stands still, the same one with smooth edges.
-    fn paint(&mut self, mesh: Arc<Mesh>, fine: bool, cx: &mut Context<Self>) {
+    fn paint(&mut self, thing: Thing, fine: bool, cx: &mut Context<Self>) {
         self.busy = true;
         let (cam, size, mut quality) = (self.camera, self.size, self.quality);
         // (a very large window is sharp enough without, and four times its pixels would take 100 MB)
@@ -199,10 +240,13 @@ impl Model {
         let part = if fine { 1. } else { self.part };
         let mut canvas = std::mem::take(&mut self.canvas);
         let task = cx.background_spawn({
-            let mesh = mesh.clone();
             async move {
                 let began = Instant::now();
-                let picture = raster::draw(&mesh,cam,(size.0 as f32*part) as usize,(size.1 as f32*part) as usize,fine,&quality,&mut canvas);
+                let picture = match thing {
+                    Thing::Mesh(mesh) => raster::draw(&mesh,cam,(size.0 as f32*part) as usize,(size.1 as f32*part) as usize,fine,&quality,&mut canvas),
+                    // (fewer points are quicker, fewer pixels hardly)
+                    Thing::Cloud(cloud) => cloud.draw(cam,size.0,size.1,fine,&quality,(POINTS*part*part*part) as usize,&mut canvas),
+                };
                 (render_image_owned(picture.image), picture.incomplete, canvas, began.elapsed())
             }
         });
@@ -223,7 +267,7 @@ impl Model {
                 if v.busy { return; }
                 v.still = Some(cx.spawn(async move |this, cx| {
                     cx.background_executor().timer(STILL).await;
-                    let _ = this.update(cx, |v, cx| if !v.busy && let Some(mesh) = v.mesh.clone() { v.paint(mesh, true, cx); });
+                    let _ = this.update(cx, |v, cx| if !v.busy && let Some(thing) = v.thing.clone() { v.paint(thing, true, cx); });
                 }));
             });
         }).detach();
@@ -260,15 +304,16 @@ impl Render for Model {
         }, |_, _, _, _| {}).absolute().size_full());
         if let Some(image) = &self.image {
             scene = scene.child(img(image.clone()).size_full().object_fit(ObjectFit::Contain));
-        } else if self.mesh.is_none() { scene = scene.child(self.status.clone()); }
+        } else if self.thing.is_none() { scene = scene.child(self.status.clone()); }
         let mut bar = h_flex().w_full().px_4().py_2().gap_3().bg(rgb(0x202833)).text_xs().child(self.status.clone());
         if self.incomplete { bar = bar.child(t!("Çok yoğun: modelin bir kısmı çizilmedi")); }
-        if self.mesh.is_some() {
+        if let Some(thing) = &self.thing {
+            let mesh = matches!(thing,Thing::Mesh(_));
             bar = bar.child(div().flex_1().text_color(rgb(0xb6c8dc)).child(t!("Döndürmek için sürükleyin • Yakınlaştırmak için kaydırın")))
-                .child(h_flex().id("wire").gap_1().cursor_pointer()
+                .children(mesh.then(|| h_flex().id("wire").gap_1().cursor_pointer()
                     .text_color(if self.camera.wire { rgb(0x85d6ff) } else { rgb(0xe3eaf2) })
                     .child(Icon::new(L::Grid2x2).size(px(16.))).child(t!("Tel kafes"))
-                    .on_click(cx.listener(|v, _, _, cx| { v.camera.wire = !v.camera.wire; v.draw(cx); })))
+                    .on_click(cx.listener(|v, _, _, cx| { v.camera.wire = !v.camera.wire; v.draw(cx); }))))
                 .child(div().id("reset").cursor_pointer().child(Icon::new(L::RotateCcw).size(px(16.)))
                     .on_click(cx.listener(|v, _, _, cx| { v.camera = v.camera.first_view(); v.draw(cx); })));
         }

@@ -164,7 +164,7 @@ impl Mesh {
         let mut mesh = Self { closed, materials: vec![Material::default()], ..Self::default() };
         match ext {
             "abc" => super::ogawa::read(bytes,&mut mesh)?,
-            "ply" => mesh.ply(std::str::from_utf8(bytes)?)?,
+            "ply" => super::ply::read(bytes,&mut mesh)?,
             "obj" => mesh.obj(path, bytes)?,
             "stl" => {
                 mesh.stl(bytes)?;
@@ -286,31 +286,6 @@ impl Mesh {
                 _ => {}
             }
         }
-    }
-
-    fn ply(&mut self, text: &str) -> Result<()> {
-        let mut lines = text.lines();
-        ensure!(lines.next() == Some("ply") && lines.next() == Some("format ascii 1.0"));
-        let (mut vertices, mut faces) = (0usize, 0usize);
-        for line in lines.by_ref() {
-            if line == "end_header" { break; }
-            if let Some(n) = line.strip_prefix("element vertex ") { vertices = n.parse()?; }
-            if let Some(n) = line.strip_prefix("element face ") { faces = n.parse()?; }
-        }
-        ensure!(vertices <= 3*MAX && faces <= MAX, TooLarge);
-        let mut points = Vec::new();
-        for _ in 0..vertices {
-            points.push(point(&mut lines.next().context("vertex")?.split_whitespace())?);
-        }
-        for _ in 0..faces {
-            let mut words = lines.next().context("face")?.split_whitespace();
-            let n = words.next().context("count")?.parse::<usize>()?;
-            ensure!(n <= MAX);
-            let ids = words.take(n).map(str::parse::<usize>).collect::<Result<Vec<_>,_>>()?;
-            ensure!(ids.len() == n);
-            self.face(&points, &ids)?;
-        }
-        Ok(())
     }
 
     fn stl(&mut self, data: &[u8]) -> Result<()> {
