@@ -341,6 +341,42 @@ fn model_dense_mesh_has_no_holes() {
 }
 
 #[test]
+fn model_wireframe_has_no_broken_lines() {
+    // squares of about ten pixels, cut in two and turned a little, so that no line runs along the pixels
+    let n = 40;
+    let (s, c) = 0.3f32.sin_cos();
+    let at = |i: f32, j: f32| { let (x, y) = (i/n as f32-0.5, j/n as f32-0.5); [x*c-y*s, x*s+y*c, 0.] };
+    let mut wall = of(vec![]);
+    for i in 0..n { for j in 0..n {
+        let (i, j) = (i as f32, j as f32);
+        wall.triangles.push([at(i,j),at(i+1.,j),at(i+1.,j+1.)]);
+        wall.triangles.push([at(i,j),at(i+1.,j+1.),at(i,j+1.)]);
+    } }
+    let d = draw(&wall,Camera { yaw: 0., pitch: 0., zoom: 1., wire: true }).data;
+    let scale = 0.46*(800f32/wall.reach[0]).min(600./wall.reach[1]);
+    let painted = |p: [f32; 3]| {
+        let (x, y) = ((400.+p[0]*scale) as usize, (300.-p[1]*scale) as usize);
+        [(x,y),(x-1,y),(x+1,y),(x,y-1),(x,y+1)].iter().any(|(x,y)| d[(y*800+x)*4+3] != 0)
+    };
+    // (from two pixels inside the wall: at its very edge a line has nothing on its other side)
+    for step in 5..=995 {
+        let q = step as f32*n as f32/1000.;
+        assert!(painted(at(q,q)), "across, {q}");
+        for i in 1..n { assert!(painted(at(i as f32,q)) && painted(at(q,i as f32)), "line {i}, {q}"); }
+    }
+    // and between the lines one sees through
+    let shown = d.chunks_exact(4).filter(|p| p[3] != 0).count() as f32;
+    assert!(shown < scale*scale*0.5, "{shown}");
+}
+
+#[test]
+fn model_first_view_keeps_the_wireframe() {
+    for wire in [true, false] {
+        assert!(Camera { yaw: 2., pitch: 1., zoom: 3., wire }.first_view() == Camera { wire, ..Default::default() });
+    }
+}
+
+#[test]
 fn model_nearer_triangle_wins_in_any_order() {
     let at = |z: f32, s: f32| [[-s,-s,z],[s,-s,z],[0.,s,z]];
     let straight = Camera { yaw: 0., pitch: 0., ..Default::default() };

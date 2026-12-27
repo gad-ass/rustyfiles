@@ -183,7 +183,7 @@ impl Render for Model {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut scene = div().id("geometry").w_full().flex_1().min_h_0().flex().items_center().justify_center()
             .on_mouse_down(MouseButton::Left, cx.listener(|v, e: &MouseDownEvent, _, cx| {
-                if e.click_count == 2 { v.camera = Camera::default(); v.draw(cx); }
+                if e.click_count == 2 { v.camera = v.camera.first_view(); v.draw(cx); }
                 v.drag = Some(e.position);
             }))
             .on_mouse_move(cx.listener(|v, e: &MouseMoveEvent, _, cx| {
@@ -219,7 +219,7 @@ impl Render for Model {
                     .child(Icon::new(L::Grid2x2).size(px(16.))).child(t!("Tel kafes"))
                     .on_click(cx.listener(|v, _, _, cx| { v.camera.wire = !v.camera.wire; v.draw(cx); })))
                 .child(div().id("reset").cursor_pointer().child(Icon::new(L::RotateCcw).size(px(16.)))
-                    .on_click(cx.listener(|v, _, _, cx| { v.camera = Camera::default(); v.draw(cx); })));
+                    .on_click(cx.listener(|v, _, _, cx| { v.camera = v.camera.first_view(); v.draw(cx); })));
         }
         v_flex().size_full().bg(rgb(0x131a24)).text_color(white()).child(scene).child(bar)
     }

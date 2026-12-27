@@ -16,6 +16,11 @@ impl Default for Camera {
     fn default() -> Self { Self { yaw: -0.52, pitch: 0.32, zoom: 1., wire: false } }
 }
 
+impl Camera {
+    /// The view the preview opens with. Wireframe is a way of drawing and not a view, so it stays as it is.
+    pub fn first_view(self) -> Self { Self { wire: self.wire, ..Self::default() } }
+}
+
 pub struct Picture {
     pub image: Bgra,
     /// Too much was on top of each other: some triangles are missing, and the window has to say so.
