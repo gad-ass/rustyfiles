@@ -2,6 +2,8 @@
 mod mesh;
 mod place;
 mod room;
+mod folder;
+mod smooth;
 mod fbx;
 mod gltf;
 mod raster;
@@ -9,14 +11,14 @@ mod ogawa;
 #[cfg(test)]
 mod tests;
 
-use std::{io::Read, path::Path, sync::{Arc, atomic::{AtomicBool, Ordering::Relaxed}}};
+use std::{io::Read, path::Path, sync::{Arc, atomic::{AtomicBool, Ordering::Relaxed}}, time::{Duration, Instant}};
 use gpui::*;
 use rf_ui::{Icon, IconName as L, h_flex, v_flex};
 use crate::{look::viewer::{Prepared, Probe, Viewer, looks_like_text}, t};
 use rf_win::thumbs::Bgra;
 use super::image::render_image_owned;
 use mesh::{Mesh, TooLarge};
-use raster::Camera;
+use raster::{Camera, Canvas, Quality};
 
 fn thumbnail(data: &[u8]) -> Option<Bgra> {
     if !data.starts_with(b"BLENDER") { return None; }
@@ -101,8 +103,10 @@ impl Viewer for ModelViewer {
                     match result {
                         Ok(Asset::Geometry(mesh)) => {
                             v.status = format!("{} {}", mesh.triangles.len(), t!("üçgen"));
-                            v.mesh = Some(Arc::new(mesh));
+                            let mesh = Arc::new(mesh);
+                            v.mesh = Some(mesh.clone());
                             v.draw(cx);
+                            v.finish(mesh, cx);
                         }
                         Ok(Asset::Picture(pic)) => {
                             crate::look::trace::mark("blend thumbnail");
@@ -119,7 +123,7 @@ impl Viewer for ModelViewer {
                 closed.store(true,Relaxed);
                 if let Some(image) = v.image.take() { cx.drop_image(image,None); }
             }).detach();
-            Model { status: t!("Yükleniyor…").into(), ..Default::default() }
+            Model { status: t!("Yükleniyor…").into(), part: 1., ..Default::default() }
         }));
         let mut p = Prepared::new((860.,660.), super::file_name(&f.path));
         p.drag_by_body = false;
@@ -131,6 +135,11 @@ impl Viewer for ModelViewer {
     fn cleanup(&mut self) { self.0 = None; }
 }
 
+/// What a picture may take while the model turns, in seconds: 60 a second.
+const FRAME: f32 = 0.016;
+/// The model stands still: time for the full picture.
+const STILL: Duration = Duration::from_millis(100);
+
 #[derive(Default)]
 struct Model {
     status: String,
@@ -141,6 +150,14 @@ struct Model {
     /// In the screen's pixels, known once the window is laid out.
     size: (usize, usize),
     incomplete: bool,
+    canvas: Canvas,
+    /// How much of the width and height is drawn while the model turns.
+    part: f32,
+    /// Waits until the model has stopped turning.
+    still: Option<Task<()>>,
+    quality: Quality,
+    /// Its rounded shapes came after the last drawing began.
+    changed: bool,
     image: Option<Arc<RenderImage>>,
 }
 
@@ -149,31 +166,64 @@ impl Model {
         // (the size comes with the first layout, and with it the first picture)
         if self.busy || self.size == (0,0) { return; }
         let Some(mesh) = self.mesh.clone() else { return };
-        self.paint(mesh, false, cx);
+        self.still = None;
+        // (the first picture has nothing to keep up with)
+        self.paint(mesh, self.image.is_none(), cx);
+    }
+
+    /// The model is shown first; its rounded shapes come when they are ready.
+    fn finish(&mut self, mesh: Arc<Mesh>, cx: &mut Context<Self>) {
+        let quality = self.quality;
+        let work = cx.background_spawn(async move { mesh.finish(&quality) });
+        cx.spawn(async move |this, cx| {
+            if work.await { let _ = this.update(cx, |v, cx| { v.changed = true; v.dress(cx); }); }
+        }).detach();
+    }
+
+    /// Draws what has just come at full quality, so a model that stands still does not blink.
+    fn dress(&mut self, cx: &mut Context<Self>) {
+        if self.busy || self.size == (0,0) || !std::mem::take(&mut self.changed) { return; }
+        let Some(mesh) = self.mesh.clone() else { return };
+        self.still = None;
+        self.paint(mesh, self.drag.is_none(), cx);
     }
 
     /// While the model turns, a plain picture; once it stands still, the same one with smooth edges.
     fn paint(&mut self, mesh: Arc<Mesh>, fine: bool, cx: &mut Context<Self>) {
         self.busy = true;
-        let (cam, size) = (self.camera, self.size);
+        let (cam, size, mut quality) = (self.camera, self.size, self.quality);
+        // (a very large window is sharp enough without, and four times its pixels would take 100 MB)
+        if size.0*size.1 > 2_500_000 { quality.samples = 1; }
+        // a picture that takes too long is made smaller while the model turns
+        let part = if fine { 1. } else { self.part };
+        let mut canvas = std::mem::take(&mut self.canvas);
         let task = cx.background_spawn({
             let mesh = mesh.clone();
             async move {
-                let picture = raster::draw(&mesh,cam,size.0,size.1,fine);
-                (render_image_owned(picture.image), picture.incomplete)
+                let began = Instant::now();
+                let picture = raster::draw(&mesh,cam,(size.0 as f32*part) as usize,(size.1 as f32*part) as usize,fine,&quality,&mut canvas);
+                (render_image_owned(picture.image), picture.incomplete, canvas, began.elapsed())
             }
         });
         cx.spawn(async move |this, cx| {
-            let (image, incomplete) = task.await;
+            let (image, incomplete, canvas, took) = task.await;
             let _ = this.update(cx, |v, cx| {
                 if let Some(old) = v.image.take() { cx.drop_image(old,None); }
                 v.image = image;
                 v.incomplete = incomplete;
+                v.canvas = canvas;
                 v.busy = false;
                 crate::look::trace::mark("3D");
                 cx.notify();
-                // (a screen's worth of pixels times four has its price: a very large window is sharp enough without)
-                if cam != v.camera || size != v.size { v.draw(cx); } else if !fine && size.0*size.1 <= 2_500_000 { v.paint(mesh,true,cx); }
+                if cam != v.camera || size != v.size { v.changed = false; v.draw(cx); } else { v.dress(cx); }
+                if fine { return; }
+                // half as many pixels take about half the time, so the side goes with the root
+                v.part = (v.part*(FRAME/took.as_secs_f32().max(0.001)).sqrt().clamp(0.7,1.2)).clamp(0.5,1.);
+                if v.busy { return; }
+                v.still = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(STILL).await;
+                    let _ = this.update(cx, |v, cx| if !v.busy && let Some(mesh) = v.mesh.clone() { v.paint(mesh, true, cx); });
+                }));
             });
         }).detach();
     }

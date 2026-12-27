@@ -1,6 +1,6 @@
 use anyhow::{Result, ensure, bail, Context};
-use std::{path::Path, sync::{Arc, atomic::{AtomicBool, Ordering::Relaxed}}};
-use super::{fbx, gltf, raster::Camera, room::Room};
+use std::{borrow::Cow, collections::HashMap, path::Path, sync::{Arc, OnceLock, atomic::{AtomicBool, Ordering::Relaxed}}};
+use super::{fbx, gltf, raster::{Camera, Quality}, folder::Folder, room::Room};
 
 pub type Point = [f32; 3];
 pub type Triangle = [Point; 3];
@@ -17,9 +17,54 @@ impl std::fmt::Display for TooLarge {
 }
 impl std::error::Error for TooLarge {}
 
+/// What a file says about one corner of a face, besides where it is.
+#[derive(Clone, Copy, Default)]
+pub struct Corner {
+    /// Where the surface faces there, of any length. Zero: the file does not say.
+    pub normal: Point,
+}
+
+pub struct Material {
+    /// Linear light.
+    pub color: [f32; 3],
+    pub alpha: Alpha,
+}
+
+/// What of a surface is not there.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Alpha {
+    None,
+    /// Glass: a share of the surface.
+    Glass(f32),
+}
+
+/// A calm light grey, for what has no material.
+pub const PLAIN: [f32; 3] = [0.42,0.43,0.45];
+
+impl Default for Material {
+    fn default() -> Self { Self { color: PLAIN, alpha: Alpha::None } }
+}
+
+/// A direction in 32 bits: ten for each axis, and the last bit says that there is one.
+pub fn pack([x,y,z]: Point) -> u32 {
+    let long = (x*x+y*y+z*z).sqrt();
+    if !(long > 0. && long.is_finite()) { return 0; }
+    let part = |v: f32| ((v/long+1.)*511.5+0.5) as u32 & 1023;
+    1<<31 | part(x)<<20 | part(y)<<10 | part(z)
+}
+
+pub fn unpack(n: u32) -> Point { [n>>20, n>>10, n].map(|v| (v&1023) as f32/511.5-1.) }
+
 #[derive(Default)]
 pub struct Mesh {
     pub triangles: Vec<Triangle>,
+    /// These are as long as `triangles`, or shorter if the last ones have none.
+    pub normals: Vec<[u32; 3]>,
+    /// Worked out after the model is shown, if the file has none.
+    pub smooth: OnceLock<Vec<[u32; 3]>>,
+    pub material: Vec<u16>,
+    /// The first one is for the triangles without a material.
+    pub materials: Vec<Material>,
     /// How far the model comes from the middle of the picture while it turns once around, to the side and up or down.
     pub reach: [f32; 2],
     /// Set when the preview was closed.
@@ -39,12 +84,40 @@ impl Mesh {
         Ok(())
     }
 
+    /// The same with normals and a material.
+    pub fn dressed(&mut self, points: &[Point], ids: &[usize], corners: &[Corner], material: u16) -> Result<()> {
+        let first = self.triangles.len();
+        self.face(points, ids)?;
+        let last = self.triangles.len();
+        if corners.len() == ids.len() && corners.iter().any(|c| c.normal != [0.; 3]) {
+            self.normals.resize(first, [0; 3]);
+            for k in 1..=last-first { self.normals.push([0,k,k+1].map(|k| pack(corners[k].normal))); }
+        }
+        if material > 0 {
+            self.material.resize(first, 0);
+            self.material.resize(last, material);
+        }
+        Ok(())
+    }
+
+    /// What can wait until the model is on the screen. True if it looks different now.
+    pub fn finish(&self, quality: &Quality) -> bool {
+        self.normals.is_empty() && quality.smooth && !self.smooth.get_or_init(|| super::smooth::normals(&self.triangles, &self.closed)).is_empty()
+    }
+
+    /// The number of a new material. (Past 65,535 of them the rest look as if they had none.)
+    pub fn add(&mut self, m: Material) -> u16 {
+        if self.materials.len() > u16::MAX as usize { return 0; }
+        self.materials.push(m);
+        (self.materials.len()-1) as u16
+    }
+
     pub fn read(path: &Path, ext: &str, bytes: &[u8], closed: Arc<AtomicBool>) -> Result<Self> {
-        let mut mesh = Self { closed, ..Self::default() };
+        let mut mesh = Self { closed, materials: vec![Material::default()], ..Self::default() };
         match ext {
             "abc" => super::ogawa::read(bytes,&mut mesh)?,
             "ply" => mesh.ply(std::str::from_utf8(bytes)?)?,
-            "obj" => mesh.obj(std::str::from_utf8(bytes)?)?,
+            "obj" => mesh.obj(path, bytes)?,
             "stl" => {
                 mesh.stl(bytes)?;
                 // The format does not say which way is up; for the printers and CAD programs that write it, it is z.
@@ -56,7 +129,7 @@ impl Mesh {
             _ => bail!("format"),
         }
         // a broken corner costs its triangle, not the whole model
-        mesh.triangles.retain(|t| t.iter().flatten().all(|v| v.abs() < 1e25));
+        for t in &mut mesh.triangles { if !t.iter().flatten().all(|v| v.abs() < 1e25) { *t = [[f32::NAN; 3]; 3]; } }
         let (centre, extent, looked_at) = frame(&mesh.triangles).context("size")?;
         let (up, side) = Camera::default().pitch.sin_cos();
         for t in &mut mesh.triangles {
@@ -72,29 +145,79 @@ impl Mesh {
         Ok(mesh)
     }
 
-    fn obj(&mut self, text: &str) -> Result<()> {
-        let mut pts = Vec::new();
-        for line in text.lines() {
+    fn obj(&mut self, path: &Path, text: &[u8]) -> Result<()> {
+        let (mut pts, mut normals) = (Vec::new(), Vec::new());
+        let (mut materials, mut material) = (HashMap::new(), 0);
+        let (mut ids, mut corners) = (Vec::new(), Vec::new());
+        let mut libraries: Vec<String> = Vec::new();
+        for line in text.split(|&b| b == b'\n') {
+            ensure!(!self.closed.load(Relaxed), "closed");
+            // (names come in any encoding; line by line the text is not in the memory a second time)
+            let line = if line.len() < 1<<20 { String::from_utf8_lossy(line) } else { Cow::Borrowed(std::str::from_utf8(line)?) };
             let mut words = line.split('#').next().unwrap_or_default().split_whitespace();
             match words.next() {
+                // (each takes three times its size at most, while its list grows)
                 Some("v") => {
                     ensure!(pts.len() < MAX*3, TooLarge);
+                    self.room.take(36)?;
                     pts.push(point(&mut words)?);
                 }
+                Some("vn") if normals.len() < MAX*3 && self.room.take(36).is_ok() => normals.push(point(&mut words).unwrap_or_default()),
                 Some("f") => {
-                    let mut ids = Vec::new();
+                    ids.clear();
+                    corners.clear();
                     for token in words {
                         ensure!(ids.len() < MAX);
-                        let i: i64 = token.split('/').next().context("vertex")?.parse()?;
+                        let mut parts = token.split('/');
+                        let i: i64 = parts.next().context("vertex")?.parse()?;
                         ensure!(i != 0);
-                        ids.push(if i < 0 { (pts.len() as i64+i) as usize } else { i as usize - 1 });
+                        // from the start, or back from the latest one
+                        let at = |i: i64, n: usize| if i < 0 { (n as i64+i) as usize } else { i as usize - 1 };
+                        ids.push(at(i, pts.len()));
+                        // (in between stands the place in a picture)
+                        let normal = parts.nth(1).and_then(|v| v.parse::<i64>().ok()).filter(|&i| i != 0).and_then(|i| normals.get(at(i,normals.len())));
+                        corners.push(Corner { normal: normal.copied().unwrap_or_default() });
                     }
-                    self.face(&pts, &ids)?;
+                    self.dressed(&pts, &ids, &corners, material)?;
                 }
+                Some("mtllib") => {
+                    let name = line.trim_start()[6..].trim();
+                    if libraries.len() < 16 && !libraries.iter().any(|l| l == name) {
+                        libraries.push(name.to_string());
+                        self.mtl(path, name, &mut materials);
+                    }
+                }
+                Some("usemtl") => material = materials.get(line.trim_start()[6..].trim()).copied().unwrap_or(0),
                 _ => {}
             }
         }
         Ok(())
+    }
+
+    /// The materials of an OBJ stand in a file of their own next to it. Without it the model has none.
+    fn mtl(&mut self, path: &Path, name: &str, materials: &mut HashMap<String, u16>) {
+        let folder = Folder::of(path);
+        let Some(file) = folder.find(name).filter(|f| f.metadata().is_ok_and(|m| m.len() < 16<<20)) else { return };
+        let Ok(text) = std::fs::read(file) else { return };
+        let mut now = 0;
+        for line in String::from_utf8_lossy(&text).lines() {
+            let line = line.trim();
+            let (word, rest) = line.split_once(char::is_whitespace).unwrap_or((line,""));
+            if word == "newmtl" {
+                // (past the last number a material can have, or with names that are far too long, the rest are as if they were not there)
+                if self.materials.len() > u16::MAX as usize || self.room.take(rest.len()+100).is_err() { return; }
+                now = self.add(Material::default());
+                materials.insert(rest.trim().to_string(), now);
+            }
+            if now == 0 { continue; }
+            match word {
+                "Kd" => if let Ok(c) = point(&mut rest.split_whitespace()) { self.materials[now as usize].color = c; },
+                "d" => if let Some(d) = rest.split_whitespace().last().and_then(|d| d.parse::<f32>().ok()).filter(|&d| d < 0.99) {
+                    self.materials[now as usize].alpha = Alpha::Glass(d);
+                },
+                _ => {}
+            }
+        }
     }
 
     fn ply(&mut self, text: &str) -> Result<()> {
@@ -201,6 +324,7 @@ fn frame(triangles: &[Triangle]) -> Option<(Point, f32, impl Fn(&Triangle) -> bo
     fn inside(t: &Triangle, lo: Point, hi: Point) -> bool { let m = middle(t); (0..3).all(|k| m[k] >= lo[k] && m[k] <= hi[k]) }
     let size = |(lo, hi): (Point, Point)| (0..3).map(|k| hi[k]-lo[k]).fold(0f32, f32::max);
     // what is looked at: triangles with their middle in this box
+    // (one with a broken corner is NaN, which no box holds)
     let (mut lo, mut hi) = ([f32::MIN; 3], [f32::MAX; 3]);
     for _ in 0..8 {
         let (from, to) = bounds(triangles.iter().filter(|t| inside(t,lo,hi)).map(middle));

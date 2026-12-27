@@ -2,7 +2,7 @@
 //!
 //! A file is a tree of named nodes, written as text or in a binary form. Nothing is built from it: [`Doc::nodes`] walks one level of
 //! a range of the file, so a damaged or hostile file cannot make the reader go deep or allocate for what it only claims to hold.
-use super::mesh::{MAX, Mesh, PARTS, Point, TooLarge, u32_at};
+use super::mesh::{Alpha, Corner, MAX, Material, Mesh, PARTS, PLAIN, Point, TooLarge, u32_at};
 use super::place::{Place, Vec3};
 use super::room::Room;
 use anyhow::{Result, Context, anyhow, bail, ensure};
@@ -186,14 +186,14 @@ impl<'a> Doc<'a> {
         Ok(out)
     }
 
-    /// Every number of a node, made into what is kept of it: one packed array (FBX 7), or value after value (FBX 6).
-    fn numbers<T>(&self, node: &Node<'a>, room: &mut Room, to: impl Fn(f64) -> T) -> Result<Vec<T>> {
-        const MOST: usize = MAX*4;
+    /// Every number of a node, made into what is kept of it: one packed array (FBX 7), or value after value (FBX 6). An error if there
+    /// are more than `most`.
+    fn numbers<T>(&self, node: &Node<'a>, most: usize, room: &mut Room, to: impl Fn(f64) -> T) -> Result<Vec<T>> {
         if self.wide.is_none() {
             let list = self.child(node, "a")?.unwrap_or_else(|| node.clone());
             let text = std::str::from_utf8(&self.file[list.values])?;
             let count = text.bytes().filter(|&b| b == b',').count()+1;
-            ensure!(count <= MOST, TooLarge);
+            ensure!(count <= most, TooLarge);
             let mut out = room.list(count)?;
             for word in text.split(',') {
                 let word = word.trim();
@@ -206,12 +206,12 @@ impl<'a> Doc<'a> {
         let b = &self.file[node.values.clone()];
         let Some(&kind) = b.first() else { return Ok(Vec::new()) };
         match kind {
-            b'd' => array(b, MOST, room, self.closed, |b| to(f64::from_le_bytes(b))),
-            b'l' => array(b, MOST, room, self.closed, |b| to(i64::from_le_bytes(b) as f64)),
-            b'f' => array(b, MOST, room, self.closed, |b| to(f32::from_le_bytes(b) as f64)),
-            b'i' => array(b, MOST, room, self.closed, |b| to(i32::from_le_bytes(b) as f64)),
+            b'd' => array(b, most, room, self.closed, |b| to(f64::from_le_bytes(b))),
+            b'l' => array(b, most, room, self.closed, |b| to(i64::from_le_bytes(b) as f64)),
+            b'f' => array(b, most, room, self.closed, |b| to(f32::from_le_bytes(b) as f64)),
+            b'i' => array(b, most, room, self.closed, |b| to(i32::from_le_bytes(b) as f64)),
             _ => {
-                ensure!(node.count <= MOST, TooLarge);
+                ensure!(node.count <= most, TooLarge);
                 let mut out = room.list(node.count)?;
                 let mut at = 0;
                 for _ in 0..node.count {
@@ -392,32 +392,100 @@ fn axes(doc: &Doc, settings: &Node) -> Result<Place> {
     Ok(place)
 }
 
+/// Something a geometry says about its corners, points or faces: normals, materials.
+#[derive(Default)]
+struct Layer { by: u8, index: Vec<u32>, values: Vec<f32> }
+
+impl Layer {
+    /// Without a layer that can be read the model only looks plainer.
+    /// `most`: how many corners or points there are.
+    fn read(doc: &Doc, geometry: &Node, name: &str, values: &str, index: Option<&str>, most: usize, room: &mut Room) -> Layer {
+        let before = *room;
+        let mut read = || -> Result<Option<Layer>> {
+            let Some(layer) = doc.child(geometry,name)? else { return Ok(None) };
+            let word = |name| -> Result<&[u8]> {
+                let Some(node) = doc.child(&layer,name)? else { return Ok(b"") };
+                Ok(match doc.fields(&node,1)?.first() { Some(Field::Text(t)) => t, _ => b"" })
+            };
+            let by = match word("MappingInformationType")? {
+                b"ByPolygonVertex" => 0, b"ByVertex" | b"ByVertice" => 1, b"ByPolygon" => 2, b"AllSame" => 3, _ => return Ok(None),
+            };
+            let index = match index.filter(|_| word("ReferenceInformationType").is_ok_and(|w| w != b"Direct")).map(|name| doc.child(&layer,name)).transpose()?.flatten() {
+                Some(list) => doc.numbers(&list, most, room, |v| v as u32)?,
+                None => Vec::new(),
+            };
+            let values = doc.child(&layer,values)?.map_or(Ok(Vec::new()), |list| doc.numbers(&list, most*3, room, |v| v as f32))?;
+            Ok(Some(Layer { by, index, values }))
+        };
+        if let Ok(Some(layer)) = read() { return layer; }
+        *room = before;
+        Layer::default()
+    }
+
+    fn get<const N: usize>(&self, corner: usize, point: usize, polygon: usize) -> Option<[f32; N]> {
+        let mut at = [corner, point, polygon, 0][self.by as usize];
+        if !self.index.is_empty() { at = *self.index.get(at)? as usize; }
+        self.values.get(at.checked_mul(N)?..)?.first_chunk().copied()
+    }
+}
+
 /// `budget`: how many points and corners may still be read. A small file can show the same geometry any number of times.
-fn draw(doc: &Doc, geometry: &Node, places: &[Place], budget: &mut usize, mesh: &mut Mesh) -> Result<()> {
+fn draw(doc: &Doc, geometry: &Node, places: &[(Place, &[u16])], budget: &mut usize, mesh: &mut Mesh) -> Result<()> {
     if places.is_empty() { return Ok(()); }
     let (Some(vertices), Some(polygons)) = (doc.child(geometry,"Vertices")?, doc.child(geometry,"PolygonVertexIndex")?) else { return Ok(()) };
     // (what is read here is thrown away with the geometry)
     let before = mesh.room;
-    let (points, corners) = (doc.numbers(&vertices, &mut mesh.room, |v| v)?, doc.numbers(&polygons, &mut mesh.room, |v| v as i32)?);
-    let room = mesh.room;
-    for place in places {
-        mesh.room = room;
-        *budget = budget.checked_sub(points.len()/3 + corners.len()).ok_or(TooLarge)?;
-        let mut all: Vec<Point> = mesh.room.list(points.len()/3)?;
+    let (points, ends) = (doc.numbers(&vertices, MAX*4, &mut mesh.room, |v| v)?, doc.numbers(&polygons, MAX*4, &mut mesh.room, |v| v as i32)?);
+    // (used again for every place, and there before the lists that only change the looks)
+    let longest = ends.split(|&i| i < 0).map(|face| face.len()+1).max().unwrap_or(0);
+    let mut all: Vec<Point> = mesh.room.list(points.len()/3)?;
+    let (mut face, mut corners) = (mesh.room.list(longest)?, mesh.room.list(longest)?);
+    // (what is said about the corners is not longer than they are, or not read at all)
+    let most = ends.len().max(points.len()/3);
+    let normals = Layer::read(doc, geometry, "LayerElementNormal", "Normals", Some("NormalsIndex"), most, &mut mesh.room);
+    // (this one is a list of numbers of the part's materials, whatever it says about an index)
+    let materials = Layer::read(doc, geometry, "LayerElementMaterial", "Materials", None, most, &mut mesh.room);
+    for (place, own) in places {
+        *budget = budget.checked_sub(points.len()/3 + ends.len()).ok_or(TooLarge)?;
+        all.clear();
         all.extend(points.chunks_exact(3).map(|p| place.point([p[0],p[1],p[2]]).map(|v| v as f32)));
-        let mut face = Vec::new();
-        for &i in &corners {
+        let facing = place.facing();
+        let mut polygon = 0;
+        face.clear();
+        corners.clear();
+        for (at, &i) in ends.iter().enumerate() {
             // the last corner of a polygon is written as its complement
-            ensure!(face.len() < MAX, TooLarge);
-            face.push(if i < 0 { !i } else { i } as usize);
+            let point = if i < 0 { !i } else { i } as usize;
+            face.push(point);
+            corners.push(Corner { normal: normals.get(at,point,polygon).map_or([0.; 3], |n| facing.direction(n.map(f64::from)).map(|v| v as f32)) });
             if i < 0 {
-                mesh.face(&all, &face)?;
+                let material = materials.get(at,point,polygon).map_or(0, |[m]| m as usize);
+                mesh.dressed(&all, &face, &corners, own.get(material).copied().unwrap_or(0))?;
                 face.clear();
+                corners.clear();
+                polygon += 1;
             }
         }
     }
     mesh.room = before;
     Ok(())
+}
+
+fn material(doc: &Doc, object: &Node) -> Result<Material> {
+    let (mut color, mut factor) = (None, 1.);
+    let (mut opacity, mut clear, mut share) = (None, 0., 1.);
+    doc.properties(object, |name, values| match (name, values) {
+        (b"DiffuseColor" | b"Maya|baseColor" | b"Maya|base_color" | b"3dsMax|Parameters|base_color" | b"3dsMax|Parameters|basecolor", [r,g,b,..]) =>
+            if let (Some(r),Some(g),Some(b)) = (r.real(),g.real(),b.real()) { color = Some([r,g,b]); },
+        (b"DiffuseFactor", [f,..]) => factor = f.real().unwrap_or(1.),
+        (b"Opacity" | b"Maya|opacity", [o,..]) => opacity = o.real(),
+        (b"TransparentColor", [r,g,b,..]) => clear = [r,g,b].iter().filter_map(|v| v.real()).sum::<f64>()/3.,
+        (b"TransparencyFactor", [f,..]) => share = f.real().unwrap_or(1.),
+        _ => {}
+    })?;
+    let opacity = opacity.unwrap_or(1.-clear*share) as f32;
+    let alpha = if opacity < 0.99 { Alpha::Glass(opacity) } else { Alpha::None };
+    Ok(Material { color: color.map_or(PLAIN, |c| c.map(|v| (v*factor).clamp(0.,1.) as f32)), alpha })
 }
 
 /// The place of a part's geometry in the scene, and whether the file hides it.
@@ -448,6 +516,7 @@ pub fn read(bytes: &[u8], mesh: &mut Mesh) -> Result<()> {
     let mut usual = Vec::new();
     let mut models: HashMap<Key, Model> = HashMap::new();
     let mut geometries: Vec<(Key, Node)> = Vec::new();
+    let mut materials: HashMap<Key, u16> = HashMap::new();
     // child, parent
     let mut links: Vec<(Key, Key)> = Vec::new();
     let mut objects = 0;
@@ -468,13 +537,17 @@ pub fn read(bytes: &[u8], mesh: &mut Mesh) -> Result<()> {
                 let object = object?;
                 match object.name {
                     b"GlobalSettings" => { root = axes(&doc, &object)?; continue; }
-                    b"Geometry" | b"Model" => {}
+                    b"Geometry" | b"Model" | b"Material" => {}
                     _ => continue,
                 }
                 let Some(key) = doc.fields(&object,1)?.first().and_then(|f| f.key()) else { continue };
                 // (the objects count and not their names: a damaged file can give all of them one)
                 objects += 1;
                 ensure!(objects <= PARTS, TooLarge);
+                if object.name == b"Material" {
+                    materials.insert(key, mesh.add(material(&doc,&object)?));
+                    continue;
+                }
                 if object.name == b"Model" {
                     models.insert(key, model(&doc, &usual, &object)?);
                     // FBX 6 keeps the geometry inside its part
@@ -498,8 +571,11 @@ pub fn read(bytes: &[u8], mesh: &mut Mesh) -> Result<()> {
 
     let mut parent_of = HashMap::new();
     let mut shown_by: HashMap<Key, Vec<Key>> = HashMap::new();
+    // a part's materials, in the order its faces count them
+    let mut dress: HashMap<Key, Vec<u16>> = HashMap::new();
     for (child, parent) in links {
-        if models.contains_key(&child) { parent_of.insert(child, parent); } else { shown_by.entry(child).or_default().push(parent); }
+        if let Some(&m) = materials.get(&child) { dress.entry(parent).or_default().push(m); }
+        else if models.contains_key(&child) { parent_of.insert(child, parent); } else { shown_by.entry(child).or_default().push(parent); }
     }
     let mut worlds: HashMap<Key, World> = HashMap::new();
     let mut budget = 12*MAX;
@@ -514,13 +590,13 @@ pub fn read(bytes: &[u8], mesh: &mut Mesh) -> Result<()> {
             let mut places = Vec::new();
             for &part in parts {
                 let (place, hidden) = stand(part, root, &models, &parent_of, &mut worlds)?;
-                if all || !hidden { places.push(place); }
+                if all || !hidden { places.push((place, dress.get(&part).map_or(&[][..], |v| v))); }
             }
             draw(&doc, geometry, &places, &mut budget, mesh)?;
         }
         if !mesh.triangles.is_empty() { return Ok(()); }
     }
     // geometry that no part shows: better as it is than nothing
-    for (_, geometry) in &geometries { draw(&doc, geometry, &[root], &mut budget, mesh)?; }
+    for (_, geometry) in &geometries { draw(&doc, geometry, &[(root,&[])], &mut budget, mesh)?; }
     Ok(())
 }

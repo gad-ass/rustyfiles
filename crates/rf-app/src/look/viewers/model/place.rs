@@ -46,7 +46,14 @@ impl Place {
         Place { m: std::array::from_fn(|r| std::array::from_fn(|c| self.m[c][r])), t: [0.; 3] }
     }
 
-    fn direction(&self, p: Vec3) -> Vec3 {
+    /// For the directions a surface faces: a stretched part leans them the other way (the cofactors of the matrix).
+    pub fn facing(&self) -> Place {
+        let [a, b, c] = self.m;
+        let cross = |u: Vec3, v: Vec3| [u[1]*v[2]-u[2]*v[1], u[2]*v[0]-u[0]*v[2], u[0]*v[1]-u[1]*v[0]];
+        Place { m: [cross(b,c), cross(c,a), cross(a,b)], t: [0.; 3] }
+    }
+
+    pub fn direction(&self, p: Vec3) -> Vec3 {
         self.m.map(|r| r[0] * p[0] + r[1] * p[1] + r[2] * p[2])
     }
 

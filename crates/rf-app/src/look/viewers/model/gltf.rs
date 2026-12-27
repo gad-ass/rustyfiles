@@ -2,7 +2,7 @@
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 use std::{path::{Path, PathBuf}, sync::atomic::Ordering::Relaxed};
-use super::{FILE, read_all, mesh::{Mesh, MAX, PARTS, TooLarge, xyz, u32_at}};
+use super::{FILE, read_all, mesh::{Alpha, Corner, Material, Mesh, MAX, PARTS, PLAIN, Point, TooLarge, xyz, u32_at}};
 use super::place::Place;
 
 fn base64(s: &str) -> Result<Vec<u8>> {
@@ -62,13 +62,14 @@ fn cost(json: &[u8]) -> usize { json.iter().map(|b| match b { b'{' => 250, b'[' 
 
 fn num(v: &Value) -> Result<usize> { Ok(v.as_u64().context("number")?.try_into()?) }
 
-fn accessor<'a>(doc: &Value, data: &'a [u8], id: &Value, pos: bool) -> Result<(usize, impl Iterator<Item=&'a [u8]>)> {
+fn accessor<'a>(doc: &Value, data: &'a [u8], id: &Value, kind: &str) -> Result<(usize, impl Iterator<Item=&'a [u8]> + use<'a>)> {
     let a = &doc["accessors"][num(id)?];
     let view = &doc["bufferViews"][num(&a["bufferView"])?];
     ensure!(view["buffer"] == 0 && a["sparse"].is_null());
-    let size = match num(&a["componentType"])? {
-        5126 if pos && a["type"] == "VEC3" => 12,
-        5121 if !pos => 1, 5123 if !pos => 2, 5125 if !pos => 4,
+    ensure!(a["type"] == kind, "type");
+    let size = match (num(&a["componentType"])?, kind) {
+        (5126, "VEC3") => 12,
+        (5121, "SCALAR") => 1, (5123, "SCALAR") => 2, (5125, "SCALAR") => 4,
         _ => anyhow::bail!("type"),
     };
     let stride = num(&view["byteStride"]).unwrap_or(size);
@@ -161,6 +162,18 @@ pub fn read(path: &Path, data: &[u8], mesh: &mut Mesh) -> Result<()> {
         };
         owned.as_slice()
     } else { bin };
+    let materials: Vec<u16> = doc["materials"].as_array().into_iter().flatten().map(|m| {
+        let factor = &m["pbrMetallicRoughness"]["baseColorFactor"];
+        let through = m["extensions"]["KHR_materials_transmission"]["transmissionFactor"].as_f64().unwrap_or(0.) as f32;
+        let alpha = match m["alphaMode"].as_str() {
+            Some("BLEND") => Alpha::Glass(factor[3].as_f64().unwrap_or(1.) as f32*(1.-0.6*through)),
+            _ if through > 0. => Alpha::Glass(1.-0.6*through),
+            _ => Alpha::None,
+        };
+        // (a picture is not read, and white would be wrong for it)
+        let painted = !m["pbrMetallicRoughness"]["baseColorTexture"].is_null();
+        mesh.add(Material { color: if painted { PLAIN } else { std::array::from_fn(|k| factor[k].as_f64().unwrap_or(1.) as f32) }, alpha })
+    }).collect();
     let (mut budget, mut parts) = (12*MAX, PARTS);
     let room = mesh.room;
     for (id, place) in scene(&doc)? {
@@ -168,7 +181,7 @@ pub fn read(path: &Path, data: &[u8], mesh: &mut Mesh) -> Result<()> {
             ensure!(!mesh.closed.load(Relaxed), "closed");
             parts = parts.checked_sub(1).ok_or(TooLarge)?;
             if p["mode"].as_u64().unwrap_or(4) != 4 { continue; }
-            let (_, positions) = accessor(&doc, bytes, &p["attributes"]["POSITION"], true)?;
+            let (_, positions) = accessor(&doc, bytes, &p["attributes"]["POSITION"], "VEC3")?;
             budget = budget.checked_sub(positions.size_hint().0).ok_or(TooLarge)?;
             // (the lists of the part before are gone)
             mesh.room = room;
@@ -176,7 +189,7 @@ pub fn read(path: &Path, data: &[u8], mesh: &mut Mesh) -> Result<()> {
             for b in positions { points.push(place.point(xyz(b,0)?.map(f64::from)).map(|v| v as f32)); }
             let mut ids: Vec<usize>;
             if p["indices"].is_null() { ids = mesh.room.list(points.len())?; ids.extend(0..points.len()); } else {
-                let (size, indices) = accessor(&doc, bytes, &p["indices"], false)?;
+                let (size, indices) = accessor(&doc, bytes, &p["indices"], "SCALAR")?;
                 budget = budget.checked_sub(indices.size_hint().0).ok_or(TooLarge)?;
                 ids = mesh.room.list(indices.size_hint().0)?;
                 ids.extend(indices.map(|b| match size {
@@ -184,7 +197,18 @@ pub fn read(path: &Path, data: &[u8], mesh: &mut Mesh) -> Result<()> {
                     _ => u32::from_le_bytes([b[0],b[1],b[2],b[3]]) as usize,
                 }));
             }
-            for tri in ids.chunks_exact(3) { mesh.face(&points,tri)?; }
+            // (what is missing or written in a way not read here costs the looks, not the model)
+            let facing = place.facing();
+            let mut normals: Vec<Point> = Vec::new();
+            if let Ok((_, all)) = accessor(&doc, bytes, &p["attributes"]["NORMAL"], "VEC3") {
+                normals = mesh.room.list(points.len())?;
+                for b in all.take(points.len()) { normals.push(facing.direction(xyz(b,0)?.map(f64::from)).map(|v| v as f32)); }
+            }
+            let material = p["material"].as_u64().and_then(|m| materials.get(m as usize)).copied().unwrap_or(0);
+            for tri in ids.chunks_exact(3) {
+                let corners = [0,1,2].map(|k| Corner { normal: normals.get(tri[k]).copied().unwrap_or_default() });
+                mesh.dressed(&points,tri,&corners,material)?;
+            }
         }
     }
     Ok(())

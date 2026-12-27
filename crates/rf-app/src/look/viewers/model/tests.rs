@@ -3,7 +3,7 @@ use super::{Mesh, Camera, raster, thumbnail, Path};
 fn read(path: &Path, ext: &str, bytes: &[u8]) -> anyhow::Result<Mesh> { Mesh::read(path,ext,bytes,Default::default()) }
 /// Triangles as they are, in a picture as wide as the model is.
 fn of(triangles: Vec<super::mesh::Triangle>) -> Mesh { Mesh { triangles, reach: [0.877,0.657], ..Default::default() } }
-fn draw(mesh: &Mesh, cam: Camera) -> rf_win::thumbs::Bgra { raster::draw(mesh,cam,800,600,false).image }
+fn draw(mesh: &Mesh, cam: Camera) -> rf_win::thumbs::Bgra { raster::draw(mesh,cam,800,600,false,&Default::default(),&mut Default::default()).image }
 
 #[test]
 fn model_obj_negative_indices_and_depth() {
@@ -304,10 +304,10 @@ fn model_lists_share_one_limit() {
     assert!(Room::default().list::<u32>(usize::MAX/2).is_err());
     // one cube fits, and any number of them after each other; not its lists all at once
     let cube = |parts: &[(i64, i64, &str)], bytes| { let mut m = Mesh { room: Room::of(bytes), ..Mesh::default() }; super::fbx::read(fbx(parts).as_bytes(), &mut m).map(|_| m.triangles.len()) };
-    assert_eq!(cube(&[(2,0,"")],768).unwrap(),12);
-    assert!(cube(&[(2,0,"")],767).is_err());
+    assert_eq!(cube(&[(2,0,"")],928).unwrap(),12);
+    assert!(cube(&[(2,0,"")],500).is_err());
     let many: Vec<_> = (2..100).map(|i| (i,0,"")).collect();
-    assert_eq!(cube(&many,98*384+384).unwrap(),98*12);
+    assert_eq!(cube(&many,98*384+544).unwrap(),98*12);
 }
 
 #[test]
@@ -392,8 +392,8 @@ fn model_nearer_triangle_wins_in_any_order() {
 #[test]
 fn model_too_much_work_is_said() {
     let full = of(vec![[[-9.,-9.,0.],[9.,-9.,0.],[0.,9.,0.]]; 60_000]);
-    assert!(raster::draw(&full,Camera::default(),800,600,false).incomplete);
-    assert!(!raster::draw(&of(full.triangles[..100].to_vec()),Camera::default(),800,600,true).incomplete);
+    assert!(raster::draw(&full,Camera::default(),800,600,false,&Default::default(),&mut Default::default()).incomplete);
+    assert!(!raster::draw(&of(full.triangles[..100].to_vec()),Camera::default(),800,600,true,&Default::default(),&mut Default::default()).incomplete);
 }
 
 #[test]
@@ -429,4 +429,125 @@ fn model_fills_the_picture_and_stays_inside_while_it_turns() {
         widest = widest.max(shown.len());
     }
     assert!((720..=745).contains(&widest), "{widest}");
+}
+
+const FRONT: Camera = Camera { yaw: 0., pitch: 0., zoom: 1., wire: false };
+
+#[test]
+fn model_round_is_smooth_and_an_edge_stays() {
+    let flat = |t: &super::mesh::Triangle| {
+        let [u, v] = [1,2].map(|i| -> [f32; 3] { std::array::from_fn(|k| t[i][k]-t[0][k]) });
+        super::mesh::unpack(super::mesh::pack([u[1]*v[2]-u[2]*v[1], u[2]*v[0]-u[0]*v[2], u[0]*v[1]-u[1]*v[0]]))
+    };
+    let dot = |a: [f32; 3], b: [f32; 3]| a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+    let cube = mesh("obj",&obj(&CUBE,&SIDES,false)).triangles;
+    for (t, n) in cube.iter().zip(super::smooth::normals(&cube,&Default::default())) {
+        assert!(n.iter().all(|&n| dot(super::mesh::unpack(n),flat(t)) > 0.999));
+    }
+    // a pipe of 24 sides, each cut into two triangles
+    let at = |i: usize, z: f32| { let a = (i%24) as f32*std::f32::consts::TAU/24.; [a.cos(),a.sin(),z] };
+    let pipe: Vec<_> = (0..24).flat_map(|i| [[at(i,0.),at(i+1,0.),at(i+1,1.)],[at(i,0.),at(i+1,1.),at(i,1.)]]).collect();
+    for (t, n) in pipe.iter().zip(super::smooth::normals(&pipe,&Default::default())) {
+        // straight out from the axis, and not towards the side that was cut the other way
+        for k in 0..3 {
+            let n = super::mesh::unpack(n[k]);
+            assert!((n[0]*t[k][1]-n[1]*t[k][0]).abs() < 0.01 && n[2].abs() < 0.01 && dot(n,t[k]) > 0.9, "{n:?} {:?}",t[k]);
+        }
+    }
+}
+
+#[test]
+fn model_light_comes_from_above_and_edges_are_smooth() {
+    let cube = mesh("obj",&obj(&CUBE,&SIDES,false));
+    // the middle of the picture, seen from above, from the front and from below
+    let [above, front, below] = [1.5,0.,-1.5].map(|pitch| {
+        let d = draw(&cube,Camera { pitch, ..FRONT }).data;
+        let p = &d[(300*800+400)*4..][..4];
+        assert!(p[..3].iter().all(|v| v.abs_diff(p[1]) < 14), "no colour of its own: {p:?}");
+        p[1]
+    });
+    assert!(above > front && below > 60 && above < 235, "{above} {front} {below}");
+    let still = raster::draw(&cube,Camera::default(),800,600,true,&Default::default(),&mut Default::default()).image.data;
+    assert!(still.chunks_exact(4).any(|p| p[3] != 0 && p[3] != 255));
+    assert!(draw(&cube,Camera::default()).data.chunks_exact(4).all(|p| p[3] == 0 || p[3] == 255));
+}
+
+#[test]
+fn model_soft_light_is_a_shadow_in_a_groove_and_no_line_along_an_edge() {
+    let shown = |m: &Mesh, cam: Camera, still, smooth| -> Vec<[u8; 4]> {
+        let quality = raster::Quality { smooth, ..Default::default() };
+        raster::draw(m,cam,800,600,still,&quality,&mut Default::default()).image.data.chunks_exact(4).map(|p| p.try_into().unwrap()).collect()
+    };
+    // a plate seen at a slant: as bright beside the background as in its middle
+    let plate = mesh("obj",&obj(&[[-1.,-1.,0.],[1.,-1.,0.],[1.,1.,0.],[-1.,1.,0.]],&[[0,1,2,3]],false));
+    // a small plate far in front of a large one: they do not touch, so there is no shadow around it
+    let two = [[-2.,-2.,0.],[2.,-2.,0.],[2.,2.,0.],[-2.,2.,0.],[-0.5,-0.5,2.],[0.5,-0.5,2.],[0.5,0.5,2.],[-0.5,0.5,2.]];
+    let two = mesh("obj",&obj(&two,&[[0,1,2,3],[4,5,6,7]],false));
+    for (m, cam) in [(&plate,Camera { yaw: 0.7, pitch: 0.5, ..FRONT }),(&two,Camera { yaw: 0.2, pitch: 0.2, ..FRONT })] {
+        for still in [false,true] {
+            let d = shown(m,cam,still,true);
+            let bright: Vec<_> = d.iter().filter(|p| p[3] != 0).map(|p| p[1]).collect();
+            let (low, high) = (*bright.iter().min().unwrap(), *bright.iter().max().unwrap());
+            assert!(bright.len() > 50_000 && high-low <= 2, "{low} to {high}");
+        }
+    }
+    // two walls that meet at the back: darkest where they meet, and from there lighter little by little
+    let walls = [[-1.,-1.,1.],[0.,-1.,0.],[0.,1.,0.],[-1.,1.,1.],[1.,-1.,1.],[1.,1.,1.]];
+    let walls = mesh("obj",&obj(&walls,&[[0,1,2,3],[1,4,5,2]],false));
+    for still in [false,true] {
+        let [soft, plain] = [true,false].map(|smooth| shown(&walls,FRONT,still,smooth)[300*800..][..800].iter().map(|p| p[1] as f32).collect::<Vec<_>>());
+        let light: Vec<_> = (300..500).map(|x| soft[x]/plain[x]).collect();
+        let (at, least) = light.iter().copied().enumerate().min_by(|a,b| a.1.total_cmp(&b.1)).unwrap();
+        assert!((96..=103).contains(&at) && (0.6..0.9).contains(&least), "{at} {least}");
+        assert!(light[..80].iter().chain(&light[120..]).all(|l| (l-1.).abs() < 0.02), "{light:?}");
+        // (while it turns, two pixels beside each other have the same)
+        let most = if still { 0.17 } else { 0.3 };
+        assert!(light.windows(2).all(|l| (l[0]-l[1]).abs() < most), "{light:?}");
+        let steps = light[80..=at].iter().map(|l| (l*50.) as u8).collect::<std::collections::BTreeSet<_>>().len();
+        assert!(steps > 4, "{steps} {light:?}");
+    }
+}
+
+#[test]
+fn model_colours_come_from_the_file_beside_it() {
+    let folder = std::env::temp_dir().join(format!("rf-model-colours-{}",std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("Cube.mtl"),"newmtl red one\nKd 0.8 0 0\nnewmtl glass\nd 0.5\n").unwrap();
+    let middle = |material: &str| {
+        let text = format!("mtllib C:\\work\\cube.mtl\nusemtl {material}\n{}",obj(&CUBE,&SIDES,false));
+        let d = draw(&read(&folder.join("cube.obj"),"obj",text.as_bytes()).unwrap(),FRONT).data;
+        let covered = d.chunks_exact(4).filter(|p| p[3] != 0).count();
+        let shown = d[(300*800+390)*4..][..80].chunks_exact(4).find(|p| p[3] != 0).unwrap().to_vec();
+        (covered, shown)
+    };
+    let (red, plain, glass) = (middle("red one"), middle("none"), middle("glass"));
+    std::fs::remove_dir_all(&folder).unwrap();
+    assert!(red.1[2] > 100 && red.1[1] == 0, "{red:?}");
+    assert!(plain.1[2].abs_diff(plain.1[1]) < 14 && plain.0 == red.0, "{plain:?}");
+    // (half of the front, and through it half of the back)
+    assert!((red.0*5/10..red.0*9/10).contains(&glass.0), "{} of {}", glass.0, red.0);
+}
+
+#[test]
+fn model_fbx_corners_say_no_more_than_there_are() {
+    let faces = |n: usize| mesh("fbx",&fbx(&[(2,0,"")]).replace("PolygonVertexIndex:",&format!("LayerElementNormal: 0 {{\n\
+        MappingInformationType: \"ByPolygonVertex\"\nReferenceInformationType: \"Direct\"\nNormals: *{} {{ a: {} }}\n}}\nPolygonVertexIndex:",n*3,vec!["0,1,0"; n].join(","))));
+    // six sides of four corners; a list that is longer is left alone, and the cube is still there
+    assert_eq!([24,25].map(|n| (faces(n).triangles.len(),faces(n).normals.len())),[(12,12),(12,0)]);
+}
+
+#[test]
+fn model_fbx_layers_that_do_not_fit_cost_only_the_looks() {
+    use super::room::Room;
+    let text = fbx(&[(2,0,"")]).replacen("PolygonVertexIndex",&format!("LayerElementNormal: 0 {{\nMappingInformationType: \"AllSame\"\nReferenceInformationType: \"Direct\"\nNormals: *3 {{ a: 0,1,0{} }}\n}}\nPolygonVertexIndex",",0".repeat(60)),1);
+    let read = |bytes| { let mut m = Mesh { room: Room::of(bytes), ..Mesh::default() }; super::fbx::read(text.as_bytes(),&mut m).map(|_| m.normals.len()) };
+    assert_eq!(read(1328).unwrap(),12);
+    assert_eq!(read(978).unwrap(),0);
+    assert!(read(300).is_err());
+}
+
+#[test]
+fn model_obj_names_in_any_encoding() {
+    let m = read(Path::new("x"),"obj",b"o St\xfchle\r\nv 0 0 0\r\nv 1 0 0\r\nv 0 1 0\r\nusemtl \xfc\r\nf 1 2 3").unwrap();
+    assert_eq!(m.triangles.len(),1);
 }
