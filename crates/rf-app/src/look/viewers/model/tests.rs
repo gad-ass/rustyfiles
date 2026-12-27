@@ -20,6 +20,23 @@ fn model_blend_thumbnail_flips_rows_and_swaps_channels() {
 }
 
 #[test]
+fn model_usd_is_ours_only_as_text() {
+    use super::{ModelViewer, Probe, Viewer};
+    let ours = |head: &[u8]| ModelViewer::default().can_handle(&Probe { path: "m.usd".into(), ext: "usd".into(), head: head.to_vec(), is_dir: false, exists: true });
+    assert!(ours(b"#usda 1.0\n") && !ours(b"PXR-USDC\0\x08\0"));
+}
+
+#[test]
+fn model_leaves_other_files_with_the_same_ending() {
+    use super::{ModelViewer, Probe, Viewer};
+    let ours = |ext: &str, head: &[u8]| ModelViewer::default().can_handle(&Probe { path: format!("m.{ext}").into(), ext: ext.into(), head: head.to_vec(), is_dir: false, exists: true });
+    // what a C or C++ compiler writes
+    assert!(ours("obj",b"# a cube\nv 0 0 0\n") && !ours("obj",b"\x64\x86\x04\0\xb9\x95\x40\xe3\xa6\x01\0\0\x0c\0\0\0"));
+    // sheet music
+    assert!(ours("abc",b"Ogawa\xff\0\x01\x30\0\0\0\0\0\0\0") && !ours("abc",b"X:1\nT:A tune\nM:4/4\nK:G\n"));
+}
+
+#[test]
 fn model_fbx_and_usd_geometry() {
     let fbx = b"Vertices: *9 { a: 0,0,0,1,0,0,0,1,0 }\nPolygonVertexIndex: *3 { a: 0,1,-3 }";
     let usd = b"def Mesh \"m\" { point3f[] points = [(0,0,0),(1,0,0),(0,1,0)]\nint[] faceVertexCounts = [3]\nint[] faceVertexIndices = [0,1,2] }";

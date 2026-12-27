@@ -8,8 +8,9 @@ mod ogawa;
 mod tests;
 
 use std::{io::Read, path::Path, sync::Arc};
-use gpui_kit::{component::{h_flex, v_flex, Icon}, assets::IconName as L, *};
-use crate::{look::viewer::{Prepared, Probe, Viewer}, t};
+use gpui::*;
+use rf_ui::{Icon, IconName as L, h_flex, v_flex};
+use crate::{look::viewer::{Prepared, Probe, Viewer, looks_like_text}, t};
 use rf_win::thumbs::Bgra;
 use super::image::render_image_owned;
 use mesh::Mesh;
@@ -65,7 +66,11 @@ impl Viewer for ModelViewer {
     fn name(&self) -> &'static str { "model" }
     fn priority(&self) -> i32 { 2 }
     fn can_handle(&self, f: &Probe) -> bool {
-        f.is_file() && matches!(f.ext.as_str(),"obj"|"ply"|"stl"|"fbx"|"gltf"|"glb"|"usd"|"usda"|"abc"|"blend")
+        // (an obj that is not text comes from a compiler, and an abc that is text is sheet music)
+        let text = looks_like_text(&f.head);
+        if f.ext == "obj" && !text || f.ext == "abc" && text { return false; }
+        // (a usd that is not text stays with F3D, `crate::f3d`)
+        f.is_file() && !f.head.starts_with(b"PXR-USDC") && matches!(f.ext.as_str(),"obj"|"ply"|"stl"|"fbx"|"gltf"|"glb"|"usd"|"usda"|"abc"|"blend")
     }
     fn prepare(&mut self, f: &Probe, cx: &mut App) -> Prepared {
         let (path, ext) = (f.path.clone(), f.ext.clone());
@@ -164,7 +169,7 @@ impl Render for Model {
             bar = bar.child(div().flex_1().text_color(rgb(0xb6c8dc)).child(t!("Döndürmek için sürükleyin • Yakınlaştırmak için kaydırın")))
                 .child(h_flex().id("wire").gap_1().cursor_pointer()
                     .text_color(if self.camera.wire { rgb(0x85d6ff) } else { rgb(0xe3eaf2) })
-                    .child(Icon::new(L::Box).size(px(16.))).child(t!("Tel kafes"))
+                    .child(Icon::new(L::Grid2x2).size(px(16.))).child(t!("Tel kafes"))
                     .on_click(cx.listener(|v, _, _, cx| { v.camera.wire = !v.camera.wire; v.draw(cx); })))
                 .child(div().id("reset").cursor_pointer().child(Icon::new(L::RotateCcw).size(px(16.)))
                     .on_click(cx.listener(|v, _, _, cx| { v.camera = Camera::default(); v.draw(cx); })));
