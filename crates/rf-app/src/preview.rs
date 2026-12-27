@@ -265,6 +265,8 @@ enum Extra {
     /// The same of a selected folder (issue 4163).
     Folder(Vec<(String, bool, u64)>, usize),
     Shortcut { target: String, args: String, dir: String },
+    /// Why there is no picture.
+    Note(&'static str),
 }
 
 /// What the pane lists of a folder: the items the file list would show (`shown`), folders first and by name, no more of them than an
@@ -1313,8 +1315,9 @@ impl Preview {
         }
         // Design files show the picture saved inside them (their thumbnail): CorelDRAW's preview
         // handler draws only the page, an empty sheet when the design sits beside it. Adobe's
-        // handler for Illustrator / EPS draws the artwork itself, so it stays when installed.
-        if rf_win::design::is_design_ext(&ext) && !matches!(ext.as_str(), "ai" | "eps" | "epsf") {
+        // handler for Illustrator / EPS draws the artwork itself, so it stays when installed, and
+        // so does a CAD program's for DWG.
+        if rf_win::design::is_design_ext(&ext) && !matches!(ext.as_str(), "ai" | "eps" | "epsf" | "dwg") {
             return false;
         }
         let playable = self.playable(path, e);
@@ -1557,6 +1560,12 @@ impl Preview {
                         args: s.args,
                         dir: s.working_dir.to_string_lossy().into_owned(),
                     })
+                }))
+            } else if &*e.ext == "dwg" && !in_archive {
+                Some(cx.background_spawn(async move {
+                    use rf_win::thumbs::{Kind, get_image};
+                    let none = rf_win::design::preview(&p).is_none() && get_image(&p, 96, Kind::ThumbnailOnly).is_err();
+                    none.then(|| Extra::Note(t!("Bu çizimin içinde kayıtlı bir önizleme resmi yok")))
                 }))
             } else {
                 None
@@ -1855,6 +1864,7 @@ fn render_extra_sized(p: &Palette, x: &Extra, tall: bool) -> AnyElement {
                 .children(rows)
                 .into_any_element()
         }
+        Extra::Note(text) => div().w_full().text_xs().text_color(p.text_secondary).child(*text).into_any_element(),
         Extra::Shortcut { target, args, dir } => v_flex()
             .w_full()
             .gap_1p5()
