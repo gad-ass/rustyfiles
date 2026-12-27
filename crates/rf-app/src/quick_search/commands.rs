@@ -7,6 +7,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use gpui::*;
+use rf_settings::search_word::SearchWord;
 use rf_ui::IconName as L;
 use rf_win::look::target::TargetKind;
 use serde::{Deserialize, Serialize};
@@ -30,6 +31,8 @@ pub enum Does {
     Terminal { folder: PathBuf, admin: bool },
     CopyPath(PathBuf),
     NewTab(PathBuf),
+    /// The program of a word of the user's own (`words.rs`), with the text typed after it.
+    Start { word: SearchWord, text: String },
 }
 
 impl Does {
@@ -42,6 +45,7 @@ impl Does {
             Does::Terminal { .. } => L::SquareTerminal,
             Does::CopyPath(_) => L::ClipboardCopy,
             Does::NewTab(_) => L::Plus,
+            Does::Start { .. } => L::AppWindow,
         }
     }
 }
@@ -55,24 +59,28 @@ pub(super) struct Here {
     pub visible: Arc<Vec<u32>>,
     /// No rustyfiles window shows it: there is no `view`.
     pub outside: bool,
+    /// What was selected there then, for the program of a word. Empty while the words are off.
+    pub selection: Arc<Vec<PathBuf>>,
 }
 
 impl Here {
     /// (asked before the search window opens: it takes the front)
     pub fn of(cx: &App) -> Option<Here> {
-        if !cx.try_global::<Settings>()?.quick_search_commands {
+        let s = cx.try_global::<Settings>()?;
+        if !s.quick_search_commands && !s.quick_search_words {
             return None;
         }
         let view = crate::workspace::folder_in_front(cx)?;
         let v = view.read(cx);
         let (entries, visible) = v.shown_entries();
-        Some(Here { view: view.downgrade(), folder: v.location().path()?.to_path_buf(), entries, visible: Arc::new(visible), outside: false })
+        Some(Here { view: view.downgrade(), folder: v.location().path()?.to_path_buf(), entries, visible: Arc::new(visible), outside: false, selection: Arc::new(if s.quick_search_words { v.selection_paths() } else { Vec::new() }) })
     }
 
     /// The window in front when it is the desktop or an Explorer window: a new folder goes there then ([`Self::outside`]). With any other
     /// program in front there is no folder that is meant for sure, and nothing is offered. (asked before the search window opens too)
     pub fn window_outside(cx: &App) -> Option<(TargetKind, isize)> {
-        if !cx.try_global::<Settings>()?.quick_search_commands {
+        let s = cx.try_global::<Settings>()?;
+        if !s.quick_search_commands && !s.quick_search_words {
             return None;
         }
         #[cfg(windows)]
@@ -89,7 +97,7 @@ impl Here {
         let names = std::fs::read_dir(&folder).into_iter().flatten().flatten().take(MOST_NAMES);
         let entries: Vec<_> = names.map(|e| rf_core::Entry::new(&e.file_name().to_string_lossy(), rf_core::EntryKind::File, 0, 0, 0, 0)).collect();
         let visible = (0..entries.len() as u32).collect();
-        Some(Here { view: WeakEntity::new_invalid(), folder, entries: Arc::new(entries), visible: Arc::new(visible), outside: true })
+        Some(Here { view: WeakEntity::new_invalid(), folder, entries: Arc::new(entries), visible: Arc::new(visible), outside: true, selection: Arc::default() })
     }
 
     fn shown(&self) -> impl Iterator<Item = &rf_core::Entry> {
@@ -235,6 +243,7 @@ pub(super) fn with(commands: Commands, mut found: Vec<Item>) -> Vec<Item> {
 pub(super) fn run(what: Does, here: Option<&Here>, cx: &mut App) {
     match what {
         Does::Fill(_) => {}
+        Does::Start { word, text } => super::words::run(word, text, here, cx),
         Does::Terminal { folder, admin: false } => crate::ctx_menu::open_terminal(folder),
         Does::Terminal { folder, admin: true } => crate::ctx_menu::open_terminal_admin(folder),
         Does::CopyPath(folder) => cx.write_to_clipboard(ClipboardItem::new_string(folder.display().to_string())),
@@ -270,7 +279,7 @@ mod tests {
     fn here(folder: &Path, names: &[&str]) -> Here {
         let entries: Vec<rf_core::Entry> = names.iter().map(|n| rf_core::Entry::new(n, rf_core::EntryKind::File, 0, 0, 0, 0)).collect();
         let visible = (0..entries.len() as u32).collect();
-        Here { view: WeakEntity::new_invalid(), folder: folder.to_path_buf(), entries: Arc::new(entries), visible: Arc::new(visible), outside: false }
+        Here { view: WeakEntity::new_invalid(), folder: folder.to_path_buf(), entries: Arc::new(entries), visible: Arc::new(visible), outside: false, selection: Arc::default() }
     }
 
     fn done(items: &[Item]) -> Vec<Does> {
