@@ -1701,6 +1701,32 @@ fn expander_kids<T>(key: &'static str, children: impl FnOnce() -> T) -> T {
     kids
 }
 
+/// "How it works" under the row it is about, as at the Dock switch: closed until someone asks, then the steps to try, in their order. `open` is
+/// `ui(cx).open.contains(key)`, read by the caller (an expander's rows are made without `cx`).
+fn how_it_works(p: &Palette, key: &'static str, open: bool, steps: Vec<SharedString>) -> AnyElement {
+    let head = h_flex()
+        .id(SharedString::from(format!("how-{key}")))
+        .gap_1()
+        .items_center()
+        .cursor_pointer()
+        .text_color(p.accent)
+        .hover(|d| d.opacity(0.8))
+        .child(typography::CAPTION.apply(div()).child(t!("Nasıl çalışır?")))
+        .child(Icon::new(if open { L::ChevronUp } else { L::ChevronDown }).size(icon::XS))
+        .on_click(move |_, window, cx| {
+            let u = ui(cx);
+            if !u.open.remove(key) {
+                u.open.insert(key);
+            }
+            window.refresh();
+        });
+    let lines = steps.into_iter().enumerate().map(|(i, step)| {
+        let line = typography::CAPTION.apply(h_flex()).gap_2().items_start().text_color(p.text_secondary);
+        line.child(div().w(px(16.)).flex_shrink_0().child(format!("{}.", i + 1))).child(div().flex_1().min_w_0().whitespace_normal().child(step))
+    });
+    v_flex().pl(px(56.)).pr_4().pb_3().gap_1().child(h_flex().child(head)).when(open, |d| d.children(lines)).into_any_element()
+}
+
 /// A child row of a [`toggle_expander`] or a [`need_expander`].
 pub(crate) struct Kid {
     row: AnyElement,
@@ -9688,8 +9714,10 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     // The windows that stay Windows' own. Not under the switch above: it needs nothing of rustyfiles' dialog
     #[cfg(windows)]
     {
-        let (keys, on) = (crate::keymap_editor::pretty(&crate::dialog_jump::keys(s)), s.dialog_windows_jump);
-        out.push(card(
+        let (keys, at_start) = (crate::keymap_editor::pretty(&crate::dialog_jump::keys(s)), s.dialog_windows_jump_at_start);
+        let how_open = ui(cx).open.contains("dialog-windows-how");
+        out.push(toggle_expander(
+            "dialog-windows-jump",
             p,
             L::FolderInput,
             t!("Windows'un Aç / Kaydet pencerelerinde de açık klasöre git"),
@@ -9698,7 +9726,30 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                     .replace("{keys}", &keys)
                     .as_str(),
             ),
-            switch("dialog-windows-jump", p, on, move |_, cx| settings::update(cx, |s| s.dialog_windows_jump = !on)),
+            s.dialog_windows_jump,
+            |s, v| s.dialog_windows_jump = v,
+            move || {
+                vec![
+                    Kid::of(sub(
+                        &pp,
+                        t!("Pencere açılınca kendiliğinden gitsin"),
+                        Some(t!("Pencere önce programın klasörünü gösterir, bir saniye içinde sizinkine geçer. Hemen Enter tuşuna basarsanız dosya ikisinden birine gidebilir: kaydetmeden önce klasöre bakın. Klasör seçme pencereleri olduğu yerde kalır. Pencere kendiliğinden gitmediyse {keys} götürür.").replace("{keys}", &keys).as_str()),
+                        switch("dialog-windows-at-start", &pp, at_start, move |_, cx| settings::update(cx, |s| s.dialog_windows_jump_at_start = !at_start)),
+                    )),
+                    Kid::free(how_it_works(
+                        &pp,
+                        "dialog-windows-how",
+                        how_open,
+                        vec![
+                            t!("rustyfiles'ta, ihtiyacınız olan klasörü açın.").into(),
+                            t!("Başka bir programda, örneğin Not Defteri'nde, Dosya › Aç ya da Farklı kaydet'i seçin.").into(),
+                            if at_start { t!("Pencere bir saniye içinde kendiliğinden o klasöre geçer: dosyayı seçin ya da kaydedin.").into() } else { t!("Pencerede {keys} tuşlarına basın: o klasöre gider.").replace("{keys}", &keys).into() },
+                            t!("rustyfiles'ta başka bir klasör açtıysanız {keys} pencereyi oraya götürür.").replace("{keys}", &keys).into(),
+                        ],
+                    )),
+                ]
+            },
+            cx,
         ));
     }
     // the apps whose Open / Save windows stay Windows' own (added with the dialog's own button, issue 371), in a card of their own

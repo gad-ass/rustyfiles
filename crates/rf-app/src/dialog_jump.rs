@@ -1,5 +1,6 @@
-//! The quick jump's keys (Ctrl+G) take Windows' own Open / Save windows to the folder that is open in rustyfiles
-//! (`Settings::dialog_windows_jump`, off by default). How the window is asked to: `rf_win::dialog_jump`.
+//! Windows' own Open / Save windows go to the folder that is open in rustyfiles (`Settings::dialog_windows_jump`, off by default): by
+//! themselves as they open (`Settings::dialog_windows_jump_at_start`), and with the quick jump's keys (Ctrl+G) at any time. How the
+//! window is asked to: `rf_win::dialog_jump`.
 
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -40,29 +41,33 @@ pub fn init(cx: &mut App) {
     if !crate::quick_search::hotkey_owner() {
         return;
     }
-    let (tx, mut rx) = futures::channel::mpsc::unbounded::<isize>();
-    rf_win::dialog_jump::set_handler(move |dialog| {
-        let _ = tx.unbounded_send(dialog);
+    let (tx, mut rx) = futures::channel::mpsc::unbounded::<(isize, Option<rf_win::dialog_jump::Opened>)>();
+    rf_win::dialog_jump::set_handler(move |dialog, opened| {
+        let _ = tx.unbounded_send((dialog, opened));
     });
     cx.spawn(async move |cx| {
         use futures::StreamExt;
-        while let Some(dialog) = rx.next().await {
+        while let Some((dialog, opened)) = rx.next().await {
+            if opened.is_some() && !cx.update(|cx| cx.global::<Settings>().dialog_windows_jump_at_start) {
+                continue;
+            }
             let Some(folder) = cx.update(open_folder) else {
                 log::info!("Windows' Open / Save window: no folder is open");
                 continue;
             };
             // (a thread of its own, not one of the few the interface shares: a window that hangs is waited for)
             let took = std::thread::Builder::new().name("rf-dialog-go".into()).spawn(move || {
-                // (a drive that sleeps gets the time to wake; a server that is gone is given up on)
-                if !opens(&folder, Duration::from_secs(5)) {
+                // (a drive that sleeps gets the time to wake; a server that is gone is given up on. By itself the window goes at once or
+                // not at all: a moment later the user may be in it, in a folder of their own choice)
+                if !opens(&folder, opened.map_or(Duration::from_secs(5), |o| o.left())) {
                     log::info!("Windows' Open / Save window: the open folder does not answer");
                     return;
                 }
-                if !rf_win::dialog_jump::is_in_front(dialog) {
+                if opened.is_none() && !rf_win::dialog_jump::is_in_front(dialog) {
                     log::info!("Windows' Open / Save window: another window came to the front meanwhile");
                     return;
                 }
-                match rf_win::dialog_jump::go(dialog, &folder) {
+                match rf_win::dialog_jump::go(dialog, &folder, opened) {
                     Ok(went) => log::info!("Windows' Open / Save window: to the open folder: {went:?}"),
                     Err(e) => log::warn!("Windows' Open / Save window could not be taken to the open folder: {e:#}"),
                 }
