@@ -9,13 +9,13 @@ mod ogawa;
 #[cfg(test)]
 mod tests;
 
-use std::{io::Read, path::Path, sync::Arc};
+use std::{io::Read, path::Path, sync::{Arc, atomic::{AtomicBool, Ordering::Relaxed}}};
 use gpui::*;
 use rf_ui::{Icon, IconName as L, h_flex, v_flex};
 use crate::{look::viewer::{Prepared, Probe, Viewer, looks_like_text}, t};
 use rf_win::thumbs::Bgra;
 use super::image::render_image_owned;
-use mesh::Mesh;
+use mesh::{Mesh, TooLarge};
 use raster::Camera;
 
 fn thumbnail(data: &[u8]) -> Option<Bgra> {
@@ -38,11 +38,26 @@ fn thumbnail(data: &[u8]) -> Option<Bgra> {
     None
 }
 
+/// The most bytes read from a model.
+const FILE: u64 = 512 << 20;
+
+/// Piece by piece: a slow disk does not keep a closed preview at work. `size`: what the file says it has.
+fn read_all(mut from: impl Read, size: u64, most: u64, closed: &AtomicBool) -> anyhow::Result<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(size.min(most) as usize);
+    loop {
+        anyhow::ensure!(!closed.load(Relaxed), "closed");
+        let piece = (most-bytes.len() as u64).min(4<<20);
+        if from.by_ref().take(piece).read_to_end(&mut bytes)? == 0 { return Ok(bytes); }
+    }
+}
+
 enum Asset { Geometry(Mesh), Picture(Bgra) }
 
-fn read(path: &Path, ext: &str) -> anyhow::Result<Asset> {
+fn read(path: &Path, ext: &str, closed: Arc<AtomicBool>) -> anyhow::Result<Asset> {
     use std::io::{BufRead, BufReader};
-    let mut input = BufReader::new(std::fs::File::open(path)?);
+    let file = std::fs::File::open(path)?;
+    let size = file.metadata()?.len();
+    let mut input = BufReader::new(file);
     let mut bytes = Vec::new();
     if ext == "blend" {
         let head = input.fill_buf()?;
@@ -56,9 +71,9 @@ fn read(path: &Path, ext: &str) -> anyhow::Result<Asset> {
         stream.by_ref().take(18<<20).read_to_end(&mut bytes)?;
         return thumbnail(&bytes).map(Asset::Picture).ok_or_else(|| anyhow::anyhow!("TEST"));
     }
-    input.take((128<<20)+1).read_to_end(&mut bytes)?;
-    anyhow::ensure!(bytes.len() <= 128<<20);
-    Ok(Asset::Geometry(Mesh::read(path,ext,&bytes)?))
+    anyhow::ensure!(size <= FILE, TooLarge);
+    let bytes = read_all(input,size,FILE,&closed)?;
+    Ok(Asset::Geometry(Mesh::read(path,ext,&bytes,closed)?))
 }
 
 #[derive(Default)]
@@ -77,7 +92,9 @@ impl Viewer for ModelViewer {
     fn prepare(&mut self, f: &Probe, cx: &mut App) -> Prepared {
         let (path, ext) = (f.path.clone(), f.ext.clone());
         self.0 = Some(cx.new(|cx| {
-            let work = cx.background_spawn(async move { read(&path,&ext) });
+            let closed = Arc::new(AtomicBool::new(false));
+            let stop = closed.clone();
+            let work = cx.background_spawn(async move { read(&path,&ext,stop) });
             cx.spawn(async move |this: WeakEntity<Model>, cx| {
                 let result = work.await;
                 let _ = this.update(cx, |v, cx| {
@@ -92,12 +109,14 @@ impl Viewer for ModelViewer {
                             v.status = t!("Kaydedilmiş önizleme").into();
                             v.image = render_image_owned(pic);
                         }
+                        Err(e) if e.is::<TooLarge>() => v.status = t!("Model önizleme için çok büyük").into(),
                         Err(_) => v.status = t!("Okunabilir bir ağ veya önizleme bulunamadı").into(),
                     }
                     cx.notify();
                 });
             }).detach();
-            cx.on_release(|v: &mut Model, cx| {
+            cx.on_release(move |v: &mut Model, cx| {
+                closed.store(true,Relaxed);
                 if let Some(image) = v.image.take() { cx.drop_image(image,None); }
             }).detach();
             Model { status: t!("Yükleniyor…").into(), ..Default::default() }
@@ -119,25 +138,42 @@ struct Model {
     camera: Camera,
     drag: Option<Point<Pixels>>,
     busy: bool,
+    /// In the screen's pixels, known once the window is laid out.
+    size: (usize, usize),
+    incomplete: bool,
     image: Option<Arc<RenderImage>>,
 }
 
 impl Model {
     fn draw(&mut self, cx: &mut Context<Self>) {
-        if self.busy { return; }
+        // (the size comes with the first layout, and with it the first picture)
+        if self.busy || self.size == (0,0) { return; }
         let Some(mesh) = self.mesh.clone() else { return };
+        self.paint(mesh, false, cx);
+    }
+
+    /// While the model turns, a plain picture; once it stands still, the same one with smooth edges.
+    fn paint(&mut self, mesh: Arc<Mesh>, fine: bool, cx: &mut Context<Self>) {
         self.busy = true;
-        let cam = self.camera;
-        let task = cx.background_spawn(async move { render_image_owned(raster::draw(&mesh,cam)) });
+        let (cam, size) = (self.camera, self.size);
+        let task = cx.background_spawn({
+            let mesh = mesh.clone();
+            async move {
+                let picture = raster::draw(&mesh,cam,size.0,size.1,fine);
+                (render_image_owned(picture.image), picture.incomplete)
+            }
+        });
         cx.spawn(async move |this, cx| {
-            let image = task.await;
+            let (image, incomplete) = task.await;
             let _ = this.update(cx, |v, cx| {
                 if let Some(old) = v.image.take() { cx.drop_image(old,None); }
                 v.image = image;
+                v.incomplete = incomplete;
                 v.busy = false;
                 crate::look::trace::mark("3D");
                 cx.notify();
-                if cam != v.camera { v.draw(cx); }
+                // (a screen's worth of pixels times four has its price: a very large window is sharp enough without)
+                if cam != v.camera || size != v.size { v.draw(cx); } else if !fine && size.0*size.1 <= 2_500_000 { v.paint(mesh,true,cx); }
             });
         }).detach();
     }
@@ -163,10 +199,19 @@ impl Render for Model {
                 v.camera.zoom = (v.camera.zoom * 1.15f32.powf(n)).clamp(0.1,8.);
                 v.draw(cx);
             }));
+        let me = cx.entity().downgrade();
+        scene = scene.relative().child(canvas(move |b, window, cx| {
+            // a 4K window has more pixels than a preview needs: above 1440p the picture is stretched
+            let (w, h) = (f32::from(b.size.width)*window.scale_factor(), f32::from(b.size.height)*window.scale_factor());
+            let k = (3_700_000./(w*h).max(1.)).sqrt().min(1.);
+            let size = ((w*k) as usize, (h*k) as usize);
+            let _ = me.update(cx, |v, cx| if size.0 > 0 && size.1 > 0 && v.size != size { v.size = size; v.draw(cx); });
+        }, |_, _, _, _| {}).absolute().size_full());
         if let Some(image) = &self.image {
             scene = scene.child(img(image.clone()).size_full().object_fit(ObjectFit::Contain));
         } else if self.mesh.is_none() { scene = scene.child(self.status.clone()); }
         let mut bar = h_flex().w_full().px_4().py_2().gap_3().bg(rgb(0x202833)).text_xs().child(self.status.clone());
+        if self.incomplete { bar = bar.child(t!("Çok yoğun: modelin bir kısmı çizilmedi")); }
         if self.mesh.is_some() {
             bar = bar.child(div().flex_1().text_color(rgb(0xb6c8dc)).child(t!("Döndürmek için sürükleyin • Yakınlaştırmak için kaydırın")))
                 .child(h_flex().id("wire").gap_1().cursor_pointer()

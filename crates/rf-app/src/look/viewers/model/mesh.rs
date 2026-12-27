@@ -1,20 +1,29 @@
 use anyhow::{Result, ensure, bail, Context};
-use std::path::Path;
+use std::{path::Path, sync::{Arc, atomic::{AtomicBool, Ordering::Relaxed}}};
 use super::{fbx, gltf, room::Room};
 
 pub type Point = [f32; 3];
 pub type Triangle = [Point; 3];
-pub const MAX: usize = 1_000_000;
+/// 36 bytes each: 216 MB of memory at most.
+pub const MAX: usize = 6_000_000;
 /// The most parts read. (A CAD export with 2,500 parts and 290 materials is an ordinary file.)
 pub const PARTS: usize = 200_000;
 
-/// The triangles, and the memory that reading the rest of the file may still take.
+/// The reason the window gives, where other errors only say that nothing could be read.
+#[derive(Debug)]
+pub struct TooLarge;
+impl std::fmt::Display for TooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("too large") }
+}
+impl std::error::Error for TooLarge {}
+
 #[derive(Default)]
-pub struct Mesh(pub Vec<Triangle>, pub Room);
+pub struct Mesh(pub Vec<Triangle>, /** set when the preview was closed */ pub Arc<AtomicBool>, /** what reading the file may still take */ pub Room);
 
 impl Mesh {
     pub fn face(&mut self, points: &[Point], ids: &[usize]) -> Result<()> {
-        ensure!(self.0.len() + ids.len().saturating_sub(2) <= MAX);
+        ensure!(!self.1.load(Relaxed), "closed");
+        ensure!(self.0.len() + ids.len().saturating_sub(2) <= MAX, TooLarge);
         for edge in ids.get(1..).unwrap_or_default().windows(2) {
             let point = |i| points.get(i).copied().context("index");
             self.0.push([point(ids[0])?, point(edge[0])?, point(edge[1])?]);
@@ -22,8 +31,8 @@ impl Mesh {
         Ok(())
     }
 
-    pub fn read(path: &Path, ext: &str, bytes: &[u8]) -> Result<Self> {
-        let mut mesh = Self::default();
+    pub fn read(path: &Path, ext: &str, bytes: &[u8], closed: Arc<AtomicBool>) -> Result<Self> {
+        let mut mesh = Self(Vec::new(), closed, Room::default());
         match ext {
             "abc" => super::ogawa::read(bytes,&mut mesh)?,
             "ply" => mesh.ply(std::str::from_utf8(bytes)?)?,
@@ -53,7 +62,7 @@ impl Mesh {
             let mut words = line.split('#').next().unwrap_or_default().split_whitespace();
             match words.next() {
                 Some("v") => {
-                    ensure!(pts.len() < MAX*3);
+                    ensure!(pts.len() < MAX*3, TooLarge);
                     pts.push(point(&mut words)?);
                 }
                 Some("f") => {
@@ -81,7 +90,7 @@ impl Mesh {
             if let Some(n) = line.strip_prefix("element vertex ") { vertices = n.parse()?; }
             if let Some(n) = line.strip_prefix("element face ") { faces = n.parse()?; }
         }
-        ensure!(vertices <= 3*MAX && faces <= MAX);
+        ensure!(vertices <= 3*MAX && faces <= MAX, TooLarge);
         let mut points = Vec::new();
         for _ in 0..vertices {
             points.push(point(&mut lines.next().context("vertex")?.split_whitespace())?);
@@ -99,7 +108,7 @@ impl Mesh {
 
     fn stl(&mut self, data: &[u8]) -> Result<()> {
         if data.len() >= 84 && u32_at(data,80)? as usize * 50 + 84 == data.len() {
-            ensure!((data.len()-84)/50 <= MAX);
+            ensure!((data.len()-84)/50 <= MAX, TooLarge);
             for facet in data[84..].chunks_exact(50) {
                 self.0.push([xyz(facet,12)?, xyz(facet,24)?, xyz(facet,36)?]);
             }
@@ -124,10 +133,10 @@ impl Mesh {
         // (the layer says at its start which axis points up)
         let start = text.split("def ").next().unwrap_or_default();
         let z_up = start.split_once("upAxis").and_then(|(_, v)| v.split('"').nth(1)) == Some("Z");
-        let room = self.1;
+        let room = self.2;
         for part in text.split("def Mesh").skip(1) {
             // (the lists of the mesh before are gone)
-            self.1 = room;
+            self.2 = room;
             let list = |key: &str| -> Result<_> {
                 let (_, rhs) = part.split_once(key).context("attribute")?;
                 let (_, rhs) = rhs.split_once('[').context("array")?;
@@ -138,14 +147,16 @@ impl Mesh {
             let (mut pts, mut ids) = (Vec::new(), Vec::new());
             let mut values = list("point3f[] points")?;
             while let (Some(x), Some(y), Some(z)) = (values.next(), values.next(), values.next()) {
-                ensure!(pts.len() < MAX);
-                self.1.take(36)?;
+                ensure!(!self.1.load(Relaxed), "closed");
+                ensure!(pts.len() < MAX, TooLarge);
+                self.2.take(36)?;
                 let [x,y,z]: Point = [x.parse()?, y.parse()?, z.parse()?];
                 pts.push(if z_up { [x,z,-y] } else { [x,y,z] });
             }
             for id in list("faceVertexIndices")? {
-                ensure!(ids.len() < MAX*3);
-                self.1.take(24)?;
+                ensure!(!self.1.load(Relaxed), "closed");
+                ensure!(ids.len() < MAX*3, TooLarge);
+                self.2.take(24)?;
                 ids.push(id.parse::<usize>()?);
             }
             let mut start: usize = 0;

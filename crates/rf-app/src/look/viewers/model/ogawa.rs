@@ -1,6 +1,7 @@
 //! Alembic Ogawa polygon meshes, first sample in object space.
 use anyhow::{ensure, Context, Result};
-use super::mesh::{Mesh, MAX, u32_at, xyz};
+use std::sync::atomic::Ordering::Relaxed;
+use super::mesh::{Mesh, MAX, TooLarge, u32_at, xyz};
 
 const DATA: u64 = 1 << 63;
 fn word(b: &[u8]) -> Option<u64> { Some(u64::from_le_bytes(b.get(..8)?.try_into().ok()?)) }
@@ -51,11 +52,12 @@ pub fn read(file: &[u8], mesh: &mut Mesh) -> Result<()> {
     // Many meshes can name the same long lists: what is read counts, not what the file holds.
     let mut bytes = MAX*96;
     while let Some(at) = stack.pop() {
+        ensure!(!mesh.1.load(Relaxed), "closed");
         if !seen.insert(at) { continue; }
         let Some(group) = block(file,at,false) else { continue };
         budget = budget.checked_sub(group.len()/8).context("groups")?;
         // (what is still to be looked at, and what was)
-        mesh.1.take(group.len()/8*64)?;
+        mesh.2.take(group.len()/8*64)?;
         for child in group.chunks_exact(8).filter_map(word).filter(|&x| x != 0 && x & DATA == 0) {
             stack.push(child);
         }
@@ -66,13 +68,13 @@ pub fn read(file: &[u8], mesh: &mut Mesh) -> Result<()> {
         let coords = sample(b"P")?;
         let indices = sample(b".faceIndices")?;
         let counts = sample(b".faceCounts")?;
-        ensure!(coords.len() <= MAX*36 && indices.len() <= MAX*12);
-        bytes = bytes.checked_sub(coords.len() + indices.len() + counts.len()).context("too many points")?;
+        ensure!(coords.len() <= MAX*36 && indices.len() <= MAX*12, TooLarge);
+        bytes = bytes.checked_sub(coords.len() + indices.len() + counts.len()).ok_or(TooLarge)?;
         // (these two lists are thrown away with the mesh)
-        let before = mesh.1;
-        let mut pts = mesh.1.list(coords.len()/12)?;
+        let before = mesh.2;
+        let mut pts = mesh.2.list(coords.len()/12)?;
         for p in coords.chunks_exact(12) { pts.push(xyz(p,0)?); }
-        let mut ids = mesh.1.list(indices.len()/4)?;
+        let mut ids = mesh.2.list(indices.len()/4)?;
         for b in indices.chunks_exact(4) { ids.push(u32_at(b,0)? as usize); }
         let mut start = 0usize;
         for n in counts.chunks_exact(4) {
@@ -80,7 +82,7 @@ pub fn read(file: &[u8], mesh: &mut Mesh) -> Result<()> {
             mesh.face(&pts, ids.get(start..end).context("indices")?)?;
             start = end;
         }
-        mesh.1 = before;
+        mesh.2 = before;
     }
     Ok(())
 }

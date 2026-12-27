@@ -2,13 +2,14 @@
 //!
 //! A file is a tree of named nodes, written as text or in a binary form. Nothing is built from it: [`Doc::nodes`] walks one level of
 //! a range of the file, so a damaged or hostile file cannot make the reader go deep or allocate for what it only claims to hold.
-use super::mesh::{MAX, Mesh, PARTS, Point, u32_at};
+use super::mesh::{MAX, Mesh, PARTS, Point, TooLarge, u32_at};
 use super::place::{Place, Vec3};
 use super::room::Room;
-use anyhow::{Result, Context, bail, ensure};
+use anyhow::{Result, Context, anyhow, bail, ensure};
 use std::collections::HashMap;
 use std::io::Read;
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 /// One value of a node. Objects name each other by number (FBX 7) or by name (FBX 6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -40,14 +41,16 @@ struct Doc<'a> {
     file: &'a [u8],
     /// `None`: a text file. A binary one has 8-byte offsets from version 7500 on, 4-byte ones before.
     wide: Option<bool>,
+    /// The preview was closed: nobody waits for the rest.
+    closed: &'a AtomicBool,
 }
 
 impl<'a> Doc<'a> {
-    fn open(file: &'a [u8]) -> Result<(Self, Range<usize>)> {
-        if !file.starts_with(b"Kaydara FBX Binary") { return Ok((Self { file, wide: None }, 0..file.len())); }
+    fn open(file: &'a [u8], closed: &'a AtomicBool) -> Result<(Self, Range<usize>)> {
+        if !file.starts_with(b"Kaydara FBX Binary") { return Ok((Self { file, wide: None, closed }, 0..file.len())); }
         // (byte 22 is set in the big-endian files of old PowerPC and SGI programs)
         ensure!(file.get(22) == Some(&0), "byte order");
-        Ok((Self { file, wide: Some(u32_at(file, 23)? >= 7500) }, 27..file.len()))
+        Ok((Self { file, wide: Some(u32_at(file, 23)? >= 7500), closed }, 27..file.len()))
     }
 
     /// The nodes of one level, up to its end.
@@ -57,6 +60,7 @@ impl<'a> Doc<'a> {
         std::iter::from_fn(move || {
             if failed { return None; }
             let next = match self.wide {
+                _ if self.closed.load(Relaxed) => Err(anyhow!("closed")),
                 Some(wide) => self.binary_node(&mut at, range.end, wide),
                 None => Ok(self.text_node(&mut at, range.end)),
             };
@@ -184,12 +188,12 @@ impl<'a> Doc<'a> {
 
     /// Every number of a node, made into what is kept of it: one packed array (FBX 7), or value after value (FBX 6).
     fn numbers<T>(&self, node: &Node<'a>, room: &mut Room, to: impl Fn(f64) -> T) -> Result<Vec<T>> {
-        const MOST: usize = MAX*9;
+        const MOST: usize = MAX*4;
         if self.wide.is_none() {
             let list = self.child(node, "a")?.unwrap_or_else(|| node.clone());
             let text = std::str::from_utf8(&self.file[list.values])?;
             let count = text.bytes().filter(|&b| b == b',').count()+1;
-            ensure!(count <= MOST, "too many numbers");
+            ensure!(count <= MOST, TooLarge);
             let mut out = room.list(count)?;
             for word in text.split(',') {
                 let word = word.trim();
@@ -202,12 +206,12 @@ impl<'a> Doc<'a> {
         let b = &self.file[node.values.clone()];
         let Some(&kind) = b.first() else { return Ok(Vec::new()) };
         match kind {
-            b'd' => array(b, MOST, room, |b| to(f64::from_le_bytes(b))),
-            b'l' => array(b, MOST, room, |b| to(i64::from_le_bytes(b) as f64)),
-            b'f' => array(b, MOST, room, |b| to(f32::from_le_bytes(b) as f64)),
-            b'i' => array(b, MOST, room, |b| to(i32::from_le_bytes(b) as f64)),
+            b'd' => array(b, MOST, room, self.closed, |b| to(f64::from_le_bytes(b))),
+            b'l' => array(b, MOST, room, self.closed, |b| to(i64::from_le_bytes(b) as f64)),
+            b'f' => array(b, MOST, room, self.closed, |b| to(f32::from_le_bytes(b) as f64)),
+            b'i' => array(b, MOST, room, self.closed, |b| to(i32::from_le_bytes(b) as f64)),
             _ => {
-                ensure!(node.count <= MOST, "too many numbers");
+                ensure!(node.count <= MOST, TooLarge);
                 let mut out = room.list(node.count)?;
                 let mut at = 0;
                 for _ in 0..node.count {
@@ -256,9 +260,9 @@ fn scalar(b: &[u8]) -> Result<(Field<'_>, usize)> {
 }
 
 /// The numbers of an array, `N` bytes each. It is unpacked a little at a time: only what it becomes takes memory.
-fn array<const N: usize, T>(bytes: &[u8], most: usize, room: &mut Room, to: impl Fn([u8; N]) -> T) -> Result<Vec<T>> {
+fn array<const N: usize, T>(bytes: &[u8], most: usize, room: &mut Room, closed: &AtomicBool, to: impl Fn([u8; N]) -> T) -> Result<Vec<T>> {
     let count = u32_at(bytes,1)? as usize;
-    ensure!(count <= most, "too many numbers");
+    ensure!(count <= most, TooLarge);
     let len = u32_at(bytes,9)? as usize;
     let data = bytes.get(13..).and_then(|v| v.get(..len)).context("array")?;
     let packed = u32_at(bytes,5)? == 1;
@@ -267,6 +271,7 @@ fn array<const N: usize, T>(bytes: &[u8], most: usize, room: &mut Room, to: impl
     let mut out = room.list(count)?;
     let mut piece = [[0; N]; 1024];
     while out.len() < count {
+        ensure!(!closed.load(Relaxed), "closed");
         let piece = &mut piece[..(count-out.len()).min(1024)];
         from.read_exact(piece.as_flattened_mut())?;
         out.extend(piece.iter().map(|&b| to(b)));
@@ -392,18 +397,18 @@ fn draw(doc: &Doc, geometry: &Node, places: &[Place], budget: &mut usize, mesh: 
     if places.is_empty() { return Ok(()); }
     let (Some(vertices), Some(polygons)) = (doc.child(geometry,"Vertices")?, doc.child(geometry,"PolygonVertexIndex")?) else { return Ok(()) };
     // (what is read here is thrown away with the geometry)
-    let before = mesh.1;
-    let (points, corners) = (doc.numbers(&vertices, &mut mesh.1, |v| v)?, doc.numbers(&polygons, &mut mesh.1, |v| v as i32)?);
-    let room = mesh.1;
+    let before = mesh.2;
+    let (points, corners) = (doc.numbers(&vertices, &mut mesh.2, |v| v)?, doc.numbers(&polygons, &mut mesh.2, |v| v as i32)?);
+    let room = mesh.2;
     for place in places {
-        mesh.1 = room;
-        *budget = budget.checked_sub(points.len()/3 + corners.len()).context("too many points")?;
-        let mut all: Vec<Point> = mesh.1.list(points.len()/3)?;
+        mesh.2 = room;
+        *budget = budget.checked_sub(points.len()/3 + corners.len()).ok_or(TooLarge)?;
+        let mut all: Vec<Point> = mesh.2.list(points.len()/3)?;
         all.extend(points.chunks_exact(3).map(|p| place.point([p[0],p[1],p[2]]).map(|v| v as f32)));
         let mut face = Vec::new();
         for &i in &corners {
             // the last corner of a polygon is written as its complement
-            ensure!(face.len() < MAX, "too many corners");
+            ensure!(face.len() < MAX, TooLarge);
             face.push(if i < 0 { !i } else { i } as usize);
             if i < 0 {
                 mesh.face(&all, &face)?;
@@ -411,7 +416,7 @@ fn draw(doc: &Doc, geometry: &Node, places: &[Place], budget: &mut usize, mesh: 
             }
         }
     }
-    mesh.1 = before;
+    mesh.2 = before;
     Ok(())
 }
 
@@ -436,7 +441,8 @@ fn stand<'a>(part: Key<'a>, root: Place, models: &HashMap<Key<'a>, Model>, paren
 }
 
 pub fn read(bytes: &[u8], mesh: &mut Mesh) -> Result<()> {
-    let (doc, all) = Doc::open(bytes)?;
+    let closed = mesh.1.clone();
+    let (doc, all) = Doc::open(bytes,&closed)?;
     let mut root = Place::HERE;
     // what the file says about every part that says nothing else
     let mut usual = Vec::new();
@@ -468,7 +474,7 @@ pub fn read(bytes: &[u8], mesh: &mut Mesh) -> Result<()> {
                 let Some(key) = doc.fields(&object,1)?.first().and_then(|f| f.key()) else { continue };
                 // (the objects count and not their names: a damaged file can give all of them one)
                 objects += 1;
-                ensure!(objects <= PARTS, "too many parts");
+                ensure!(objects <= PARTS, TooLarge);
                 if object.name == b"Model" {
                     models.insert(key, model(&doc, &usual, &object)?);
                     // FBX 6 keeps the geometry inside its part
@@ -482,7 +488,7 @@ pub fn read(bytes: &[u8], mesh: &mut Mesh) -> Result<()> {
                 if let [kind, child, parent, ..] = doc.fields(&link,3)?[..] && kind.is("OO")
                     && let (Some(child), Some(parent)) = (child.key(), parent.key()) && models.contains_key(&parent) {
                     // (with the tables made from them below)
-                    mesh.1.take(384)?;
+                    mesh.2.take(384)?;
                     links.push((child,parent));
                 }
             },
@@ -503,7 +509,8 @@ pub fn read(bytes: &[u8], mesh: &mut Mesh) -> Result<()> {
         for (key, geometry) in &geometries {
             let own = [*key];
             let parts = if models.contains_key(key) { &own[..] } else { shown_by.get(key).map_or(&[][..], |v| v) };
-            left = left.checked_sub(parts.len()).context("too many parts")?;
+            ensure!(!closed.load(Relaxed), "closed");
+            left = left.checked_sub(parts.len()).ok_or(TooLarge)?;
             let mut places = Vec::new();
             for &part in parts {
                 let (place, hidden) = stand(part, root, &models, &parent_of, &mut worlds)?;

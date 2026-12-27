@@ -223,6 +223,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Son kullanılanlar", "Recent"),
     ("üçgen", "triangles"),
     ("Kaydedilmiş önizleme", "Saved preview"),
+    ("Model önizleme için çok büyük", "The model is too large to preview"),
+    ("Çok yoğun: modelin bir kısmı çizilmedi", "Very dense: part of the model is not drawn"),
     ("Okunabilir bir ağ veya önizleme bulunamadı", "No supported mesh or saved thumbnail found"),
     ("Döndürmek için sürükleyin • Yakınlaştırmak için kaydırın", "Drag to orbit • Scroll to zoom"),
     ("Tel kafes", "Wireframe"),

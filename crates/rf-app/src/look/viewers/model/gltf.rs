@@ -1,8 +1,8 @@
 //! Uncompressed triangle primitives, each where its node stands in the scene. A sidecar buffer is in or below the model's folder, never at a URL.
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
-use std::path::{Path, PathBuf};
-use super::mesh::{Mesh, MAX, PARTS, xyz, u32_at};
+use std::{path::{Path, PathBuf}, sync::atomic::Ordering::Relaxed};
+use super::{FILE, read_all, mesh::{Mesh, MAX, PARTS, TooLarge, xyz, u32_at}};
 use super::place::Place;
 
 fn base64(s: &str) -> Result<Vec<u8>> {
@@ -73,7 +73,8 @@ fn accessor<'a>(doc: &Value, data: &'a [u8], id: &Value, pos: bool) -> Result<(u
     };
     let stride = num(&view["byteStride"]).unwrap_or(size);
     let count = num(&a["count"])?;
-    ensure!(stride >= size && stride <= 252 && (1..=3*MAX).contains(&count));
+    ensure!(stride >= size && stride <= 252 && count > 0);
+    ensure!(count <= 3*MAX, TooLarge);
     let b = data.get(num(&view["byteOffset"]).unwrap_or(0)..).context("offset")?
         .get(..num(&view["byteLength"])?).context("length")?
         .get(num(&a["byteOffset"]).unwrap_or(0)..).context("accessor")?;
@@ -142,8 +143,8 @@ pub fn read(path: &Path, data: &[u8], mesh: &mut Mesh) -> Result<()> {
         ensure!(u32_at(data,end+4)? == 0x004e4942);
         (json, data.get(end+8..).context("bin")?)
     } else { (data, &[][..]) };
-    ensure!(json.len() <= 32<<20);
-    mesh.1.take(cost(json))?;
+    ensure!(json.len() <= 32<<20, TooLarge);
+    mesh.2.take(cost(json))?;
     let doc: Value = serde_json::from_slice(json)?;
     let owned;
     let bytes = if let Some(uri) = doc["buffers"][0]["uri"].as_str() {
@@ -154,31 +155,30 @@ pub fn read(path: &Path, data: &[u8], mesh: &mut Mesh) -> Result<()> {
             let name = plain(uri);
             ensure!(name.to_ascii_lowercase().ends_with(".bin"));
             let side = inside(path,&name).context("side file")?;
-            ensure!(side.symlink_metadata()?.len() <= 128 << 20);
-            use std::io::Read;
-            let mut buf = Vec::new();
-            std::fs::File::open(side)?.take(128 << 20).read_to_end(&mut buf)?;
-            buf
+            let meta = side.symlink_metadata()?;
+            ensure!(meta.len() <= FILE, TooLarge);
+            read_all(std::fs::File::open(side)?,meta.len(),FILE,&mesh.1)?
         };
         owned.as_slice()
     } else { bin };
     let (mut budget, mut parts) = (12*MAX, PARTS);
-    let room = mesh.1;
+    let room = mesh.2;
     for (id, place) in scene(&doc)? {
         for p in doc["meshes"][id]["primitives"].as_array().context("primitives")? {
-            parts = parts.checked_sub(1).context("too many parts")?;
+            ensure!(!mesh.1.load(Relaxed), "closed");
+            parts = parts.checked_sub(1).ok_or(TooLarge)?;
             if p["mode"].as_u64().unwrap_or(4) != 4 { continue; }
             let (_, positions) = accessor(&doc, bytes, &p["attributes"]["POSITION"], true)?;
-            budget = budget.checked_sub(positions.size_hint().0).context("vertices")?;
+            budget = budget.checked_sub(positions.size_hint().0).ok_or(TooLarge)?;
             // (the lists of the part before are gone)
-            mesh.1 = room;
-            let mut points = mesh.1.list(positions.size_hint().0)?;
+            mesh.2 = room;
+            let mut points = mesh.2.list(positions.size_hint().0)?;
             for b in positions { points.push(place.point(xyz(b,0)?.map(f64::from)).map(|v| v as f32)); }
             let mut ids: Vec<usize>;
-            if p["indices"].is_null() { ids = mesh.1.list(points.len())?; ids.extend(0..points.len()); } else {
+            if p["indices"].is_null() { ids = mesh.2.list(points.len())?; ids.extend(0..points.len()); } else {
                 let (size, indices) = accessor(&doc, bytes, &p["indices"], false)?;
-                budget = budget.checked_sub(indices.size_hint().0).context("indices")?;
-                ids = mesh.1.list(indices.size_hint().0)?;
+                budget = budget.checked_sub(indices.size_hint().0).ok_or(TooLarge)?;
+                ids = mesh.2.list(indices.size_hint().0)?;
                 ids.extend(indices.map(|b| match size {
                     1 => b[0] as usize, 2 => u16::from_le_bytes([b[0],b[1]]) as usize,
                     _ => u32::from_le_bytes([b[0],b[1],b[2],b[3]]) as usize,
