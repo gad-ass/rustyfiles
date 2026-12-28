@@ -371,10 +371,7 @@ pub(crate) fn rename_all(dir: &std::path::Path, pairs: &[(String, String)]) -> (
     }
     let (mut done, mut errors) = (Vec::new(), Vec::new());
     let mut dead: HashSet<String> = HashSet::new(); // temp names that never got created
-    for s in steps {
-        if dead.contains(&s.from) {
-            continue;
-        }
+    let mut run = |s: rename::Step, dead: &mut HashSet<String>| {
         if let Err(e) = rf_win::fileops::rename_no_replace(&dir.join(&s.from), &dir.join(&s.to)) {
             let shown = orig_of_tmp.get(&s.from).unwrap_or(&s.from);
             errors.push(format!("{shown} → {}: {e}", s.to));
@@ -390,8 +387,39 @@ pub(crate) fn rename_all(dir: &std::path::Path, pairs: &[(String, String)]) -> (
             let from = orig_of_tmp.get(&s.from).cloned().unwrap_or_else(|| s.from.clone());
             done.push((from, s.to));
         }
+    };
+    let (mut moves_in, first): (Vec<_>, Vec<_>) = steps.into_iter().partition(|s| temp_names.contains(&s.from));
+    for s in first {
+        run(s, &mut dead);
+    }
+    moves_in.retain(|s| !dead.contains(&s.from));
+    let _ = targets_first;
+    for s in moves_in {
+        run(s, &mut dead);
     }
     (done, errors)
+}
+
+/// The moves out of the temporary names (`orig`: temporary name to old name), each after the one that has to leave its target free.
+///
+/// WHY: with 001 to 005 going up by one and 004 held open in another program, 003 cannot become 004 and has to go back to its old name.
+/// In the batch's own order 002 had that name by then, and 003 was left under its temporary one. Now 003 goes first, and what
+/// cannot move finds its old name free. (Files that swap names in a circle, all of them out, can start anywhere.)
+fn targets_first(moves: Vec<rename::Step>, orig: &std::collections::HashMap<String, String>) -> Vec<rename::Step> {
+    let owner: std::collections::HashMap<String, usize> = moves.iter().enumerate().filter_map(|(i, s)| Some((orig.get(&s.from)?.to_lowercase(), i))).collect();
+    let mut seen = vec![false; moves.len()];
+    let mut order = Vec::with_capacity(moves.len());
+    for i in 0..moves.len() {
+        let (mut chain, mut at) = (Vec::new(), Some(i));
+        while let Some(k) = at.filter(|&k| !seen[k]) {
+            seen[k] = true;
+            chain.push(k);
+            at = owner.get(&moves[k].to.to_lowercase()).copied();
+        }
+        order.extend(chain.into_iter().rev());
+    }
+    let mut moves: Vec<Option<rename::Step>> = moves.into_iter().map(Some).collect();
+    order.into_iter().filter_map(|k| moves[k].take()).collect()
 }
 
 fn checkbox(id: &'static str, label: &'static str, on: bool, p: &Palette) -> Stateful<Div> {
@@ -807,6 +835,41 @@ mod tests {
         assert!(errors.is_empty(), "{errors:?}");
         assert!(holds(1));
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 80, "no temporary name is left");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With one file of a chain open in another program, the ones before it stay as they were and none is left under a temporary name.
+    #[cfg(windows)]
+    #[test]
+    fn a_locked_file_in_a_chain_leaves_no_temporary_name() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("rf-bulkrename-chain-{}", std::process::id()));
+        let name = |i: usize| format!("img {i:03}.jpg");
+        // 1 to 6 go up by one, and the same as a circle (6 becomes 1); the locked one is in the middle, first or last
+        for (circle, locked) in [(false, 4), (false, 1), (false, 6), (true, 4), (true, 1), (true, 6)] {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            for i in 1..=6 {
+                std::fs::write(dir.join(name(i)), i.to_string()).unwrap();
+            }
+            let to = |i: usize| if circle && i == 6 { 1 } else { i + 1 };
+            let pairs: Vec<_> = (1..=6).map(|i| (name(i), name(to(i)))).collect();
+            let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(dir.join(name(locked))).unwrap();
+            let (done, errors) = rename_all(&dir, &pairs);
+            drop(lock);
+            assert!(!errors.is_empty());
+            // what stands before the locked one has no free name to go to; in a circle that is every file
+            let moved = |i: usize| !circle && i > locked;
+            for i in 1..=6 {
+                let at = dir.join(name(if moved(i) { to(i) } else { i }));
+                assert_eq!(std::fs::read_to_string(&at).ok(), Some(i.to_string()), "circle {circle}, locked {locked}, file {i}: {errors:?}");
+            }
+            assert_eq!(done.len(), (1..=6).filter(|&i| moved(i)).count());
+            // and Ctrl+Z takes back the ones that moved
+            let (_, errors) = rename_all(&dir, &crate::undo::reversed(&done));
+            assert!(errors.is_empty(), "{errors:?}");
+            assert!((1..=6).all(|i| std::fs::read_to_string(dir.join(name(i))).is_ok_and(|t| t == i.to_string())));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
