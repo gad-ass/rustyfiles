@@ -1,0 +1,46 @@
+name: Fork red proof
+
+# Only on this fork's ci/ branches: a few named tests on a commit with a fix switched off. Each of them is meant to fail,
+# so the job is green when all of them do, and red when one passes or does not run.
+on:
+  push:
+    branches: ["ci/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      # package:test
+      TESTS: "rf-win:a_move_to_another_drive_keeps_the_created_dates rf-win:a_resumed_move_keeps_the_created_dates"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test
+        shell: bash
+        run: |
+          set -o pipefail
+          for p in $(printf '%s\n' $TESTS | cut -d: -f1 | sort -u); do
+            cargo test --locked --no-fail-fast -p "$p" --lib -- $(printf '%s\n' $TESTS | grep "^$p:" | cut -d: -f2) 2>&1 | tee -a tests.txt || true
+          done
+      - name: Counts
+        if: always()
+        shell: bash
+        run: |
+          awk '/^test result:/ {p+=$4; f+=$6; i+=$8} END {print "passed " p+0 ", failed " f+0 ", ignored " i+0}' tests.txt | tee -a "$GITHUB_STEP_SUMMARY"
+          grep -E '^test .* FAILED$' tests.txt | sort -u | tee -a "$GITHUB_STEP_SUMMARY" || true
+          for t in $TESTS; do
+            if grep -qE "^test ([a-z0-9_]+::)*${t#*:} \.\.\. FAILED$" tests.txt; then echo "as meant, fails: $t"
+            elif grep -qE "^test ([a-z0-9_]+::)*${t#*:} " tests.txt; then echo "NOT a proof, does not fail: $t"
+            else echo "NOT a proof, did not run: $t"; fi
+          done | tee -a proof.txt "$GITHUB_STEP_SUMMARY"
+          ! grep -q '^NOT' proof.txt
