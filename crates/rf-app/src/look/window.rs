@@ -581,6 +581,29 @@ impl LookWindow {
         crate::look::app::delete(self.path.clone(), permanently);
     }
 
+    /// A plain key that is not the window's own: Q closes the preview, the others are the viewer's. It comes from this window's keyboard
+    /// or from the list (`Msg::Key`).
+    pub(crate) fn viewer_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if key == "q" {
+            window.remove_window();
+        } else if self.viewer.keys(cx).contains(&key) && self.viewer.on_key(key, &Modifiers::default(), window, cx) {
+            cx.notify();
+        }
+    }
+
+    /// The keys the list is to pass on while it has the keyboard: the viewer's and Q. Only when that is switched on, and only for a
+    /// viewer with keys of its own: the letters otherwise look for a name in the list.
+    fn keys_for_list(&self, cx: &App) -> Vec<&'static str> {
+        if !cx.global::<LookSettings>().look_keys_from_list {
+            return Vec::new();
+        }
+        let mut keys = self.viewer.keys(cx);
+        if !keys.is_empty() {
+            keys.push("q");
+        }
+        keys
+    }
+
     fn open_file(&self) {
         let p = self.path.clone();
         rf_win::sta::run(move |_| {
@@ -827,6 +850,10 @@ fn file_title(p: &std::path::Path) -> SharedString {
 impl Render for LookWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         super::trace::mark("pencere çizildi");
+        // (a pinned preview is not the one the list's keys go to)
+        if !self.pinned {
+            crate::look::app::tell_keys(self.keys_for_list(cx));
+        }
         crate::preview::tips_frame(window, cx);
         let p = Palette::for_window(window).on_material(super::backdrop(cx.global::<LookSettings>()), window);
         let overlay = self.overlay_titlebar;
@@ -908,6 +935,8 @@ impl Render for LookWindow {
                             crate::look::app::step(matches!(k, "right" | "down"));
                         }
                     }
+                    // (held down, a key is one press: play and pause would flicker)
+                    _ if !ev.is_held => v.viewer_key(k, window, cx),
                     _ => {}
                 }
             }))

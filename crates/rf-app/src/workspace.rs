@@ -2860,6 +2860,10 @@ fn route_ipc_step(msg: String, cx: &mut App) -> RouteStep {
             crate::settings_view::open_page(crate::settings_view::Page::Look, cx);
             return RouteStep::Done(show_settings(cx));
         }
+        Some(crate::look::ipc::ToApp::Keys(keys)) => {
+            *crate::folder_view::QUICK_LOOK_KEYS.lock().unwrap_or_else(|e| e.into_inner()) = keys;
+            return RouteStep::Done(true);
+        }
         None => {}
     }
     // `rustyfiles --settings=<page>` while rustyfiles runs (the Dock's "Dock settings", its control centre)

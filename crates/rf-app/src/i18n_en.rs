@@ -2089,6 +2089,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Kapalıyken klavye Explorer'da kalır: oklarla dosyalar arasında gezinilir", "When off, the keyboard stays in Explorer: arrow keys move between files"),
     ("Başka pencereye geçince kapat", "Close when another window is activated"),
     ("Sabitlenmiş pencereler açık kalır", "Pinned windows stay open"),
+    ("Önizlemenin tuşları listeden de çalışsın", "Preview keys work from the list"),
+    ("Önizlemede video ya da ses varken klavye listedeyse: K ya da P duraklatır ve oynatır, J ve L 10 saniye geri ve ileri gider, Q önizlemeyi kapatır. Bu harfler o sırada listede ad aramaz; yazmaya başladığınız bir adın içinde arar. Kapalıyken bu tuşlar önizlemeye tıklayınca çalışır.", "With a video or a sound in the preview and the keyboard still in the list: K or P pauses and plays, J and L go 10 seconds back and forward, Q closes the preview. These letters then do not look for a name in the list, except inside a name you have started to type. When off, the keys work once you click the preview."),
     ("Geçiş animasyonu", "Transition animation"),
     ("Yeniden yükle düğmesi", "Reload button"),
     ("Pencere her dosyaya uysun", "Fit the window to each file"),
