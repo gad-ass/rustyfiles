@@ -377,7 +377,7 @@ fn going_back_gives_exactly_what_was() {
 #[test]
 fn the_theme_comes_along_and_never_over_another() {
     let (d, a) = device("theme-a");
-    theme(&a, "Ink", "[dark]\naccent = '#123456'");
+    theme(&a, "Ink", "text_percent = 80\n[dark]\naccent = '#123456'");
     let mut s = Settings { background_opacity: 0.5, ..Default::default() };
     s.background_image = Some(d.join("mine.png"));
     fs::write(d.join("mine.png"), png()).unwrap();
@@ -394,7 +394,10 @@ fn the_theme_comes_along_and_never_over_another() {
     };
     // not there: it is unpacked, licence and all, and what stood under it comes back when it is taken off
     let (e, b) = device("theme-b");
+    let text = || seen(&file, &Settings::default(), &look, &b).theme_text(&b);
+    assert_eq!(text(), Some(80), "said before the theme is here");
     let (was, mut t) = go(&b, false);
+    assert_eq!(text(), Some(80));
     assert_eq!((was, t.theme_folder.as_str()), (ThemeHere::New, "Ink"));
     assert_eq!(fs::read_to_string(b.themes.join("Ink/LICENSE")).unwrap(), "CC BY 4.0, someone");
     assert_eq!((t.background_image.clone(), t.background_opacity), (Some(b.themes.join("Ink").join("background.png")), 0.2));

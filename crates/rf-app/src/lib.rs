@@ -49,8 +49,6 @@ mod brand;
 mod ui_font;
 mod settings_bundle;
 mod settings_transfer;
-// (its page in Settings comes next: until then only the tests call it)
-#[allow(dead_code)]
 mod presets;
 mod donate;
 mod ferry;

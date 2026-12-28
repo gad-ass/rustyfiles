@@ -24,6 +24,7 @@ use crate::settings_spec::Page;
 use crate::theme_bundle::Appearance;
 
 pub(crate) mod files;
+pub(crate) mod page;
 #[cfg(test)]
 mod tests;
 
@@ -51,7 +52,7 @@ fn part_of(page: Page) -> Part {
         TabsOpening | Tabs | DualPane => Part::Tabs,
         Dock | DockLook | DockStart | DockApps | DockTray | DockAltTab | DockDesktop => Part::Dock,
         ContextMenu | Shortcuts | ShortcutsGlobal | Mouse | HyperMouse | HyperSearch | SearchFiles => Part::Keys,
-        Overview | WindowsExplorer | WindowsStartup | WindowsDialogs | AddonStore | AddonHyperDownload | AddonHyperTask | AddonInalterm | AddonHypersnip | AddonHyperdrive | Ferry
+        Overview | Presets | WindowsExplorer | WindowsStartup | WindowsDialogs | AddonStore | AddonHyperDownload | AddonHyperTask | AddonInalterm | AddonHypersnip | AddonHyperdrive | Ferry
         | Organizer | Language | Updates | Backup | Performance | Permissions | Tools | Diagnostics | Privacy | About | Help => Part::Computer,
     }
 }
@@ -491,6 +492,20 @@ impl Review {
     pub(crate) fn saved_here(&self, places: &Places) -> bool {
         self.file.parent() == Some(places.presets.as_path())
     }
+
+    /// The text size the preset's theme sets. It goes before the user's own (`themes::text_percent`), so the summary has to say it.
+    /// Reads the theme: not on the interface thread.
+    pub(crate) fn theme_text(&self, places: &Places) -> Option<u16> {
+        let toml = match &self.theme {
+            ThemeHere::Same(folder) => files::read_up_to(&places.themes.join(folder).join(files::THEME_TOML), crate::theme_bundle::member_limit(files::THEME_TOML)?).ok(),
+            ThemeHere::New | ThemeHere::Differs => {
+                let name = self.preset.values().into_iter().find(|(n, _)| n == THEME).and_then(|(_, r)| if let Read::Value(v) = r { Some(v) } else { None })?;
+                files::theme_toml(&self.file, name.as_str()?)
+            }
+            ThemeHere::None | ThemeHere::Absent => None,
+        };
+        crate::themes::text_percent_in(&toml?)
+    }
 }
 
 /// Looks at the preset file `file` as it would be put on here. Nothing is changed. Reads the preset, the theme and the pictures:
@@ -811,6 +826,29 @@ pub(crate) fn save_again(r: &Review, label: &Label, s: &Settings, look: &LookSet
     // (a theme this device could not take is still the preset's: its files go from the old file into the new one)
     let kept = !r.preset.parts.contains_key(Part::Look.key()) || r.plan.left_names().contains(THEME);
     saved(d, r.file.clone(), if kept { files::ThemeFrom::File(&r.file) } else { files::ThemeFrom::Folder(&places.themes) })
+}
+
+/// Keeps a preset that was opened from elsewhere among the user's own, and says under which id `ready` leaves it on. One the user
+/// has is never written over: someone given a copy may send it back changed, and that is another preset. Not on the interface thread.
+pub(crate) fn adopt(r: &Review, ready: &mut Ready, places: &Places) -> Result<()> {
+    if r.ours || r.saved_here(places) {
+        return Ok(());
+    }
+    // (as it is in the file: `r.preset` has this device's own entries where the file says nothing)
+    let mut mine = files::read(&r.file).map_err(|t| anyhow::anyhow!("{t:?}"))?;
+    let had = files::list(&places.presets)?.into_iter().find_map(|(_, p)| p.ok().filter(|p| p.id == mine.id));
+    if had.as_ref() == Some(&mine) {
+        return Ok(());
+    }
+    if had.is_some() || mine.id.is_empty() {
+        mine.id = files::new_id();
+    }
+    std::fs::create_dir_all(&places.presets)?;
+    files::copy(&r.file, &files::place(&places.presets, &mine.name, &mine.id), &mine)?;
+    if let Some(active) = &mut ready.active {
+        active.id = mine.id;
+    }
+    Ok(())
 }
 
 /// Writes the preset `file` to `to` for someone else: only `parts`, and without this device's name. Not on the interface thread.

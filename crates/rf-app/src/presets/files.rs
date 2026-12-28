@@ -33,6 +33,8 @@ pub(crate) enum Trouble {
 
 type Zip = rf_archive::ZipArchive<std::io::BufReader<std::fs::File>>;
 
+pub(crate) const THEME_TOML: &str = "theme.toml";
+
 fn open(file: &Path) -> Result<Zip, Trouble> {
     let mut head = Vec::new();
     std::fs::File::open(file).and_then(|f| f.take(4).read_to_end(&mut head)).map_err(|_| Trouble::Busy)?;
@@ -55,6 +57,11 @@ fn entry(zip: &mut Zip, name: &str, limit: u64) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     entry.take(size + 1).read_to_end(&mut bytes).ok()?;
     (bytes.len() as u64 == size).then_some(bytes)
+}
+
+/// The `theme.toml` of the theme `name` in the preset `file`.
+pub(crate) fn theme_toml(file: &Path, name: &str) -> Option<Vec<u8>> {
+    entry(&mut open(file).ok()?, &format!("{THEMES}{name}/{THEME_TOML}"), member_limit(THEME_TOML)?)
 }
 
 /// Reads the preset of `file`, without its pictures and theme. Blocking.
@@ -83,11 +90,20 @@ pub(crate) fn list(dir: &Path) -> std::io::Result<Vec<(PathBuf, Result<Preset, T
     Ok(out)
 }
 
-/// The file a preset called `name` with the id `id` is written to in `dir`: its own when it is there already, never another's.
-pub(crate) fn place(dir: &Path, name: &str, id: &str) -> PathBuf {
+/// `name` as a file may be called, without the extension.
+fn stem_of(name: &str) -> String {
     let plain: String = name.chars().map(|c| if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || (c as u32) < 32 { '_' } else { c }).take(80).collect();
     let plain = plain.trim().trim_end_matches(['.', ' ']);
-    let plain = if rf_core::rename::validate(plain).is_ok() && !plain.starts_with('.') { plain } else { "Preset" };
+    if rf_core::rename::validate(plain).is_ok() && !plain.starts_with('.') { plain.into() } else { "Preset".into() }
+}
+
+pub(crate) fn file_name(name: &str) -> String {
+    format!("{}.{EXT}", stem_of(name))
+}
+
+/// The file a preset called `name` with the id `id` is written to in `dir`: its own when it is there already, never another's.
+pub(crate) fn place(dir: &Path, name: &str, id: &str) -> PathBuf {
+    let plain = stem_of(name);
     (1..)
         .map(|n| dir.join(if n == 1 { format!("{plain}.{EXT}") } else { format!("{plain} ({n}).{EXT}") }))
         .find(|p| !p.exists() || read(p).is_ok_and(|had| had.id == id))
