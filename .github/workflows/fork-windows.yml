@@ -1,0 +1,42 @@
+name: Fork windows
+
+# Only on this fork's ci/w-* branches: a script that opens a few Save windows of its own on the runner's desktop, with a program
+# built before by "Fork program". Nothing is released.
+on:
+  push:
+    branches: ["ci/w-**"]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: .github
+      - name: The program built before
+        uses: actions/download-artifact@v4
+        with:
+          name: program
+          path: program
+          run-id: "52393796175"
+          github-token: ${{ github.token }}
+      - name: Try it
+        shell: bash
+        env:
+          PYTHONIOENCODING: utf-8
+        run: |
+          mkdir out
+          cat program/built-from.txt program/sha256.txt
+          python .github/windows-trial/trial.py program/rustyfiles.exe 10 out/save-window.png T 2>&1 | tee out/result.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: result
+          path: out
+          retention-days: 3
