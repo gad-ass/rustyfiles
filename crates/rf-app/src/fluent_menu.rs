@@ -365,6 +365,8 @@ pub struct MenuView {
     /// Keyboard highlight: (level, index).
     hl: Option<(usize, usize)>,
     first_shell: Option<futures::channel::oneshot::Sender<()>>,
+    /// Set for a menu that did not wait for Windows' rows: what "Show more options" does when none came ([`show_context_at_once`]).
+    classic: Option<Run>,
     pending: std::collections::HashMap<&'static str, Pending>,
     /// When each pending submenu was first opened while still loading (for [`PENDING_WAIT`]).
     pending_since: std::collections::HashMap<&'static str, Instant>,
@@ -457,26 +459,40 @@ fn host(cx: &App) -> Option<HostState> {
 
 /// Opens `menu` at `pos` (window coordinates), replacing any open menu.
 pub fn show(menu: Menu, pos: Point<Pixels>, window: &mut Window, cx: &mut App) -> Entity<MenuView> {
-    show_ex(menu, pos, None, false, false, None, 0., false, window, cx)
+    show_ex(menu, pos, None, false, false, None, 0., false, None, window, cx)
 }
 
 /// Opens a file-list context menu with Explorer-style icons when its theme is enabled.
 pub fn show_context(menu: Menu, pos: Point<Pixels>, window: &mut Window, cx: &mut App) -> Entity<MenuView> {
     let explorer_context = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
-    show_ex(menu, pos, None, explorer_context, false, None, 0., false, window, cx)
+    show_ex(menu, pos, None, explorer_context, false, None, 0., false, None, window, cx)
 }
 
 /// [`show_context`] with the lazy submenu `hold` held back from the start (see [`MenuView::hold_back`]): taken out before the menu's
 /// window is made, so the window does not open with the row's height and then shrink (issue 368).
 pub fn show_context_holding(menu: Menu, pos: Point<Pixels>, hold: &'static str, window: &mut Window, cx: &mut App) -> Entity<MenuView> {
     let explorer_context = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
-    show_ex(menu, pos, None, explorer_context, false, Some(hold), 0., false, window, cx)
+    show_ex(menu, pos, None, explorer_context, false, Some(hold), 0., false, None, window, cx)
+}
+
+/// [`show_context`] without the wait for Windows' own rows (`SHELL_WAIT`), for a menu that has them under "Show more options": nothing
+/// in the menu itself depends on them, so it opens at once and that submenu fills when they come. The row stays whatever comes: with
+/// nothing from Windows a click on it runs `classic` (Windows' own menu).
+pub fn show_context_at_once(
+    menu: Menu,
+    pos: Point<Pixels>,
+    classic: impl Fn(&mut Window, &mut App) + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<MenuView> {
+    let explorer_context = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
+    show_ex(menu, pos, None, explorer_context, false, None, 0., false, Some(Rc::new(classic)), window, cx)
 }
 
 /// Opens a file-list context menu with the original app icons.
 pub fn show_context_original_icons(menu: Menu, pos: Point<Pixels>, window: &mut Window, cx: &mut App) -> Entity<MenuView> {
     let explorer_context = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
-    show_ex(menu, pos, None, explorer_context, true, None, 0., false, window, cx)
+    show_ex(menu, pos, None, explorer_context, true, None, 0., false, None, window, cx)
 }
 
 /// Desktop menus match the Dock's popups in Automatic mode: glass even when their own window has none, and no glass while the Dock
@@ -485,7 +501,7 @@ pub fn show_context_original_icons(menu: Menu, pos: Point<Pixels>, window: &mut 
 pub fn show_on_desktop(menu: Menu, pos: Point<Pixels>, window: &mut Window, cx: &mut App) -> Entity<MenuView> {
     use crate::dock::look;
     let glass = desktop_glass(crate::settings::glass_available(), look::plain(), look::popup_no_glass());
-    show_ex(menu, pos, Some(glass), false, false, None, 0., false, window, cx)
+    show_ex(menu, pos, Some(glass), false, false, None, 0., false, None, window, cx)
 }
 
 /// Whether the desktop's menus ask for glass. A plain Dock ("Solid background", Performance mode) starts none for its popups, and a
@@ -498,20 +514,20 @@ fn desktop_glass(available: bool, plain: bool, popup_no_glass: bool) -> bool {
 /// A menu of the Alt+Tab switcher: on glass in Automatic mode, even when its own window has no glass.
 #[cfg(windows)]
 pub fn show_on_glass(menu: Menu, pos: Point<Pixels>, window: &mut Window, cx: &mut App) -> Entity<MenuView> {
-    show_ex(menu, pos, Some(crate::settings::glass_available()), false, false, None, 0., false, window, cx)
+    show_ex(menu, pos, Some(crate::settings::glass_available()), false, false, None, 0., false, None, window, cx)
 }
 
 /// [`show_on_glass`] without taking the foreground: while Alt is held, the hooked switcher
 /// never activates, so a focused menu would steal the foreground from whatever is behind it.
 #[cfg(windows)]
 pub fn show_on_glass_passive(menu: Menu, pos: Point<Pixels>, window: &mut Window, cx: &mut App) -> Entity<MenuView> {
-    show_ex(menu, pos, Some(crate::settings::glass_available()), false, false, None, 0., true, window, cx)
+    show_ex(menu, pos, Some(crate::settings::glass_available()), false, false, None, 0., true, None, window, cx)
 }
 
 /// [`show`] at least `width` wide: a menu of long names (Windows Terminal's profiles, "Developer Command Prompt for VS 18") that
 /// the usual width would cut short. Its submenus are as wide.
 pub fn show_wide(menu: Menu, pos: Point<Pixels>, width: f32, window: &mut Window, cx: &mut App) -> Entity<MenuView> {
-    show_ex(menu, pos, None, false, false, None, width, false, window, cx)
+    show_ex(menu, pos, None, false, false, None, width, false, None, window, cx)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -524,6 +540,7 @@ fn show_ex(
     hold: Option<&'static str>,
     min_w: f32,
     passive: bool,
+    classic: Option<Run>,
     window: &mut Window,
     cx: &mut App,
 ) -> Entity<MenuView> {
@@ -546,6 +563,7 @@ fn show_ex(
         open: Vec::new(),
         hl: None,
         first_shell: None,
+        classic,
         pending: Default::default(),
         pending_since: Default::default(),
         held: Default::default(),
@@ -573,7 +591,10 @@ fn show_ex(
         view.update(cx, |m, _| m.root = Rc::new(expand_sides((*m.root).clone())));
     }
 
-    let waiting = has_shell_row(&view.read(cx).root) || view.read(cx).held.contains_key("more");
+    let waiting = {
+        let m = view.read(cx);
+        m.classic.is_none() && (has_shell_row(&m.root) || m.held.contains_key("more"))
+    };
     let state = HostState { main, view: view.clone(), restore, waiting, popup: false, passive, wins: Default::default(), on_dismiss: Default::default() };
     if waiting {
         // A worker's answer can already be in hand while the menu still has only our rows. Creating the window now would
@@ -617,6 +638,16 @@ fn rows_may_join(late_shell: bool, more_held: bool, in_submenu: bool) -> bool {
     late_shell && (more_held || !in_submenu)
 }
 
+/// The row of a submenu that stayed empty, as a row that does `run`: the same name, picture and place.
+fn opens_classic(row: &Item, run: Run) -> Item {
+    let Item::Sub { hint, mnemonic, label, icon, .. } = row else { return row.clone() };
+    let item = Item::action(label.clone(), icon.clone(), move |w, cx| run(w, cx)).mnemonic(*mnemonic);
+    match hint {
+        Some(h) => item.hint(h.clone()),
+        None => item,
+    }
+}
+
 fn has_shell_row(items: &[Item]) -> bool {
     items.iter().any(|item| matches!(item, Item::Sub { items: Sub::Pending { key: "more", .. }, .. }))
 }
@@ -633,7 +664,7 @@ fn present_menu(mut state: HostState, window: &mut Window, cx: &mut App) {
         let wins = state.wins.clone();
         let in_submenu = cx.global::<crate::settings::Settings>().menu.shell_submenu;
         view.update(cx, |m, _| {
-            let late_shell = m.first_shell.take().is_some();
+            let late_shell = m.first_shell.take().is_some() || m.classic.is_some();
             let full_width = rows_may_join(late_shell, m.held.contains_key("more"), in_submenu);
             m.popup = Some(PopupState { anchor, area, display, wins, late_shell, full_width });
         });
@@ -1524,6 +1555,10 @@ impl MenuView {
             self.glides.borrow_mut().clear();
         }
         self.pending.insert(key, p);
+        // (opened with the keyboard while it was loading: the highlight goes to its first row now, as it does in a full one)
+        if self.hl.is_some_and(|(lv, ix)| lv > 0 && ix == usize::MAX) {
+            self.skip_to_selectable(1, cx);
+        }
         // The task runs after this update, so inline_pending and the other rows in the same batch are included.
         if key == "more" && let Some(ready) = self.first_shell.take() {
             let _ = ready.send(());
@@ -1532,7 +1567,16 @@ impl MenuView {
         // (issue 368: "Show more options" with nothing under it)
         if empty {
             let pos = self.root.iter().position(|it| matches!(it, Item::Sub { items: Sub::Pending { key: k, fallback: None }, click: None, .. } if *k == key));
-            if let Some(ix) = pos {
+            if let (Some(ix), Some(run)) = (pos, self.classic.clone().filter(|_| key == "more")) {
+                // This menu is on the screen already: a row taken out now would move the ones under it below the pointer.
+                let mut root: Vec<Item> = self.root.iter().cloned().collect();
+                root[ix] = opens_classic(&root[ix], run);
+                self.root = Rc::new(root);
+                if self.open.first() == Some(&ix) {
+                    self.open.clear();
+                    self.hl = Some((0, ix));
+                }
+            } else if let Some(ix) = pos {
                 let mut root: Vec<Item> = self.root.iter().cloned().collect();
                 root.remove(ix);
                 self.root = Rc::new(without_stray_separators(root));
@@ -2569,6 +2613,21 @@ mod tests {
         }
         assert!(!has_shell_row(&[row]));
         assert!(SHELL_WAIT <= std::time::Duration::from_millis(150));
+    }
+
+    #[test]
+    fn a_submenu_windows_left_empty_becomes_a_row_with_the_same_name_and_letter() {
+        use super::{Sub, liquid, opens_classic};
+        let row = Item::Sub {
+            label: "Show more options".into(), icon: MenuIcon::None, hint: Some("Shift".into()), mnemonic: Some('m'), click: None,
+            items: Sub::Pending { key: "more", fallback: None },
+        };
+        let now = opens_classic(&row, std::rc::Rc::new(|_: &mut gpui::Window, _: &mut gpui::App| {}));
+        assert_eq!(now.mnemonic_char(), Some('m'));
+        assert!(now.selectable());
+        let m = liquid::metrics(false);
+        assert_eq!(now.height(&m), row.height(&m), "the rows under it stay where they are");
+        assert!(matches!(now, Item::Action { label, hint: Some(hint), .. } if label == "Show more options" && hint == "Shift"));
     }
 
     #[test]
