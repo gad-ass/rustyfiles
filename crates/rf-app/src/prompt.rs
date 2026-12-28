@@ -54,7 +54,7 @@ pub struct Choice {
 pub struct SideButton {
     pub icon: IconName,
     pub tip: SharedString,
-    pub run: Rc<dyn Fn(&mut App) -> bool>,
+    pub run: Rc<dyn Fn(&mut Window, &mut App) -> bool>,
 }
 
 /// A row with a check box (a torrent's files to download): its text, a quieter note at its right (a size) and whether it is ticked.
@@ -179,6 +179,21 @@ pub fn show_with_checks(
 /// A dialog whose controls under the message are a view of the caller's ([`Body`]); its buttons read what they need from it.
 pub fn show_form(title: impl Into<SharedString>, message: Option<String>, body: MakeBody, buttons: Vec<Button>, window: &mut Window, cx: &mut App) {
     show_inner(title, message, None, false, false, Vec::new(), Vec::new(), buttons, None, None, Some(body), None, window, cx)
+}
+
+/// `show_form` plus check boxes under the form and a side button (the picture converter's options).
+#[allow(clippy::too_many_arguments)]
+pub fn show_form_with(
+    title: impl Into<SharedString>,
+    message: Option<String>,
+    body: MakeBody,
+    checks: Vec<Check>,
+    buttons: Vec<Button>,
+    side: Option<SideButton>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    show_inner(title, message, None, false, false, Vec::new(), checks, buttons, None, side, Some(body), None, window, cx)
 }
 
 /// Whether a dialog is up. Showing another one would put it away, unanswered.
@@ -644,9 +659,9 @@ impl DialogView {
             .active(|s| s.opacity(0.8))
             .tooltip(move |_, cx| rf_ui::tooltip::text(&tip, cx))
             .child(Icon::new(side.icon).size(icon::MD))
-            .on_click(cx.listener(|this, _, _, cx| {
+            .on_click(cx.listener(|this, _, window, cx| {
                 let Some(run) = this.side.as_ref().map(|s| s.run.clone()) else { return };
-                if !run(cx) {
+                if !run(window, cx) {
                     this.side = None;
                 }
                 cx.notify();

@@ -5,6 +5,7 @@
 //! WHY (the user, 2026-12-10: "add a choose-default to the settings that come with a long hold"). Whoever always wants JPEGs at 80 or
 //! MP3s at 192 kb/s had to open the dialog every time. What is kept is the dialog's row choices by their place (`Vec<usize>`), keyed by
 //! the family and the format: the dialogs already turn those into options, so a plain click turns the kept ones the same way.
+//! The picture dialog has boxes to type in and keeps values instead (`convert_pictures.rs`).
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -45,7 +46,7 @@ pub fn prepare(cx: &App, key: &str, cells: &[&Rc<Cell<usize>>]) -> (crate::promp
     let reset = kept.then(|| crate::prompt::SideButton {
         icon: rf_ui::IconName::RotateCcw,
         tip: crate::t!("Varsayılanı sıfırla").into(),
-        run: Rc::new(move |cx: &mut App| {
+        run: Rc::new(move |_: &mut Window, cx: &mut App| {
             for (c, v) in &first {
                 c.set(*v);
             }

@@ -186,8 +186,10 @@ pub fn picture_own_format<'a>(exts: impl IntoIterator<Item = &'a str>) -> Option
     formats.all(|f| f == Some(first)).then_some(first)
 }
 
-/// How a picture is written.
+/// How a picture is written. It is also kept in the settings, so an option that a record does not name is the usual one: a record
+/// written before an option was added still reads.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct PictureOptions {
     /// 1 to 100, for the formats that are [`PictureFormat::lossy`]. 90 is the usual "looks the same" setting.
     pub quality: u8,
