@@ -279,6 +279,21 @@ fn memory_stays_inside_its_limit_while_the_film_goes_round() {
 }
 
 #[test]
+fn the_frame_a_film_waits_for_is_read_before_the_ones_further_on() {
+    // the reading takes twice as long as the film, so every second frame is left out; and there is room for ten of sixty
+    let s = Pretend::new(1..=60, Duration::from_millis(8), 4);
+    let one = 64 * 64 * 4;
+    let r = s.open(10 * one);
+    r.place(play(1000., true), 0, 0);
+    until("the film runs", || r.memory().0 >= 5 * one);
+    // the film is begun anew where it is, and that may be a frame that was left out
+    for slot in 1..=6 {
+        r.place(play(900., false), slot, 0);
+        until("the frame at the playhead", || !matches!(r.at(slot), Found::Waiting));
+    }
+}
+
+#[test]
 fn a_computer_short_of_memory_keeps_fewer_frames() {
     const MB: u64 = 1 << 20;
     let kept = |free: u64| allowed(512 << 20, Some(free * MB)) >> 20;
