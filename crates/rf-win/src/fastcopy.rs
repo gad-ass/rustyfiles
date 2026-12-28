@@ -1175,6 +1175,17 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: A
 /// After our engine: the shell for the leftovers, verification, and for moves the removal of
 /// what was moved.
 fn finish(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &Arc<Tracker>, out: Outcome) -> anyhow::Result<bool> {
+    // A move between drives has only copied so far: the originals go at the end, below. Whatever ends it before that (Cancel, a drive
+    // that went away) leaves copies, and Undo has to know: taken for moved items, they were moved back onto their own originals, with
+    // a question about each or a "(2)" beside it.
+    if kind == Transfer::Move {
+        let copied: HashSet<&Path> = out.copied.iter().flat_map(|(_, to)| to.ancestors().take_while(|a| *a != dest_dir)).collect();
+        // (a folder with something in it that the shell is about to move is no plain copy)
+        let left = out.failed.iter().map(|(_, to)| to).chain(out.failed_dirs.iter().map(|f| &f.dst));
+        let left: HashSet<&Path> = if out.cancelled { HashSet::new() } else { left.flat_map(|to| to.ancestors()).collect() };
+        let made = out.undo.iter().map(|(_, to)| to).filter(|to| copied.contains(to.as_path()) && !left.contains(to.as_path()));
+        tracker.copies.lock().unwrap().extend(made.cloned());
+    }
     // Kept out by Windows' ransomware protection: said here, before the leftovers go to the shell's engine. That one runs in this
     // program too, so it is refused as well, and its window blames another program for it ("Folder In Use", issue 5494). An empty
     // folder left nothing over at all, and the card said that it was copied. The sources stay as they are.
@@ -1282,6 +1293,9 @@ fn finish(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &Arc<Tr
         dirs.retain(|d| !out.failed_dirs.iter().any(|f| d.starts_with(&f.src)));
         dirs.sort_by_key(|d| d.components().count());
         dirs.dedup();
+        // from here on originals go: what did not check out keeps its own
+        let kept: HashSet<&PathBuf> = out.copied.iter().filter(|(s, _)| bad_set.contains(s)).map(|(_, to)| to).collect();
+        tracker.copies.lock().unwrap().retain(|to| kept.contains(to));
         if !crate::fastdelete::remove_verified_until(&files, &dirs, || tracker.stopped()) {
             if tracker.cancel.load(Ordering::Relaxed) {
                 return Ok(false);
@@ -3389,6 +3403,44 @@ mod tests {
         assert!(absorb_no_shell(Ok(true), 3, &mut left).unwrap());
         assert!(!absorb_no_shell(Err(crate::engine_guard::NoShellEngine { op: crate::engine_guard::Op::Copy }.into()), 3, &mut left).unwrap());
         assert_eq!(left, 3);
+    }
+
+    /// Between drives a move copies first. One that ends before the originals go has made copies, and says so; one that is over has
+    /// not. A folder with a file in it that the shell gets is no plain copy: what the shell moved has no original any more.
+    #[test]
+    fn a_move_that_ends_early_says_what_it_only_copied() {
+        let b = base("fastcopy-move-copies");
+        for (name, cancel, lost) in [("cancelled", true, false), ("over", false, false), ("shell", false, true), ("shell, cancelled", true, true)] {
+            let (src, dst) = (b.join(name).join("from"), b.join(name).join("to"));
+            std::fs::create_dir_all(src.join("Folder/sub")).unwrap();
+            std::fs::create_dir_all(&dst).unwrap();
+            for f in ["one.txt", "Folder/two.txt", "Folder/sub/three.txt"] {
+                std::fs::write(src.join(f), f).unwrap();
+            }
+            let sources = [src.join("one.txt"), src.join("Folder")];
+            let t = Arc::new(tracker());
+            // (as between two drives)
+            let (mut out, _) = execute(Transfer::Move, &sources, &dst, &t, 1, false);
+            if lost {
+                out.failed.push((src.join("Folder/gone.txt"), dst.join("Folder/gone.txt")));
+            }
+            t.cancel.store(cancel, Ordering::Relaxed);
+            let r = crate::engine_guard::with_no_shell(|| finish(Transfer::Move, &sources, &dst, &t, out));
+            let copies = t.copies.lock().unwrap().clone();
+            assert_eq!(t.results.lock().unwrap().len(), 2, "{name}");
+            if cancel {
+                assert!(!r.unwrap());
+                let mut want = HashSet::from([dst.join("one.txt")]);
+                if !lost {
+                    want.insert(dst.join("Folder"));
+                }
+                assert!(copies == want, "{name}: {copies:?}");
+                assert!(src.join("one.txt").exists() && src.join("Folder/sub/three.txt").exists());
+            } else {
+                assert!(copies.is_empty() && !src.join("one.txt").exists(), "{name}: {copies:?}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&b);
     }
 
     #[test]

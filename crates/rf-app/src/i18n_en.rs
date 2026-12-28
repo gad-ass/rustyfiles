@@ -4678,6 +4678,8 @@ pub const EN: &[(&str, &str)] = &[
     ("{drive} bağlı değil. Hiçbir şey değiştirilmedi. Sürücüyü bağlayıp yeniden deneyin.", "{drive} is not connected. Nothing was changed. Connect it and try again."),
     ("{drive} artık başka bir sürücü. Hiçbir şey değiştirilmedi. Önceki sürücüyü takıp yeniden deneyin.", "{drive} is another drive now. Nothing was changed. Connect the one that was there before and try again."),
     ("{drive} yanıt vermiyor. Hiçbir şey değiştirilmedi. Biraz sonra yeniden deneyin.", "{drive} does not answer. Nothing was changed. Try again in a moment."),
+    // Undo of a copy or a move whose item was replaced by something else meanwhile (undo.rs)
+    ("Something else is there now under the same name. It was left alone: {items}", "Something else is there now under the same name. It was left alone: {items}"),
 ];
 
 
