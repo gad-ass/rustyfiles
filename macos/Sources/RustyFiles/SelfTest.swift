@@ -37,6 +37,15 @@ enum SelfTest {
                 && SidebarSectionOrderView.moving(sidebarOrder, from: 1, before: 0).first == .pinned
                 && SidebarSectionOrderView.moving(sidebarOrder, from: 1, before: 2) == sidebarOrder,
               "a sidebar drop can move a section to either end or leave it in place")
+        do {
+            // a user's own tag list without Finder's red: a file tagged red still gets a red dot (issue 7148)
+            let finderRed = NSWorkspace.shared.fileLabels.count > 6 ? NSWorkspace.shared.fileLabels[6] : ""
+            let savedTags = UserDefaults.standard.object(forKey: "tagList")
+            TagStore.all = [TagStore.Tag(name: "selftest-only", color: 2)]
+            check(!finderRed.isEmpty && TagStore.color(of: finderRed) == TagStore.color(6) && TagStore.color(of: "no such tag") == nil,
+                  "a Finder colour tag has its colour even when the user's tag list leaves it out (issue 7148)")
+            UserDefaults.standard.set(savedTags, forKey: "tagList")
+        }
 
         do {
             let fakeLib = root.appendingPathComponent("Library")
@@ -623,6 +632,7 @@ enum SelfTest {
                 let note = b.appendingPathComponent("folder/inner/note.txt")
                 Transfer(.move, [note], into: b).start(window: nil) { made in
                     check(fm.fileExists(atPath: b.appendingPathComponent("note.txt").path) && !fm.fileExists(atPath: note.path), "move puts it in its new place")
+                    check(StatusCenter.shared.cards.first?.amounts.total == String(localized: "1 item"), "a move on one disk counts items, not bytes")
                     um.undo()
                     check(fm.fileExists(atPath: note.path) && !fm.fileExists(atPath: b.appendingPathComponent("note.txt").path), "undo move puts it back")
                     // 6. Trash and back
@@ -736,6 +746,11 @@ enum SelfTest {
                         try? fm.createDirectory(at: c, withIntermediateDirectories: true)
                         let paused = Transfer(.copy, [a.appendingPathComponent("big.bin")], into: c)
                         paused.paused = true
+                        // the folder's one file (5 bytes) is cloned, the next item can't be read
+                        let shut = root.appendingPathComponent("shut.txt")
+                        fm.createFile(atPath: shut.path, contents: Data("shut".utf8), attributes: [.posixPermissions: 0])
+                        Transfer(.copy, [a.appendingPathComponent("folder"), shut], into: c).start(window: nil) { _ in }
+                        let failed = StatusCenter.shared.cards.first
                         paused.start(window: nil) { made in
                             check(made.count == 1 && fm.fileExists(atPath: c.appendingPathComponent("big.bin").path), "a resumed copy finishes")
                             // 11. dragged out of an archive: to another app (a promise) and within the app
@@ -762,11 +777,12 @@ enum SelfTest {
                             ArchiveDrag.current = nil
                             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
                                 check(fm.fileExists(atPath: d.appendingPathComponent("inner/note.txt").path), "a folder dragged out of an archive arrives whole")
-                                unreadable(root) { links(root) { inside(root) { symlinkBadge(root) { dualPaneMove(root) { closedWindowFreed(root) { besideName(root) { replacedPicture(root) { folderAlias(root) { ownFolderIcon(root) { listWheel(root) { hyperSearch(root) { columnsRows(root) { scrollBars(root) { dropOnPicture(root) { dropInGap(root) { showInOpenTab(root) { searchText(root) { foreignDropPromises(root) { finish(root) } } } } } } } } } } } } } } } } } } }
+                                unreadable(root) { links(root) { inside(root) { symlinkBadge(root) { dualPaneMove(root) { closedWindowFreed(root) { besideName(root) { replacedPicture(root) { folderAlias(root) { ownFolderIcon(root) { listWheel(root) { hyperSearch(root) { columnsRows(root) { scrollBars(root) { dropOnPicture(root) { dropInGap(root) { showInOpenTab(root) { searchText(root) { foreignDropPromises(root) { tagDots(root) { finish(root) } } } } } } } } } } } } } } } } } } } }
                             }
                         }
                         DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
                             check(!fm.fileExists(atPath: c.appendingPathComponent("big.bin").path), "a paused copy writes nothing")
+                            check(failed?.done == 5, "a cloned file counts as arrived")
                             paused.paused = false
                         }
                     }
@@ -891,8 +907,130 @@ enum SelfTest {
                 check(fm.fileExists(atPath: mine.path), "Stop deletes nothing when something else is in the new folder")
                 check(!fm.fileExists(atPath: to[2].path), "Stop deletes a half copied folder")
                 check(next.flatMap(text) == "m", "a copy with a speed limit does not overwrite a file that is there by then")
-                done()
+                replacing(root, then: done)
             }
+        }
+    }
+
+    /// 12c. Replace keeps the old item until the new one is whole: after Stop or a failure it is there as it was, with nothing
+    /// to undo. One that ends sends it to the Trash, and undo brings it back.
+    private static func replacing(_ root: URL, then done: @escaping () -> Void) {
+        let fm = FileManager.default, um = FileUndo.shared.manager
+        let from = root.appendingPathComponent("replace/from"), to = root.appendingPathComponent("replace/to")
+        func put(_ path: String, _ text: String) {
+            let u = root.appendingPathComponent("replace/" + path)
+            try? fm.createDirectory(at: u.deletingLastPathComponent(), withIntermediateDirectories: true)
+            fm.createFile(atPath: u.path, contents: Data(text.utf8))
+        }
+        func read(_ dir: URL, _ path: String) -> String? { try? String(contentsOf: dir.appendingPathComponent(path), encoding: .utf8) }
+        func names(_ dir: URL) -> [String] { ((try? fm.contentsOfDirectory(atPath: dir.path)) ?? []).filter { !$0.hasPrefix("._") }.sorted() }
+        func lock(_ u: URL, _ on: Bool) { try? fm.setAttributes([.immutable: on], ofItemAtPath: u.path) }
+        func chmod(_ args: String...) {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/bin/chmod")
+            p.arguments = args
+            try? p.run()
+            p.waitUntilExit()
+        }
+        func replace(_ kind: Transfer.Kind, _ items: [String], into dir: URL, midway: ((Transfer) -> Void)? = nil) async {
+            await replace(kind, items.map(from.appendingPathComponent), into: dir, midway: midway)
+        }
+        func replace(_ kind: Transfer.Kind, _ items: [URL], into dir: URL, midway: ((Transfer) -> Void)? = nil) async {
+            um.removeAllActions()
+            ConflictDialog.answer = .replace
+            let t = Transfer(kind, items, into: dir)
+            t.start(window: nil) { _ in }
+            let card = StatusCenter.shared.cards.first
+            if let midway {
+                try? await Task.sleep(for: .seconds(1.2))
+                midway(t)
+            }
+            for _ in 0..<200 where card?.state == .running { try? await Task.sleep(for: .milliseconds(50)) }
+            ConflictDialog.answer = nil
+        }
+        Task { @MainActor in
+            // stopped halfway (with a speed limit the bytes are written, not cloned)
+            put("from/big.bin", String(repeating: "n", count: 30_000_000))
+            put("to/big.bin", "old")
+            let limit = AppSettings.copyLimit
+            AppSettings.copyLimit = 5
+            await replace(.copy, ["big.bin"], into: to) { t in
+                check(read(to, "big.bin") == "old", "Replace: the old file is there until the new one is whole")
+                t.cancelled = true
+            }
+            AppSettings.copyLimit = limit
+            check(names(to) == ["big.bin"] && read(to, "big.bin") == "old" && !um.canUndo, "Replace, then Stop: the old file is there, and nothing else (\(names(to)))")
+            // the same with a folder out of an archive, whose links are looked at again: those of the old folder are not its to delete
+            let out = ArchiveStore.scratchFolder(), env = out.appendingPathComponent("env"), old = to.appendingPathComponent("env")
+            func isLink(_ u: URL) -> Bool { (try? fm.destinationOfSymbolicLink(atPath: u.path)) != nil }
+            for dir in [env, old] {
+                try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                try? fm.createSymbolicLink(atPath: dir.appendingPathComponent("python").path, withDestinationPath: "/usr/bin/python3")
+            }
+            fm.createFile(atPath: env.appendingPathComponent("big.bin").path, contents: Data(repeating: 7, count: 30_000_000))
+            AppSettings.copyLimit = 5
+            await replace(.copy, [env], into: to) { $0.cancelled = true }
+            AppSettings.copyLimit = limit
+            check(isLink(old.appendingPathComponent("python")) && !um.canUndo, "Replace by a folder out of an archive, then Stop: the old folder keeps its links")
+            await replace(.copy, [env], into: to)
+            check(names(old) == ["big.bin"], "and once replaced, a link that leads out of the folder is gone (\(names(old)))")
+            um.removeAllActions()
+            try? fm.removeItem(at: old)
+            // a locked old item is said before the copy
+            lock(to.appendingPathComponent("big.bin"), true)
+            AppSettings.copyLimit = 5
+            let began = Date()
+            await replace(.copy, ["big.bin"], into: to)
+            AppSettings.copyLimit = limit
+            check(Date().timeIntervalSince(began) < 2 && read(to, "big.bin") == "old", "Replace of a locked file fails before anything is copied")
+            lock(to.appendingPathComponent("big.bin"), false)
+            // a copy that fails, with a locked file copied by then
+            for (path, text) in [("from/A/1", "new"), ("from/A/2", "new"), ("to/A/own", "old")] { put(path, text) }
+            lock(from.appendingPathComponent("A/1"), true)
+            try? fm.setAttributes([.posixPermissions: 0], ofItemAtPath: from.appendingPathComponent("A/2").path)
+            await replace(.copy, ["A"], into: to)
+            check(names(to) == ["A", "big.bin"] && names(to.appendingPathComponent("A")) == ["own"] && !um.canUndo,
+                  "Replace with a folder that can’t be read whole: the old one is there, and nothing else (\(names(to)))")
+            lock(from.appendingPathComponent("A/1"), false)
+            // a move on one disk that can't be made
+            put("from/l.txt", "new")
+            put("to/l.txt", "old")
+            lock(from.appendingPathComponent("l.txt"), true)
+            await replace(.move, ["l.txt"], into: to)
+            check(read(to, "l.txt") == "old" && read(from, "l.txt") == "new" && !um.canUndo, "Replace by a move that fails: the old file is back")
+            // a locked file, and a folder that may not be renamed (as Documents)
+            put("from/kept/in.txt", "new")
+            put("to/kept/in.txt", "old")
+            chmod("+a", "group:everyone deny delete", from.appendingPathComponent("kept").path)
+            await replace(.copy, ["l.txt", "kept"], into: to)
+            let locked = (try? fm.attributesOfItem(atPath: to.appendingPathComponent("l.txt").path))?[.immutable] as? Bool
+            check(read(to, "l.txt") == "new" && locked == true && read(to, "kept/in.txt") == "new", "Replace by a locked file, and by a folder that may not be renamed")
+            check((try? fm.moveItem(at: to.appendingPathComponent("kept"), to: to.appendingPathComponent("renamed"))) == nil, "and the rule on the folder came along")
+            for dir in [from, to] {
+                lock(dir.appendingPathComponent("l.txt"), false)
+                chmod("-N", dir.appendingPathComponent("kept").path)
+            }
+            um.undo()
+            check(read(to, "l.txt") == "old" && read(to, "kept/in.txt") == "old", "undo brings back what was replaced")
+            um.redo()
+            check(read(to, "l.txt") == "new" && read(to, "kept/in.txt") == "new", "and redo replaces it again")
+            um.removeAllActions()
+            // onto another disk, by a move (exFAT keeps extended attributes in files of their own)
+            let image = root.appendingPathComponent("replace.dmg"), volume = root.appendingPathComponent("replaceVolume")
+            guard hdiutil(["create", "-size", "8m", "-fs", "ExFAT", "-volname", "RFREPL", image.path]),
+                  hdiutil(["attach", "-nobrowse", "-mountpoint", volume.path, image.path]) else {
+                check(false, "a test disk image mounts")
+                return done()
+            }
+            fm.createFile(atPath: volume.appendingPathComponent("l.txt").path, contents: Data("old".utf8))
+            await replace(.move, ["l.txt"], into: volume)
+            check(read(volume, "l.txt") == "new" && names(from) == ["A", "big.bin", "kept"] && !names(volume).contains { $0.hasSuffix(".part") },
+                  "Replace by a move to another disk (\(names(volume)))")
+            um.undo()
+            check(read(volume, "l.txt") == "old" && read(from, "l.txt") == "new", "and undo takes both back")
+            um.removeAllActions()
+            _ = hdiutil(["detach", "-force", volume.path])
+            done()
         }
     }
 
@@ -927,9 +1065,15 @@ enum SelfTest {
             var back: [URL] = []
             Transfer(.copy, [volume.appendingPathComponent("links")], into: root).start(window: nil) { back = $0 }
             if let was { d.set(was, forKey: "verifyCopies") } else { d.removeObject(forKey: "verifyCopies") }
+            // (more than the image holds: copyfile deletes the file it could not finish)
+            let huge = root.appendingPathComponent("huge.bin")
+            try? Data(repeating: 7, count: 25_000_000).write(to: huge)
+            Transfer(.copy, [huge], into: volume).start(window: nil) { _ in }
+            let full = StatusCenter.shared.cards.first
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
                 check(back.count == 1 && fm.fileExists(atPath: src.appendingPathComponent("f.txt").path),
                       "a checked copy of a folder holding a link to nothing goes through")
+                check(full?.state != .running && full?.done == 0, "a file that did not fit has not arrived")
                 _ = hdiutil(["detach", volume.path])
                 done()
             }
@@ -1194,6 +1338,43 @@ enum SelfTest {
         }
     }
 
+    /// tags show as dots beside the name while the Tags column is off, at once when given from the
+    /// menu (issue 7148)
+    private static func tagDots(_ root: URL, then done: @escaping () -> Void) {
+        let dir = root.appendingPathComponent("tag-dots")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let files = ["a.txt", "b.txt"].map { dir.appendingPathComponent($0) }
+        for f in files { FileManager.default.createFile(atPath: f.path, contents: Data("a".utf8)) }
+        let tags = TagStore.all.filter { TagStore.color($0.color) != nil }.prefix(2).map(\.name)
+        try? (files[0] as NSURL).setResourceValue(tags, forKey: .tagNamesKey)
+        let d = UserDefaults.standard, keys = ["viewMode", "columns"], was = keys.map { d.object(forKey: $0) }
+        AppSettings.setShowsColumn(.tags, false)
+        let wc = AppDelegate.shared.openWindow(at: dir)
+        wc.list.setViewMode(.details)
+        // (by name: the window does not always list the two files in this order)
+        @MainActor func dots(_ name: String) -> Int? {
+            guard let row = wc.list.folder?.rowOf(name: name) else { return nil }
+            return (wc.list.table.view(atColumn: 0, row: Int(row), makeIfNecessary: true) as? NameCellView)?.tagDots.count
+        }
+        func later(_ then: @escaping @MainActor () -> Void) { DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { MainActor.assumeIsolated(then) } }
+        later {
+            check(tags.count == 2 && dots("a.txt") == 2 && dots("b.txt") == 0, "a file's two tags are two dots beside its name (got \(String(describing: dots("a.txt"))))")
+            let b = MenuBuilder()
+            MenuActions.tagsMenu([files[1]], b)
+            if let i = b.menu.items.firstIndex(where: { $0.title == tags.first }) { b.menu.performActionForItem(at: i) }
+            later {
+                check(dots("b.txt") == 1 && dots("a.txt") == 2, "a tag given from the menu shows at once (got \(String(describing: dots("b.txt"))))")
+                AppSettings.setShowsColumn(.tags, true)
+                later {
+                    check(dots("a.txt") == 0, "with the Tags column on the names carry no dots")
+                    for (k, v) in zip(keys, was) { d.set(v, forKey: k) }
+                    wc.close()
+                    done()
+                }
+            }
+        }
+    }
+
     /// 18. a picture replaced in place (Finder's Replace) shows its new thumbnail in Tiles
     /// without leaving the folder (issue 1976): the cache was keyed by path alone.
     private static func replacedPicture(_ root: URL, then done: @escaping () -> Void) {
@@ -1300,6 +1481,10 @@ enum SelfTest {
         let set = NSWorkspace.shared.setIcon(picture, forFile: custom, options: [])
         check(set && ItemDisplay.hasOwnIcon(custom) && !ItemDisplay.hasOwnIcon(plain),
               "a folder's own Finder icon is seen, a plain folder has none")
+        let developer = fm.homeDirectoryForCurrentUser.appendingPathComponent("Developer")
+        check(ItemDisplay.hasOwnIcon(developer.path) && !ItemDisplay.hasOwnIcon(dir.appendingPathComponent("Developer").path)
+                && SidebarView.placeIcon(developer) == "place-developer",
+              "the home folder's Developer shows its system icon, a Developer elsewhere the plain one (issue 7164)")
         if let f = try? Folder.open(path: dir.path, column: .name, ascending: true, foldersFirst: true, showHidden: false),
            let ci = f.rowOf(name: "custom").flatMap({ f.item(row: $0) }), let pi = f.rowOf(name: "plain").flatMap({ f.item(row: $0) }) {
             let display = ItemDisplay()
