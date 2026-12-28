@@ -1,0 +1,62 @@
+name: Fork program
+
+# Only on this fork's ci/p-* branches: one unsigned test program, built from the commit just below the one that adds this file.
+# Nothing is released, signed or tagged; the program can be downloaded for three days.
+on:
+  push:
+    branches: ["ci/p-**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  program:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Step back to the commit under test
+        # the program shows its own commit, so it is built from that commit and not from the one with this file
+        shell: bash
+        run: |
+          git checkout --detach HEAD^
+          git log -1 --format='%H %s'
+      - name: Rust
+        # the "stable" branch of the action, pinned to its commit; the version is the one the comparison programs are built with
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          toolchain: 1.100.1
+      - name: Program
+        shell: bash
+        run: cargo build --locked --profile fast -p rf-app --bin rustyfiles
+      - name: Dialog DLL
+        if: contains(github.event.head_commit.message, 'with the dialog DLL')
+        shell: bash
+        run: cargo build --locked --profile fast -p rf-dialog
+      - name: Collect
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir out
+          cp target/fast/rustyfiles.exe out/
+          if [ -f target/fast/rustyfiles_dialog.dll ]; then cp target/fast/rustyfiles_dialog.dll out/; fi
+          cd out
+          sha256sum -- *.exe $(ls -- *.dll 2>/dev/null || true) > sha256.txt
+          { git -C .. rev-parse HEAD; rustc -V; } > built-from.txt
+          cat built-from.txt sha256.txt | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: program
+          path: out
+          retention-days: 3
+          if-no-files-found: error
