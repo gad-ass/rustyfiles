@@ -979,6 +979,8 @@ pub struct MenuPrefs {
     pub refresh: bool,
     /// Show the "Show hidden items" item in the context menu.
     pub show_hidden: bool,
+    /// Show "Layout" in the empty space's menu (issue 1465); the toolbar's layout button stays.
+    pub layout: bool,
     /// Show "Sort" in the empty space's menu (issue 5203); the toolbar's sort button and the column headers stay.
     pub sort: bool,
     /// Show "Group by" there.
@@ -1025,6 +1027,7 @@ impl Default for MenuPrefs {
             properties: true,
             refresh: true,
             show_hidden: true,
+            layout: true,
             sort: true,
             group_by: true,
             disk_usage: true,
@@ -2056,6 +2059,9 @@ pub struct Settings {
     /// searches"): the folder is filtered live by the letters and Enter searches its subfolders too, as the search box always does.
     /// Wins over `type_to_filter`; Settings shows the typing modes as one choice.
     pub type_to_search: bool,
+    /// Typing in a folder's list opens HyperSearch with the letters (discussion 1224: as Listary does in Explorer). Wins over the two
+    /// above; needs `quick_search`.
+    pub type_to_hypersearch: bool,
     /// Ctrl+double-click on a folder opens it in a new tab, as a middle click does (discussion 3256). Off by default: Ctrl+double-
     /// click keeps doing what it did, as in Explorer, until someone turns this on.
     pub ctrl_double_new_tab: bool,
@@ -2331,6 +2337,9 @@ pub struct Settings {
     pub quick_search_bookmarks: bool,
     /// Maximum file and folder matches shown in HyperSearch (issue 1847).
     pub quick_search_file_limit: usize,
+    /// HyperSearch fills the rows its matching leaves empty with names that are nearly what was typed: a typo, letters left out
+    /// (`rf_core::loose`, discussions 2974 and 3172). Off by default.
+    pub quick_search_typos: bool,
     /// With nothing typed, HyperSearch lists what was opened lately; off: it shows nothing until something is typed (issue 41:
     /// "Add an option to show/hide recent searches").
     pub quick_search_recent: bool,
@@ -2380,6 +2389,8 @@ pub struct Settings {
     pub dock_maximized_backdrop: DockMaximizedBackdrop,
     /// Keep the chosen backdrop bar active even without a maximised window (still hidden in full screen and while tucked; issue 984).
     pub dock_backdrop_always: bool,
+    /// The look the one bar had when it was last turned off, so that turning it on again gives it back (`Off`: none yet, the merged glass).
+    pub dock_bar_before: DockMaximizedBackdrop,
     /// The three islands are drawn as one Dock: one continuous glass pill behind them while each island keeps its own settings,
     /// contents and behaviour (Settings › Dock › Dock style, "Tek ada"; issues 1864, 3385).
     pub dock_unified: bool,
@@ -3307,6 +3318,7 @@ impl Default for Settings {
             type_to_filter: false,
             filter_arrow_navigation: false,
             type_to_search: false,
+            type_to_hypersearch: false,
             ctrl_double_new_tab: false,
             ctrl_double_other_pane: false,
             double_click_up: true,
@@ -3414,6 +3426,7 @@ impl Default for Settings {
             web_search: WebSearch::Google,
             quick_search_bookmarks: true,
             quick_search_file_limit: crate::DEFAULT_FILE_RESULT_LIMIT,
+            quick_search_typos: false,
             quick_search_recent: true,
             quick_search_preview_keys: String::new(),
             quick_search_commands: false,
@@ -3432,6 +3445,7 @@ impl Default for Settings {
             dock_reserve: true,
             dock_maximized_backdrop: DockMaximizedBackdrop::Off,
             dock_backdrop_always: false,
+            dock_bar_before: DockMaximizedBackdrop::Off,
             dock_unified: false,
             dock_backdrop_hide_maximized: false,
             dock_bar_app_theme: false,
@@ -4355,12 +4369,27 @@ impl Settings {
         self.windows_preview_icons.unwrap_or(self.windows_placeholder_icons)
     }
 
-    /// Toggles `dock_backdrop_always`; turning it on while `dock_maximized_backdrop` is `Off` automatically selects `MergeBar`
+    /// Toggles `dock_backdrop_always`; turning it on while `dock_maximized_backdrop` is `Off` automatically selects a look
     /// in the same write so the full-width bar activates immediately (issue 984).
     pub fn set_dock_backdrop_always(&mut self, on: bool) {
         self.dock_backdrop_always = on;
-        if on && !self.dock_maximized_backdrop.is_on() {
-            self.dock_maximized_backdrop = DockMaximizedBackdrop::MergeBar;
+        if on {
+            self.need_dock_bar();
+        }
+    }
+
+    /// The one bar needs a look: with none it gets the one it had before, or the merged glass.
+    pub fn need_dock_bar(&mut self) {
+        if !self.dock_maximized_backdrop.is_on() {
+            self.dock_maximized_backdrop = if self.dock_bar_before.is_on() { self.dock_bar_before } else { DockMaximizedBackdrop::MergeBar };
+        }
+    }
+
+    /// No bar any more, always or while a window is maximised. Its look is kept for the next time.
+    pub fn drop_dock_bar(&mut self) {
+        self.dock_backdrop_always = false;
+        if self.dock_maximized_backdrop.is_on() {
+            self.dock_bar_before = std::mem::replace(&mut self.dock_maximized_backdrop, DockMaximizedBackdrop::Off);
         }
     }
 

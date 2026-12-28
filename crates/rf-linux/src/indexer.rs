@@ -107,6 +107,11 @@ pub fn search_ranked(query: &str, under: &Path, hidden: bool, max: usize, rank: 
         .map(|(score, path, _)| (score, path)).collect())
 }
 
+/// Baloo answers for whole words only, so there is no list of names here to compare with one that is nearly right.
+pub fn search_every_name(_under: &Path, _hidden: bool, _max: usize, _rank: Rank<'_>) -> Option<Vec<(i32, PathBuf)>> {
+    None
+}
+
 pub fn search_ranked_entries(pattern: &str, under: &Path, hidden: bool, dirs_only: bool, max: usize, rank: Rank<'_>) -> Option<Vec<(i32, PathBuf, bool)>> {
     let glob = pattern.contains(['*', '?']).then(|| crate::search::name_matcher(pattern));
     let mut hits: Vec<_> = candidates(pattern, under, hidden, max)?.into_iter().filter_map(|path| {

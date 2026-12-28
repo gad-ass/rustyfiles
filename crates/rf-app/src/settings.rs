@@ -35,7 +35,7 @@ impl SettingsExt for Settings {
         crate::i18n::set(self.language);
         crate::i18n::set_layout(self.layout_direction, self.language);
         crate::aliases::set(self.folder_aliases.clone());
-        crate::quick_search::set_file_search_options(self.show_hidden, self.quick_search_file_limit());
+        crate::quick_search::set_file_search_options(self.show_hidden, self.quick_search_file_limit(), self.quick_search_typos);
         rf_win::openrules::set(self.open_rules.clone());
         rf_win::openrules::set_open_alone(self.open_packaged_alone);
         rf_win::shell::set_terminal(&self.terminal_path, &self.terminal_profile, argument_list(&self.terminal_arguments));
@@ -1027,7 +1027,7 @@ show_hidden = true").unwrap();
         assert!(prefs.show_hidden, "Show hidden items should be visible by default");
         // issue 5203: a settings file from before these switches shows the rows as it did
         let old: MenuPrefs = toml::from_str("refresh = false").unwrap();
-        assert!(!old.refresh && old.sort && old.group_by && old.disk_usage && old.copy_name);
+        assert!(!old.refresh && old.layout && old.sort && old.group_by && old.disk_usage && old.copy_name);
         assert!(!prefs.open_in_background_tab, "Open in new tab in background is off by default: \"Open in new tab\" stays a side button");
     }
 

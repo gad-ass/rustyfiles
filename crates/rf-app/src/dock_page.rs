@@ -2105,21 +2105,12 @@ fn style_of(s: &Settings) -> u8 {
 
 fn set_style(s: &mut Settings, v: u8) {
     s.dock_unified = v == 3;
-    if v == 3 {
-        s.set_dock_backdrop_always(false);
-        s.dock_maximized_backdrop = DockMaximizedBackdrop::Off;
-        return;
-    }
     match v {
-        0 => {
-            s.set_dock_backdrop_always(false);
-            s.dock_maximized_backdrop = DockMaximizedBackdrop::Off;
-        }
+        // (the look of the bar is only put aside: people who tried the islands for a moment found the merged glass in its place)
+        0 | 3 => s.drop_dock_bar(),
         1 => {
             s.set_dock_backdrop_always(false);
-            if !s.dock_maximized_backdrop.is_on() {
-                s.dock_maximized_backdrop = DockMaximizedBackdrop::MergeBar;
-            }
+            s.need_dock_bar();
             needs_for_one_bar(s);
         }
         _ => {
@@ -2324,7 +2315,7 @@ fn live_control(p: &Palette, s: &Settings, e: &Entry) -> AnyElement {
                 get(s),
                 maximized_backdrop_choices(),
                 move |v| !v.allowed_when_always(always),
-                Settings::set_dock_maximized_backdrop,
+                |s, v| if v.is_on() { s.set_dock_maximized_backdrop(v) } else if !s.dock_backdrop_always { s.drop_dock_bar() },
             )
         }
         Control::Pick(get, set, choices) => {
@@ -2611,6 +2602,7 @@ mod tests {
                 // (`shell_submenu` is the context menu's "Show more options" switch, nothing to do with the shell host)
                 // (the desktop's own value is the Desktop page's hero: `desktop_page.rs`)
                 // (`dock_one_switch` is the marker that the one switch's migration ran: written by the program, never shown: `settings.rs`)
+                // (`dock_bar_before` is the one bar's look put aside while there is no bar: written with the style, never shown: `Settings::drop_dock_bar`)
                 // (`dock_hide_places` is the legacy combined switch migrated into `dock_hide_recycle_bin` and `dock_hide_downloads` on load: `settings.rs`)
                 // (`dock_weather_location` is on this page too, drawn by a card of its own right after the weather city's row: `dock/weather_card.rs`,
                 // added by `page` above; it shows Windows' own permission, which an entry cannot)
@@ -2625,7 +2617,7 @@ mod tests {
                     assert!(uses_field(include_str!("settings_view.rs"), name));
                     return None;
                 }
-                let ours = (name.starts_with("dock_") || name.starts_with("shell_")) && name != "shell_submenu" && name != Part::Desktop.field() && !own_cards.contains(&name) && name != "dock_one_switch" && name != "dock_hide_places";
+                let ours = (name.starts_with("dock_") || name.starts_with("shell_")) && name != "shell_submenu" && name != Part::Desktop.field() && !own_cards.contains(&name) && name != "dock_one_switch" && name != "dock_bar_before" && name != "dock_hide_places";
                 (ours && rest.contains(':') && !rest.contains('(')).then(|| name.to_string())
             })
             .collect()
@@ -3042,7 +3034,7 @@ mod tests {
     }
 
     /// The fields the Dock's style may write besides its own (see `style_of`, `needs_for_one_bar`).
-    const STYLE_WRITES: [&str; 5] = ["dock_backdrop_always", "dock_maximized_backdrop", "dock_unified", "dock_reserve", "dock_autohide"];
+    const STYLE_WRITES: [&str; 6] = ["dock_backdrop_always", "dock_maximized_backdrop", "dock_bar_before", "dock_unified", "dock_reserve", "dock_autohide"];
 
     /// Design 5.2 #11 for the Modified bar and the row's reset (step M9): a changed setting marks its own row and no other, and the
     /// row's "Reset to default" puts that field back and leaves every other row's field as it was.
@@ -3298,5 +3290,30 @@ mod tests {
         let off = Settings { dock_enabled: false, ..Default::default() };
         let off_extras = 2 + crate::dock::weather_card::cards(&p, &off).len() + 3 + 1;
         assert_eq!(page(&p, &off, None, None, None).len(), 1 + sections + all.len() + off_extras);
+    }
+
+    /// The bar's look was lost by a look at the islands: Blurred, then "Three islands", then one bar again gave the merged glass.
+    #[test]
+    fn one_bar_comes_back_with_the_look_it_had() {
+        use crate::settings::DockMaximizedBackdrop::{Blur, MergeBar, Off, Solid};
+        for look in [MergeBar, Blur, Solid] {
+            for bar in [1u8, 2] {
+                for between in [0u8, 3] {
+                    let mut s = Settings { dock_maximized_backdrop: look, dock_backdrop_always: bar == 2, ..Default::default() };
+                    super::set_style(&mut s, between);
+                    assert_eq!((super::style_of(&s), s.dock_maximized_backdrop), (between, Off), "no bar while the islands stand");
+                    // (and once more, from islands to islands: nothing is put aside over it)
+                    super::set_style(&mut s, 3 - between);
+                    for back in [1u8, 2] {
+                        let mut s = s.clone();
+                        super::set_style(&mut s, back);
+                        assert_eq!((super::style_of(&s), s.dock_maximized_backdrop), (back, look));
+                    }
+                }
+            }
+        }
+        let mut s = Settings::default();
+        super::set_style(&mut s, 2);
+        assert_eq!(s.dock_maximized_backdrop, MergeBar, "the first bar is the merged glass");
     }
 }

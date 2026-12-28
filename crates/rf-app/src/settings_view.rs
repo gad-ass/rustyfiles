@@ -1010,6 +1010,8 @@ pub(crate) fn entered(cx: &mut App) {
     ui(cx).shortcut_box = None;
     // (Back in Settings goes through the pages of this visit, then out of it)
     ui(cx).trail.clear();
+    // (an add-on installed on the last visit stands with the installed ones now)
+    crate::addons_page::start_addon_order(cx);
 }
 
 /// The address `--settings=` takes for a sub-page: its page's in the new layout (design 4.13), else its old pair.
@@ -1482,6 +1484,18 @@ pub(crate) fn shell(p: &Palette) -> Div {
 pub(crate) fn card(p: &Palette, icon: L, title: &str, desc: Option<&str>, control: AnyElement) -> AnyElement {
     shell(p)
         .child(card_body(p, icon, title.to_string().into(), desc.map(|d| d.to_string().into()), Some(control)))
+        .into_any_element()
+}
+
+/// A [`card`] whose text is steps to follow: all of it stands under the row, none of it behind "More" (Discord 2026-12-28: someone
+/// pressed the browser's button and never saw what to do next). A line break begins a new line.
+pub(crate) fn steps_card(p: &Palette, icon: L, title: &str, steps: &str, control: AnyElement) -> AnyElement {
+    note_setting(title, Some(steps));
+    let title = SharedString::from(title.to_string());
+    let lines = steps.lines().map(|l| div().whitespace_normal().child(l.to_string()));
+    shell(p)
+        .child(card_body_linked(p, icon, title.clone(), title, Vec::new(), false, None, Some(control)))
+        .child(v_flex().px(space::LG).pb(space::MD).gap(space::XXS).text_sm().text_color(p.text_secondary).children(lines))
         .into_any_element()
 }
 
@@ -2797,6 +2811,13 @@ fn quick_search_cards(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement
         ),
         card(
             p,
+            L::TextCursorInput,
+            t!("Yanlış ya da eksik yazılan adları da bul"),
+            Some(t!("“projrep” project-report.md dosyasını, “hanbook” handbook.pdf dosyasını bulur. Başlat menüsündeki aramada da geçerlidir. Yazılanı aynen içeren adlar her zaman üstte kalır; benzer adlar yalnızca boş kalan satırlara gelir.")),
+            sw("qs-typos", p, s.quick_search_typos, |s, v| s.quick_search_typos = v),
+        ),
+        card(
+            p,
             L::Globe,
             t!("Web araması"),
             None,
@@ -3674,6 +3695,7 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 (t!("Özellikler"), m.properties, |s, v| s.menu.properties = v),
                 (t!("Yenile"), m.refresh, |s, v| s.menu.refresh = v),
                 (t!("Gizli öğeleri göster"), m.show_hidden, |s, v| s.menu.show_hidden = v),
+                (t!("Sayfa düzeni"), m.layout, |s, v| s.menu.layout = v),
                 (t!("Sırala"), m.sort, |s, v| s.menu.sort = v),
                 (t!("Gruplandır"), m.group_by, |s, v| s.menu.group_by = v),
                 (t!("Disk kullanımını göster"), m.disk_usage, |s, v| s.menu.disk_usage = v),
@@ -6969,11 +6991,13 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     ));
     v.push(section(p, t!("Klasörde yazmak")));
     // what typing in a folder's list does: select (Explorer), filter (issue 106), or the search box (Discord, 2026-11-30)
-    let typing = |s: &Settings| if s.type_to_search { 2 } else if s.type_to_filter && s.filter_arrow_navigation { 3 } else if s.type_to_filter { 1 } else { 0 };
+    // or HyperSearch (discussion 1224), offered while HyperSearch is on
+    let typing = |s: &Settings| if s.type_to_hypersearch && s.quick_search { 4 } else if s.type_to_search { 2 } else if s.type_to_filter && s.filter_arrow_navigation { 3 } else if s.type_to_filter { 1 } else { 0 };
     let typing_label = |n: u8| match n {
         1 => t!("Klasörü süzer"),
         2 => t!("Arama kutusuna yazar"),
         3 => t!("Süzer, oklar sonuçlarda gezer"),
+        4 => t!("QuickSearch'ü açar"),
         _ => t!("Adına atlar"),
     };
     let now = typing(s);
@@ -6984,13 +7008,16 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         Some(t!("Arama kutusunda yazılanlar bu klasörü süzer, Enter alt klasörlerde de arar.")),
         crate::select_box::select_box("type-action", p, typing_label(now), move |cx| {
             let now = typing(cx.global::<Settings>());
-            [0u8, 1, 3, 2]
+            let hyper = cx.global::<Settings>().quick_search;
+            [0u8, 1, 3, 2, 4]
                 .into_iter()
+                .filter(|n| *n != 4 || hyper)
                 .map(|n| {
                     Choice::new(typing_label(n), n == now, move |_, cx| {
                         settings::update(cx, move |s| {
                             s.type_to_filter = n == 1 || n == 3;
                             s.type_to_search = n == 2;
+                            s.type_to_hypersearch = n == 4;
                             s.filter_arrow_navigation = n == 3;
                         })
                     })
@@ -10154,7 +10181,7 @@ fn pick_into(window: &mut Window, cx: &mut App, title: &str, target: PickTarget)
     let origin = window.window_handle();
     let title = title.to_string();
     let (tx, rx) = futures::channel::oneshot::channel::<Option<std::path::PathBuf>>();
-    let images = [(t!("Resimler"), "*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.gif")];
+    let images = [(t!("Resimler"), crate::background_picture::FILTER)];
     let exe = [(t!("Programlar"), "*.exe;*.cmd;*.bat")];
     let toml = [(t!("Ayar dosyası"), "*.toml")];
     // (an import takes both kinds; an export offers the one with the themes when there are themes: issue 4434)
@@ -10205,8 +10232,19 @@ fn pick_into(window: &mut Window, cx: &mut App, title: &str, target: PickTarget)
         } else {
             None
         };
+        // (a JPEG XL picture needs Windows' codec: without it the picture there was stays and the reason is said, issue 6868)
+        if kind == 0 {
+            let chosen = path.clone();
+            if let Err(e) = cx.background_spawn(async move { crate::background_picture::check(&chosen) }).await {
+                let _ = cx.update(|cx| notice_on(origin, t!("Arka plan resmi"), crate::background_picture::why(e).into(), cx));
+                return;
+            }
+        }
         let _ = cx.update(|cx| match kind {
-            0 => settings::update(cx, |s| s.background_image = Some(path)),
+            0 => {
+                crate::background_picture::forget(&path, cx);
+                settings::update(cx, |s| s.background_image = Some(path))
+            }
             1 => settings::update(cx, |s| s.ide_path = path.display().to_string()),
             4 => settings::update(cx, |s| s.choose_terminal(path.display().to_string())),
             5 => settings::update(cx, |s| s.text_editor_path = path.display().to_string()),

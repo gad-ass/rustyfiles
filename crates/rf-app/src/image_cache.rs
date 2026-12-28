@@ -1044,10 +1044,17 @@ impl ImageCache {
                 }
             }
         }
-        crate::themes::folder_icon_file(empty)
+        let icon = crate::themes::folder_icon_file(empty)?;
+        // The theme's folder stands in for Windows' plain one only: a folder given an icon of its own (desktop.ini) keeps it, as
+        // with an icon pack (issue 7304).
+        if self.folder_check_async(dir.join(&*e.name), e.modified_ms, e.attrs, cx) {
+            return None;
+        }
+        Some(icon)
     }
 
-    fn theme_icon(&mut self, file: std::path::PathBuf, px: u32, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
+    /// The theme folder's picture `file` at `px` pixels, decoded on a worker (`None` until it has come, or when it cannot be read).
+    pub fn theme_icon(&mut self, file: std::path::PathBuf, px: u32, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
         let key = key_of(&[&"theme", &file, &px]);
         match self.map.get(&key) {
             Some(Slot::Ready(im)) => return Some(im.clone()),

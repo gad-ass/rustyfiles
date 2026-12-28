@@ -598,6 +598,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("item_hover_details", Some(FilesBehaviour), Top),
     p("type_to_filter", Some(FilesBehaviour), Top),
     p("type_to_search", Some(FilesBehaviour), Top),
+    p("type_to_hypersearch", Some(FilesBehaviour), Top),
     p("filter_arrow_navigation", Some(FilesBehaviour), Top),
     p("select_on_hover", Some(FilesBehaviour), Top),
     p("row_selection_box", Some(FilesBehaviour), Top),
@@ -743,6 +744,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("quick_search_win_key", Some(HyperSearch), Child),
     p("quick_search_keys", Some(HyperSearch), Top),
     p("quick_search_file_limit", Some(HyperSearch), Top),
+    p("quick_search_typos", Some(HyperSearch), Top),
     p("web_search", Some(HyperSearch), Top),
     p("quick_search_bookmarks", Some(HyperSearch), Top),
     p("quick_search_recent", Some(HyperSearch), Top),
@@ -879,6 +881,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("sidebar_devices_split", None, Bookkeeping),
     p("whats_new_seen", None, Bookkeeping),
     p("dock_one_switch", None, Bookkeeping),
+    p("dock_bar_before", None, Bookkeeping),
     p("parts_unnamed_in_old_file", None, Bookkeeping),
     p("window", None, Bookkeeping),
     p("window_display", None, Bookkeeping),
@@ -1453,6 +1456,7 @@ pub(crate) const LABELS: &[(&str, &str, Shown)] = &[
     ("this_pc_opens_home", "Bu bilgisayar yerine Ana Sayfayı aç", Shown::Switch),
     ("type_to_filter", "Klasörde yazınca", Shown::Name),
     ("type_to_search", "Klasörde yazınca", Shown::Name),
+    ("type_to_hypersearch", "Klasörde yazınca", Shown::Name),
     ("confirm_delete", "Silmeden önce sor", Shown::Name),
     ("delete_to_bin", "Silinenleri Geri Dönüşüm Kutusu'na taşı", Shown::Switch),
     ("fast_recycle", "Hızlı Geri Dönüşüm Kutusu", Shown::Switch),
@@ -1587,6 +1591,7 @@ pub(crate) const LABELS: &[(&str, &str, Shown)] = &[
     ("sidebar_in_new_tab", "Kenar çubuğundakileri yeni sekmede aç", Shown::Switch),
     ("search_as_you_type", "Yazarken alt klasörlerde de ara", Shown::Switch),
     ("quick_search_win_key", "Windows tuşu HyperSearch'ü açsın", Shown::Switch),
+    ("quick_search_typos", "Yanlış ya da eksik yazılan adları da bul", Shown::Switch),
 ];
 
 /// The most lines the page reset's dialog names; the rest are counted.

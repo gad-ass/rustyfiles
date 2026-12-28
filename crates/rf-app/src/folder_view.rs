@@ -1064,6 +1064,8 @@ pub enum FolderEvent {
     StartFilter(String),
     /// Typing in the list with "Typing in a folder" set to the search box: the first letters, for the box.
     StartSearch(String),
+    /// Letters typed in the list that go to QuickSearch (HyperSearch in this folder).
+    StartHyperSearch(String),
     /// The folder was read again and the sizes measured in it forgotten: the preview pane keeps one of its own.
     Refreshed,
 }
@@ -2033,6 +2035,37 @@ mod visible_selection_tests {
     }
 }
 
+#[cfg(test)]
+mod kept_selection_tests {
+    use super::KeptSelection;
+    use rf_core::{Entry, EntryKind};
+    use std::collections::HashSet;
+
+    #[test]
+    fn what_was_selected_before_a_search_comes_back_by_name() {
+        let list = |names: &[&str]| names.iter().map(|n| Entry::new(n, EntryKind::File, 0, 0, 0, 0)).collect::<Vec<_>>();
+        let kept = |names: &[&str], at: Option<&str>| KeptSelection { names: names.iter().map(|n| (*n).into()).collect(), cursor: at.map(Into::into), anchor: at.map(Into::into), waiting: None };
+        let entries = list(&["apple.txt", "b.txt", "c.txt", "d.txt"]);
+        // several, nothing at all, and only the keyboard on an item
+        assert_eq!(kept(&["b.txt", "d.txt"], Some("d.txt")).places(&entries, &[3, 2, 1, 0]), (HashSet::from([1, 3]), Some(0), Some(0)));
+        assert_eq!(kept(&[], None).places(&entries, &[0, 1, 2, 3]), (HashSet::new(), None, None));
+        assert_eq!(kept(&[], Some("c.txt")).places(&entries, &[0, 1, 2, 3]), (HashSet::new(), Some(2), Some(2)));
+        // the listing is another one by now: a new file before them, one of them deleted, one filtered out of the view
+        let entries = list(&["a new one.txt", "apple.txt", "b.txt", "c.txt"]);
+        assert_eq!(kept(&["b.txt", "c.txt", "d.txt"], Some("d.txt")).places(&entries, &[0, 1, 2]), (HashSet::from([2]), None, None));
+    }
+}
+
+/// The item of the selection the list shows after a sort: the one under the cursor when it is selected, else the first selected in the
+/// list's order. None when nothing is selected.
+fn focus_in_selection(cursor: Option<usize>, selected: &HashSet<u32>, visible: &[u32]) -> Option<usize> {
+    if selected.is_empty() {
+        return None;
+    }
+    let chosen = |vi: &usize| visible.get(*vi).is_some_and(|ei| selected.contains(ei));
+    cursor.filter(chosen).or_else(|| (0..visible.len()).find(chosen))
+}
+
 /// Where a place in the old shown order stands in the new one: with its file when that file is still shown and at the same
 /// place when it is not. Issue 2130: a sort or a filter moved the selected file and left the keyboard at its old place. When
 /// that place was the last one Down had nowhere to go while Up still moved.
@@ -2049,6 +2082,25 @@ fn remapped_place(at: Option<(usize, Option<u32>)>, visible: &[u32]) -> Option<u
 fn restored_place(name: Option<&str>, old_index: Option<usize>, entries: &[Entry], visible: &[u32]) -> Option<usize> {
     name.and_then(|n| visible.iter().position(|&i| &*entries[i as usize].name == n))
         .or_else(|| old_index.filter(|_| !visible.is_empty()).map(|i| i.min(visible.len() - 1)))
+}
+
+/// What is selected in a folder and where its keyboard is, by name: the listing may be another one when it is put back
+/// ([`FolderView::select_again`]).
+#[derive(Default)]
+pub(crate) struct KeptSelection {
+    names: HashSet<Arc<str>>,
+    cursor: Option<Arc<str>>,
+    anchor: Option<Arc<str>>,
+    /// The folder was still being listed: what is selected once it is there.
+    waiting: Option<String>,
+}
+
+impl KeptSelection {
+    /// The selected entries, the cursor and the anchor in this listing.
+    fn places(&self, entries: &[Entry], visible: &[u32]) -> (HashSet<u32>, Option<usize>, Option<usize>) {
+        let selected = visible.iter().copied().filter(|&i| self.names.contains(&entries[i as usize].name)).collect();
+        (selected, restored_place(self.cursor.as_deref(), None, entries, visible), restored_place(self.anchor.as_deref(), None, entries, visible))
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -2234,6 +2286,9 @@ pub struct FolderView {
     /// result is used only while nothing else has started or installed a view since.
     view_task: Option<Task<()>>,
     view_job: u64,
+    /// The user has just changed the sort: once the list stands in the new order, the item with the focus is brought into view (issue
+    /// 7163, see `reveal_sorted`). Not for a list made again for another reason (measured folder sizes, the watcher, a setting).
+    reveal_after_sort: bool,
     /// Entries when the grouped view was last rebuilt during a listing (see `apply`).
     grouped_at: usize,
     /// Whether any entry is a cloud file, for the entries generation it was worked out for (the
@@ -2473,6 +2528,8 @@ pub struct FolderView {
     soft_pending: Option<Vec<Entry>>,
     /// When Space opened Quick Look (a long press closes it again on release).
     space_hold: Option<Instant>,
+    /// When the Space key last reached the list as a key: a space an input method writes right after it is the same press.
+    space_key_at: Option<Instant>,
     /// When the current soft reload (watcher) started (for the live trace).
     soft_started: Instant,
     _watch: Option<rf_win::watch::DirWatch>,
@@ -2876,6 +2933,7 @@ impl FolderView {
             entries_gen: 0,
             view_task: None,
             view_job: 0,
+            reveal_after_sort: false,
             grouped_at: 0,
             cloud_cache: Default::default(),
             parents: Vec::new(),
@@ -3014,6 +3072,7 @@ impl FolderView {
             load_serial: 0,
             soft_pending: None,
             space_hold: None,
+            space_key_at: None,
             soft_started: Instant::now(),
             _watch: None,
             _watch_task: None,
@@ -4890,6 +4949,7 @@ impl FolderView {
             self.error = None;
             self.load_ms = None;
             self.back_row = None;
+            self.reveal_after_sort = false;
             self.scroll.scroll_to_item(0, ScrollStrategy::Top);
             // slow sources (offline share, FTP, big network folder): show a placeholder after a
             // moment instead of a blank pane; fast folders never see it
@@ -5917,6 +5977,8 @@ impl FolderView {
         if let Some(s) = sorted {
             self.sorted_cache = Some((self.sort, self.entries_gen, Arc::new(s)));
         }
+        // (the selection still names the old entries: a sort waiting to show its item does it below, once the selection is right)
+        let reveal = std::mem::take(&mut self.reveal_after_sort);
         if !self.try_install_view(view) {
             self.rebuild_visible();
         }
@@ -5942,6 +6004,8 @@ impl FolderView {
         // the cursor's file renamed or deleted in the background: keep the pre-swap place, not the stale-index remap from `install_view` (issue 3659)
         self.cursor = restored_place(cursor_name.as_deref(), old_cursor, &self.entries, &self.visible);
         self.anchor = restored_place(anchor_name.as_deref(), old_anchor, &self.entries, &self.visible);
+        self.reveal_after_sort = reveal;
+        self.reveal_sorted();
         if trace_live() {
             log::info!(
                 "live: update of {} entries, relisted in {} ms, applied in {} ms; selected {} of {}, cursor {:?}",
@@ -6244,6 +6308,28 @@ impl FolderView {
         if self.cursor.is_none() {
             self.focus_walk = false;
         }
+        self.reveal_sorted();
+    }
+
+    /// After the user changed the sort: scrolls just enough to show the item with the focus, as Explorer does (issue 7163). Nothing
+    /// selected, nothing scrolls. A sort by a property, a tag or the path keeps the old order until its values are read: it waits.
+    fn reveal_sorted(&mut self) {
+        // (the List filled column by column scrolls sideways, once its columns are made again: `take_reveal_after_sort` there)
+        if self.list_rows > 0 {
+            return;
+        }
+        if let Some(vi) = self.take_reveal_after_sort() {
+            self.reveal_item(vi);
+        }
+    }
+
+    /// The place of the item a finished sort is to show, once.
+    fn take_reveal_after_sort(&mut self) -> Option<usize> {
+        if !self.reveal_after_sort || self.view_task.is_some() || self.props.sort_running() || self.sortx_must_wait() {
+            return None;
+        }
+        self.reveal_after_sort = false;
+        focus_in_selection(self.cursor, &self.selected, &self.visible)
     }
 
     pub fn set_group(&mut self, g: GroupBy, cx: &mut Context<Self>) {
@@ -6957,6 +7043,7 @@ impl FolderView {
     }
 
     pub fn set_sort_spec(&mut self, spec: SortSpec, cx: &mut Context<Self>) {
+        self.reveal_after_sort = true;
         // (choosing where the folders go changes neither the key nor the direction, and stands)
         let spec = if (spec.key, spec.dir) == (self.sort.key, self.sort.dir) { spec } else { folders_follow(spec, cx.global()) };
         // a list sorted by a property column follows a change of direction or folder order
@@ -6999,6 +7086,7 @@ impl FolderView {
 
     /// A plain click on a column header: that column alone (the second click on it flips it).
     pub fn set_sort(&mut self, key: SortKey, cx: &mut Context<Self>) {
+        self.reveal_after_sort = true;
         // from a sort by a property column, a fixed column starts as a new sort (not a flip of the one under it)
         let spec = if self.props.sort_active() { self.props_fixed_sort(key) } else { self.sort.toggled(key) };
         self.sort = folders_follow(spec, cx.global());
@@ -7020,6 +7108,7 @@ impl FolderView {
         if self.props.sort_active() || self.sort.key.needs_ranks() || key.needs_ranks() {
             return self.set_sort(key, cx);
         }
+        self.reveal_after_sort = true;
         let before = self.sort;
         (self.sort, self.sort_then) = self.sort.shift_toggled(self.sort_then, key);
         if self.sort != before {
@@ -7607,6 +7696,9 @@ impl FolderView {
         if let Some(name) = self.list_reveal.take()
             && let Some(vi) = self.visible.iter().position(|&i| *self.entries[i as usize].name == *name)
         {
+            self.reveal_list_column(vi);
+        }
+        if let Some(vi) = self.take_reveal_after_sort() {
             self.reveal_list_column(vi);
         }
         let total = x + LIST_PAD_LEFT;
@@ -8371,13 +8463,14 @@ impl FolderView {
                 return label;
             }
             // (the name's own width, so that the marks and the name are centred together under the picture)
+            // (while renaming the box has no width of its own so the wrapper takes the room the marks leave: issue 7248)
             h_flex()
                 .w_full()
                 .justify_center()
                 .items_start()
                 .children(mark.map(|m| m.mt(px(1.))))
                 .children(sync.map(|m| m.mt(px(1.)).px_0p5()))
-                .child(div().flex_shrink_1().min_w_0().child(label))
+                .child(div().flex_shrink_1().min_w_0().when(renaming_here, |d| d.flex_1()).child(label))
                 .into_any_element()
         };
         // Settings › "Show checkboxes when selecting items" in every layout, not only Details (issues 650, 667)
@@ -9686,6 +9779,9 @@ impl FolderView {
             return;
         }
         let now = Instant::now();
+        if ev.keystroke.key == "space" {
+            self.space_key_at = Some(now);
+        }
         // Settings → "tc_keys", Total Commander's keys: Space marks or unmarks the item under the cursor (it stays), * marks all or
         // none, F3 is the preview (Space's, upstream). The list has the keyboard here, so a text box never gets these; a name being
         // typed ahead keeps its Space.
@@ -9743,6 +9839,17 @@ impl FolderView {
             (s.type_to_search, s.type_to_filter)
         };
         let in_shell = matches!(self.location(), Location::Shell { .. });
+        // ... or to QuickSearch, as Listary takes them in Explorer (discussion 1224). Not in an Open / Save window: what is opened
+        // from there would not go to the program that asked
+        let to_hyper = {
+            let s = cx.global::<crate::settings::Settings>();
+            s.type_to_hypersearch && s.quick_search
+        };
+        // (a list of search results is no folder to search first: typing there does what it did)
+        if to_hyper && !ch.is_empty() && !self.picking && !self.waits_to_rename() && matches!(self.location(), Location::Path(_)) {
+            cx.emit(FolderEvent::StartHyperSearch(ch.to_string()));
+            return true;
+        }
         if !ch.is_empty()
             && let Some(search) = typing_starts_search(to_search, to_filter, self.location().path().is_some(), in_shell, self.picking)
         {
@@ -10012,7 +10119,13 @@ impl FolderView {
         if let Some(v) = self.folder_sizes.get(&p) {
             return *v;
         }
-        self.folder_sizes.insert(p.clone(), DirSize::Partial(0));
+        // A size already known is in the column from the first frame: left as "…" until the walk's first answer, the column blinked
+        // at every folder opened (issue 7295). Not with Everything's sizes, whose answers go to the folders still at "…".
+        let known = (!cx.global::<crate::settings::Settings>().folder_sizes_everything)
+            .then(|| rf_win::foldersize::shared_cache().last_known(&p))
+            .flatten();
+        let first = known.map_or(DirSize::Partial(0), DirSize::Done);
+        self.folder_sizes.insert(p.clone(), first);
         if self.size_queue.is_empty() {
             let this = cx.entity().downgrade();
             cx.defer(move |cx| {
@@ -10020,7 +10133,7 @@ impl FolderView {
             });
         }
         self.size_queue.push(p);
-        DirSize::Partial(0)
+        first
     }
 
     /// Sorted by Size with folder sizes on: every folder of the listing is measured, not only those on the screen, so the biggest
@@ -10192,14 +10305,19 @@ impl FolderView {
                                 }
                             }
                         }
+                        // (a batch that ends with the very sizes shown from the start changes nothing above, and they still have
+                        // to go into the entries)
+                        finished |= v.size_batches.iter().any(|(b, _)| b.finished());
                         v.size_batches.retain(|(b, _)| !b.finished());
                         if changed {
                             v.push_hover_size(cx);
-                            // running totals only redraw; a finished size goes into the entries
-                            // (a pass over every folder of the listing), not ten times a second
-                            if finished {
-                                v.resort_for_sizes(cx);
-                            }
+                        }
+                        // running totals only redraw; a finished size goes into the entries
+                        // (a pass over every folder of the listing), not ten times a second
+                        if finished {
+                            v.resort_for_sizes(cx);
+                        }
+                        if changed || finished {
                             cx.notify();
                         }
                         let more = !v.size_batches.is_empty();
@@ -10471,6 +10589,11 @@ impl FolderView {
         self.reselect_renamed = true;
     }
 
+    /// A new item is about to get its rename box: whatever were selected meanwhile would get it.
+    pub(crate) fn waits_to_rename(&self) -> bool {
+        self.rename_after_load || self.pending_rename
+    }
+
     /// The items shown in this folder, for a search on another thread: the listing, and the places in it that are visible.
     pub(crate) fn shown_entries(&self) -> (Arc<Vec<Entry>>, Vec<u32>) {
         (self.entries.clone(), self.visible.clone())
@@ -10490,6 +10613,36 @@ impl FolderView {
         self.reselect_many = Some((names, Instant::now()));
         if !self.loading {
             self.apply_reselect(cx);
+        }
+        cx.notify();
+    }
+
+    /// What is selected now, for [`Self::select_again`].
+    pub(crate) fn keep_selection(&self) -> KeptSelection {
+        let name = |i: u32| self.entries.get(i as usize).map(|e| e.name.clone());
+        let at = |vi: Option<usize>| vi.and_then(|vi| self.visible.get(vi)).and_then(|&i| name(i));
+        KeptSelection {
+            names: self.selected.iter().filter_map(|&i| name(i)).collect(),
+            cursor: at(self.cursor),
+            anchor: at(self.anchor),
+            waiting: self.reselect.clone(),
+        }
+    }
+
+    /// Puts back a selection that was kept: several items, or none, as it was.
+    pub(crate) fn select_again(&mut self, kept: &KeptSelection, cx: &mut Context<Self>) {
+        if let Some(name) = kept.waiting.clone() {
+            self.select_now(name, cx);
+            return;
+        }
+        // (what was selected in between may still wait for the listing)
+        self.reselect = None;
+        (self.selected, self.cursor, self.anchor) = kept.places(&self.entries, &self.visible);
+        self.focus_walk = false;
+        self.bump_selection();
+        // (the list may have been scrolled to something else meanwhile: the next key is for these, so they are seen)
+        if let Some(vi) = self.cursor.or_else(|| self.visible.iter().position(|i| self.selected.contains(i))) {
+            self.reveal_item(vi);
         }
         cx.notify();
     }
@@ -17471,7 +17624,7 @@ mod filter_enter_tests {
 mod extend_selection_tests {
     use std::collections::HashSet;
 
-    use super::{Entry, add_between, extend_range, patch_entries, remapped_place, restored_place, select_between};
+    use super::{Entry, add_between, extend_range, focus_in_selection, patch_entries, remapped_place, restored_place, select_between};
 
     #[test]
     fn ctrl_shift_adds_a_second_run_to_the_first() {
@@ -17528,6 +17681,23 @@ mod extend_selection_tests {
         assert_eq!(remapped_place(Some((2, Some(2))), &[0, 1]), Some(1));
         assert_eq!(remapped_place(Some((2, Some(2))), &[]), None);
         assert_eq!(remapped_place(None, &[0, 1]), None);
+    }
+
+    #[test]
+    fn a_sort_shows_the_selected_item_with_the_focus_and_nothing_without_a_selection() {
+        let chosen = |of: &[u32]| of.iter().copied().collect::<HashSet<u32>>();
+        let visible = [12, 4, 9, 7];
+        assert_eq!(focus_in_selection(Some(2), &chosen(&[9]), &visible), Some(2));
+        // of several, the one under the cursor
+        assert_eq!(focus_in_selection(Some(3), &chosen(&[4, 7]), &visible), Some(3));
+        // the cursor walked off the selection, or there is none: the first selected in the new order
+        assert_eq!(focus_in_selection(Some(0), &chosen(&[7, 4]), &visible), Some(1));
+        assert_eq!(focus_in_selection(None, &chosen(&[7]), &visible), Some(3));
+        // nothing selected: the list stays, also with a cursor left from before
+        assert_eq!(focus_in_selection(Some(2), &chosen(&[]), &visible), None);
+        // not in the list (a folded group), or a cursor past its end
+        assert_eq!(focus_in_selection(Some(9), &chosen(&[30]), &visible), None);
+        assert_eq!(focus_in_selection(Some(0), &chosen(&[1]), &[]), None);
     }
 
     #[test]
