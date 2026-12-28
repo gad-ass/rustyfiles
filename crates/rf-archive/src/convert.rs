@@ -306,9 +306,10 @@ impl rarchive::Sink for ChanSink {
 fn tar_walk(kind: Kind, archive: &Path, each: &mut dyn FnMut(Member, &mut dyn Read, &Cell<u64>) -> Result<()>) -> Result<()> {
     let read = std::rc::Rc::new(Cell::new(0u64));
     let mut ar = tar::Archive::new(open_stream(kind, archive, read.clone())?);
+    let mut names = names::TarNames::default();
     for e in ar.entries().context(crate::tr::tr("Tar okunamadı"))? {
         let mut e = e.and_then(crate::holes::Entry::new).context(crate::tr::tr("Tar girdisi okunamadı"))?;
-        let name = String::from_utf8_lossy(&e.path_bytes()).into_owned();
+        let name = names.name(&e.path_bytes());
         let t = e.header().entry_type();
         if t.is_dir() || t.is_file() || t.is_contiguous() || t.is_gnu_sparse() {
             let Some(rel) = sanitize(&name)? else { continue };

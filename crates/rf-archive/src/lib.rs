@@ -978,8 +978,11 @@ fn list_stored(path: &Path, opts: &Options) -> Result<Vec<(usize, ArchiveEntry)>
             let counter = Rc::new(Cell::new(0));
             let stream = open_stream(k, path, counter)?;
             let mut ar = tar::Archive::new(stream);
+            let mut names = names::TarNames::default();
             for e in ar.entries().context(crate::tr::tr("Tar okunamadı"))? {
                 let e = e.and_then(holes::Entry::new).context(crate::tr::tr("Tar girdisi okunamadı"))?;
+                // (of every entry, also one that is not listed)
+                let name = names.name(&e.path_bytes());
                 anyhow::ensure!(out.len() < LIST_TAR_MAX, crate::tr::tr("Tar arşivinde çok fazla girdi var"));
                 let h = e.header();
                 let t = h.entry_type();
@@ -990,7 +993,6 @@ fn list_stored(path: &Path, opts: &Options) -> Result<Vec<(usize, ArchiveEntry)>
                 }
                 // `tar -cf a.tar ./a.log` stores "./a.log" (and a bare "./" root entry): without the "./" the view
                 // would show a folder named "." instead of the file
-                let name = String::from_utf8_lossy(&e.path_bytes()).into_owned();
                 let name = name.trim_start_matches("./");
                 if name.is_empty() || name == "." {
                     continue;
@@ -2124,13 +2126,14 @@ fn extract_tar(
     // Files that are only another name for one written before (hard links: tar packs a file with two names once), and the files written.
     let mut same: Vec<(PathBuf, String, PathBuf, Option<SystemTime>, Option<u32>)> = Vec::new();
     let mut there: HashSet<PathBuf> = HashSet::new();
+    let mut names = names::TarNames::default();
     // small files are written by a pool while the stream keeps decoding (see parwrite)
     let pw = parwrite::ParWriter::new(parwrite::threads(), direct::wanted(dest));
     let res = (|| -> Result<()> {
         for e in ar.entries().context(crate::tr::tr("Tar okunamadı"))? {
             let mut e = e.and_then(holes::Entry::new).context(crate::tr::tr("Tar girdisi okunamadı"))?;
             pw.check()?;
-            let name = String::from_utf8_lossy(&e.path_bytes()).into_owned();
+            let name = names.name(&e.path_bytes());
             let t = e.header().entry_type();
             let mt = e.header().mtime().ok().and_then(tar_mtime);
             let mode = e.header().mode().ok().filter(|_| cfg!(not(windows)));
@@ -2170,7 +2173,7 @@ fn extract_tar(
             } else if t.is_hard_link() {
                 let Some(rel) = sanitize(&name)? else { continue };
                 // (its target is the name of a file of the archive, not a path from where it is)
-                let of = e.link_name_bytes().and_then(|to| sanitize(&String::from_utf8_lossy(&to)).ok().flatten());
+                let of = e.link_name_bytes().and_then(|to| sanitize(&names.known(&to)).ok().flatten());
                 if ex.only.wants(&rel) {
                     same.push((rel, name, of.unwrap_or_default(), mt, mode));
                 }

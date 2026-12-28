@@ -6,6 +6,7 @@
 
 use std::cell::Cell;
 
+use gpui::EntityId;
 use rf_core::navtree::NodeId;
 use rf_ui::size::{RenameSize, row_rename_frame};
 use rf_ui::tokens::input::RENAME_SLOT;
@@ -21,8 +22,8 @@ const NEW_NAME_MS: u64 = 3000;
 pub(super) enum RenameRow {
     /// A row of the sidebar's lists, by its element's id.
     Place(ElementId),
-    /// A row of the folder tree.
-    Tree(NodeId),
+    /// A row of a folder tree: the Folders section's or a pinned folder's own (each has its own numbers).
+    Tree(EntityId, NodeId),
 }
 
 enum Stage {
@@ -185,6 +186,11 @@ impl Workspace {
         if self.place_rename.as_ref().is_some_and(|r| matches!(r.edit.stage, Stage::Checking { .. })) {
             return;
         }
+        if let RenameRow::Tree(tree, id) = row {
+            // (the pinned folder that a tree belongs to has no row in there)
+            let Some(tree) = self.side_tree.tree(tree).filter(|t| t.read(cx).has_row(id, &path)) else { return self.rename_place(path, window, cx) };
+            tree.update(cx, |t, cx| t.show_node(id, cx));
+        }
         // the box holds the name in the isolate the row shows it in, as the list's does (issue 3527)
         let (text, at) = crate::rtl::edit_text(&old);
         let input = cx.new(|cx| InputState::new(window, cx).default_value(text));
@@ -205,11 +211,6 @@ impl Workspace {
             s.focus(window, cx);
             s.set_selected_range(at..at + old.len(), cx);
         });
-        if let RenameRow::Tree(id) = row
-            && let Some(tree) = self.side_tree.view()
-        {
-            tree.update(cx, |t, cx| t.show_node(id, cx));
-        }
         self.place_rename = Some(PlaceRename { edit: RowEdit { row, path, stage: Stage::Typing, drawn: Cell::new(false) }, input, _sub: sub });
         cx.notify();
     }
@@ -280,7 +281,12 @@ impl Workspace {
     /// The keyboard goes from the box to the tree it is in, or to the file list, unless something else has taken it already.
     fn row_gives_keyboard_back(&self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(r) = self.place_rename.as_ref().filter(|r| r.input.read(cx).focus_handle(cx).is_focused(window)) else { return };
-        match self.tree_focus(cx).filter(|_| matches!(r.edit.row, RenameRow::Tree(_))) {
+        let tree = match r.edit.row {
+            // (one that is not on screen any more takes no keys)
+            RenameRow::Tree(tree, _) if r.edit.drawn.get() => self.side_tree.tree(tree).map(|t| t.read(cx).focus.clone()),
+            _ => None,
+        };
+        match tree {
             Some(tree) => window.focus(&tree, cx),
             None => self.focus_active(window, cx),
         }
@@ -329,10 +335,10 @@ impl Workspace {
         self.row_name(|e| path.is_some_and(|path| e.is_at(&RenameRow::Place(id.clone()), path)), cx)
     }
 
-    /// [`Self::row_name`] for the folder tree, with the node whose row it is. (The tree draws its rows itself, and none that is closed.)
-    pub(super) fn tree_row_name(&self, tree: &sidebar_tree::SidebarTree, cx: &Context<Self>) -> Option<(NodeId, RowName)> {
-        let RenameRow::Tree(id) = self.place_rename.as_ref()?.edit.row else { return None };
-        self.row_name(|e| tree.has_row(id, &e.path), cx).map(|name| (id, name))
+    /// [`Self::row_name`] for a folder tree, with the node whose row it is. (The tree draws its rows itself, and none that is closed.)
+    pub(super) fn tree_row_name(&self, tree: &Entity<sidebar_tree::SidebarTree>, cx: &Context<Self>) -> Option<(NodeId, RowName)> {
+        let RenameRow::Tree(of, id) = self.place_rename.as_ref()?.edit.row else { return None };
+        self.row_name(|e| of == tree.entity_id() && tree.read(cx).has_row(id, &e.path), cx).map(|name| (id, name))
     }
 
     /// Before the sidebar is built: its rows say again whether the one being renamed is among them.
@@ -357,7 +363,7 @@ mod tests {
     use std::cell::Cell;
     use std::path::{Path, PathBuf};
 
-    use gpui::Task;
+    use gpui::{EntityId, Task};
 
     use super::{RenameRow, RowEdit, RowName, Stage, Typed, name_taken, typed_name};
 
@@ -419,13 +425,13 @@ mod tests {
         let path = e.path.clone();
         assert!(e.is_at(&RenameRow::Place(("sb-pin", 1usize).into()), &path));
         assert!(!e.is_at(&RenameRow::Place(("sb-recent", 1usize).into()), &path), "the same folder in another section");
-        assert!(!e.is_at(&RenameRow::Tree(1), &path), "the same folder in the tree");
+        assert!(!e.is_at(&RenameRow::Tree(EntityId::from(1u64), 1), &path), "the same folder in the tree");
         assert!(!e.is_at(&RenameRow::Place(("sb-pin", 1usize).into()), Path::new("other")), "another pin moved to its place");
     }
 
     #[test]
     fn a_rename_ends_with_its_row_unless_the_name_was_given() {
-        let row = || RenameRow::Tree(4);
+        let row = || RenameRow::Tree(EntityId::from(1u64), 4);
         let checking = edit(row(), Stage::Checking { _task: Task::ready(()) });
         let typing = edit(row(), Stage::Typing);
         let renaming = edit(row(), Stage::Renaming("Archive".into()));

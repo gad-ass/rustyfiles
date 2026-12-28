@@ -112,6 +112,12 @@ fn opener_watch_step(front: isize, hwnd: isize, opener: isize, was_active: bool,
     OpenerWatch::KeepWatching
 }
 
+/// Whether a plain key closes the preview. Space only when it is pressed here: held down in the list to open the preview, its
+/// repeats come to this window as soon as a click in it gives it the keyboard, and the preview closed under the pointer.
+fn closes(key: &str, held: bool) -> bool {
+    key == "escape" || (key == "space" && !held)
+}
+
 /// Whether fitting the next file changes the window size enough to see. A frame or two of
 /// difference is the window settling on the size it was asked for, not a new size.
 fn size_changes(cur: (f32, f32), size: (f32, f32)) -> bool {
@@ -842,7 +848,7 @@ impl Render for LookWindow {
         div()
             .id("look-root")
             // a press in the preview while Space is held: letting Space go does not close it (issue 404)
-            .capture_any_mouse_down(|_, _, _| rf_win::look::hook::pointer_in_preview())
+            .capture_any_mouse_down(|_, _, _| crate::look::app::pointer_used())
             .relative()
             .size_full()
             .track_focus(&self.focus)
@@ -874,7 +880,7 @@ impl Render for LookWindow {
                     return;
                 }
                 match k {
-                    "escape" | "space" => window.remove_window(),
+                    _ if closes(k, ev.is_held) => window.remove_window(),
                     "enter" => {
                         v.open_file();
                         window.remove_window();
@@ -929,7 +935,15 @@ impl Render for LookWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::{BAR_AWAY_LOOKS, BarAway, OpenerWatch, opener_watch_step, should_reload, size_changes};
+    use super::{BAR_AWAY_LOOKS, BarAway, OpenerWatch, closes, opener_watch_step, should_reload, size_changes};
+
+    #[test]
+    fn a_space_still_held_from_the_list_does_not_close_the_preview() {
+        assert!(closes("space", false), "pressed in the preview");
+        assert!(!closes("space", true), "held since the list: a click in the preview brought its repeats here");
+        assert!(closes("escape", false) && closes("escape", true));
+        assert!(!closes("enter", false) && !closes("a", false));
+    }
 
     #[test]
     fn the_bar_goes_after_the_pointer_was_away_a_few_looks_in_a_row() {

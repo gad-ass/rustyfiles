@@ -659,16 +659,12 @@ pub fn rename_back(path: &Path, new_name: &str) -> anyhow::Result<bool> {
     // The shell would rename the item beside it, or give the item another name than the one asked for (an undo gives `Notes.` back)
     let to = path.with_file_name(new_name);
     if look_alike(path) || crate::wide::trailing_dot_or_space(&to).is_some() {
-        return match rename_no_replace(path, &to) {
-            Err(e) if e.raw_os_error().is_some_and(|c| in_use(windows::Win32::Foundation::WIN32_ERROR(c as u32).to_hresult())) => Err(InUse.into()),
-            r => Ok(r.map(|()| true)?),
-        };
+        return rename_directly(path, &to);
     }
     if guard::plan(Op::Rename, guard::shell_present()) == Plan::Own {
         // no shell: the same rename as a plain file call, failing instead of replacing; the app's own undo list records it as before
         log::info!("rename: no shell window, renaming directly");
-        rename_no_replace(path, &to)?;
-        return Ok(true);
+        return rename_directly(path, &to);
     }
     // First with the shell's error windows off: an item another program holds comes back as `InUse`, and the app says so in its own
     // window, naming the programs (Windows' "Folder In Use" came up instead of ours). Any other failure (a folder
@@ -689,6 +685,15 @@ pub fn rename_back(path: &Path, new_name: &str) -> anyhow::Result<bool> {
             let (path, new_name) = (path.to_path_buf(), new_name.to_string());
             engine(Op::Rename, move |life| rename_op(&path, &new_name, 0, quiet_tracker(), life))
         }
+    }
+}
+
+/// [`rename_no_replace`], with an item another program holds as [`InUse`], as the shell's way reports it: without Explorer, F2 on
+/// such a folder did nothing and said nothing.
+fn rename_directly(path: &Path, to: &Path) -> anyhow::Result<bool> {
+    match rename_no_replace(path, to) {
+        Err(e) if e.raw_os_error().is_some_and(|c| in_use(windows::Win32::Foundation::WIN32_ERROR(c as u32).to_hresult())) => Err(InUse.into()),
+        r => Ok(r.map(|()| true)?),
     }
 }
 
@@ -1802,6 +1807,24 @@ mod tests {
             assert_eq!(std::fs::read(d.join("b.txt")).unwrap(), b"b");
             assert!(d.join("c.txt").exists());
         });
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn without_a_shell_a_rename_of_a_held_folder_says_it_is_in_use() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let d = scratch("rename-held");
+        std::fs::create_dir(d.join("Reports")).unwrap();
+        // held as by a command prompt standing in it: a handle to the folder that does not share its delete (0x02000000 opens folders)
+        let held = std::fs::OpenOptions::new().read(true).share_mode(3).custom_flags(0x0200_0000).open(d.join("Reports")).unwrap();
+        guard::with_no_shell(|| {
+            let e = rename(&d.join("Reports"), "Archive").expect_err("another handle holds it");
+            assert!(e.is::<InUse>(), "{e:#}");
+            assert!(d.join("Reports").exists());
+            drop(held);
+            assert!(rename(&d.join("Reports"), "Archive").unwrap());
+        });
+        assert!(d.join("Archive").exists());
         let _ = std::fs::remove_dir_all(&d);
     }
 
