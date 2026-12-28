@@ -6867,6 +6867,7 @@ dependencies = [
  "encoding_rs",
  "exr",
  "fast_image_resize",
+ "flate2",
  "image",
  "kamadak-exif",
  "log",

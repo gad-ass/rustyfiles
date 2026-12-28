@@ -9,3 +9,4 @@ pub mod decode;
 pub mod exr;
 pub mod frame;
 pub mod pdf;
+mod strip;

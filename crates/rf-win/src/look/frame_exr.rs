@@ -2,7 +2,8 @@
 //! and the rows go into the size the film is shown in. Everything the ordinary reader ([`exr`]) shows as light looks the same here; what
 //! is rarer (tiles, whole numbers, subsampled colours) is left to it.
 //!
-//! Where every layer is a part of its own, only the part that is shown is read from the disk.
+//! Where every layer is a part of its own, only the part that is shown is read from the disk. Where they share one, only the layer that
+//! is shown is unpacked, as far as the way they are packed allows it ([`strip`]).
 
 use std::fs::File;
 use std::io::{Error, Read, Seek, SeekFrom};
@@ -19,6 +20,7 @@ use super::Pass;
 use super::rows::{No, Shrink, Small};
 use crate::look::decode::{alpha_byte, cover, srgb_byte};
 use crate::look::exr::{self, Kind};
+use crate::look::strip::{self, Channel, Strip};
 
 /// Where in a file the bytes in memory are from: all of it, or its beginning and a piece behind a gap.
 pub(super) struct Place {
@@ -53,6 +55,26 @@ pub(super) struct Pieces<'a> {
 impl Pieces<'_> {
     pub fn file_len(&self) -> u64 {
         self.of.len()
+    }
+
+    /// `len` bytes from `at` on, where they lie. `None`: they are not all here.
+    fn bytes_at(&self, at: u64, len: usize) -> Option<&[u8]> {
+        let Range { start, end } = self.of.gap;
+        let at = if at < start { at } else { at.checked_sub(end - start).filter(|at| *at >= start)? };
+        let at = usize::try_from(at).ok()?;
+        self.bytes.get(at..at.checked_add(len)?)
+    }
+
+    /// The packed bytes of the strip at `at`, if it is the one of this part and this line.
+    fn strip_at(&self, at: u64, part: Option<usize>, line: i64) -> Option<&[u8]> {
+        let number = |i: u64| self.bytes_at(at.checked_add(i * 4)?, 4)?.first_chunk().map(|b| i32::from_le_bytes(*b));
+        // (the number of the part is there only in a file with several)
+        let before = u64::from(part.is_some());
+        if part.is_some_and(|part| number(0).map(i64::from) != Some(part as i64)) || i64::from(number(before)?) != line {
+            return None;
+        }
+        let len = usize::try_from(number(before + 1)?).ok()?;
+        self.bytes_at(at.checked_add((before + 2) * 4)?, len)
     }
 }
 
@@ -236,6 +258,8 @@ struct Plan {
     kind: Kind,
     /// The bytes before the channel in one pixel, and what it holds.
     picks: Vec<(usize, SampleType)>,
+    /// The same channels by their numbers in the part.
+    wanted: Vec<usize>,
     bytes_per_pixel: usize,
 }
 
@@ -282,13 +306,13 @@ fn plan(meta: &MetaData, pass: Option<&Pass>) -> Result<Plan, No> {
         .collect();
     let picks: Vec<(usize, SampleType)> = layer.picks.iter().map(|&i| (channels[i].0, channels[i].1)).collect();
     let usual = channels.iter().all(|c| c.2) && picks.iter().all(|p| p.1 != SampleType::U32);
-    if usual { Ok(Plan { part: layer.part, kind: layer.kind, picks, bytes_per_pixel: before }) } else { Err(No::NotThisWay) }
+    if usual { Ok(Plan { part: layer.part, kind: layer.kind, picks, wanted: layer.picks, bytes_per_pixel: before }) } else { Err(No::NotThisWay) }
 }
 
 pub(super) fn read(mut file: Pieces, pass: Option<&Pass>, max_side: u32, unwanted: &AtomicBool) -> Result<Small, No> {
     let len = file.file_len();
     let meta = exr::header_of(&mut file).map_err(|_| No::Broken)?;
-    let Plan { part: number, kind, picks, bytes_per_pixel } = plan(&meta, pass)?;
+    let Plan { part: number, kind, picks, wanted, bytes_per_pixel } = plan(&meta, pass)?;
     let range = pass.and_then(|p| p.range).unwrap_or((0., 1.));
     let numbers: Vec<u8> = match kind {
         Kind::Colour | Kind::Crypto => vec![],
@@ -318,6 +342,8 @@ pub(super) fn read(mut file: Pieces, pass: Option<&Pass>, max_side: u32, unwante
     let mut line = empty.clone();
     let mut next = 0i64;
     let lines = part.compression.scan_lines_per_block();
+    let channels: Vec<Channel> = part.channels.list.iter().map(|c| Channel { name: c.name.to_string(), kind: c.sample_type, quantize_linearly: c.quantize_linearly }).collect();
+    let (mut room, mut alone) = (None, Vec::new());
     for (i, strip) in strips.into_iter().enumerate() {
         if unwanted.load(Ordering::Relaxed) {
             return Err(No::Broken);
@@ -326,12 +352,21 @@ pub(super) fn read(mut file: Pieces, pass: Option<&Pass>, max_side: u32, unwante
         if y >= i64::from(h) || y + lines as i64 <= 0 {
             continue;
         }
-        file.seek(SeekFrom::Start(strip)).map_err(|_| No::Broken)?;
-        let strip = Chunk::read(&mut file, &meta).and_then(|c| UncompressedBlock::decompress_chunk(c, &meta, false)).map_err(|_| No::Broken)?;
-        if strip.index.layer != number || strip.index.pixel_position.1 != i * lines || strip.index.pixel_size.0 != wide {
-            return Err(No::NotThisWay);
-        }
-        for (r, bytes) in strip.data.chunks_exact(wide * bytes_per_pixel).enumerate() {
+        let high = lines.min(part.layer_size.1.saturating_sub(i * lines));
+        let packed = file.strip_at(strip, (meta.headers.len() > 1).then_some(number), i64::from(data.1) + (i * lines) as i64);
+        let ask = Strip { compression: part.compression, width: wide, height: high, channels: &channels, wanted: &wanted };
+        // the channels that are shown, each by itself, or the whole strip with all of them
+        let whole = if packed.and_then(|packed| strip::unpack(packed, &ask, &mut room, &mut alone)).is_some() {
+            None
+        } else {
+            file.seek(SeekFrom::Start(strip)).map_err(|_| No::Broken)?;
+            let strip = Chunk::read(&mut file, &meta).and_then(|c| UncompressedBlock::decompress_chunk(c, &meta, false)).map_err(|_| No::Broken)?;
+            if strip.index.layer != number || strip.index.pixel_position.1 != i * lines || strip.index.pixel_size != (wide, high).into() || strip.data.len() != wide * high * bytes_per_pixel {
+                return Err(No::NotThisWay);
+            }
+            Some(strip.data)
+        };
+        for r in 0..high {
             let y = y + r as i64;
             if y < 0 || y >= i64::from(h) {
                 continue;
@@ -340,15 +375,20 @@ pub(super) fn read(mut file: Pieces, pass: Option<&Pass>, max_side: u32, unwante
                 small.row(empty.as_flattened(), nothing[3] == 255);
                 next += 1;
             }
-            let channel = |(before, kind): (usize, SampleType)| {
-                let bytes = &bytes[wide * before..][..wide * kind.bytes_per_sample()];
+            let channel = |i: usize| {
+                let (before, kind) = picks[i];
+                let len = wide * kind.bytes_per_sample();
+                let bytes = match &whole {
+                    Some(whole) => &whole[(r * bytes_per_pixel + before) * wide..][..len],
+                    None => &alone[i][r * len..][..len],
+                };
                 match kind {
                     SampleType::F16 => Samples::Half(&bytes.as_chunks().0[from..to]),
                     _ => Samples::Float(&bytes.as_chunks().0[from..to]),
                 }
             };
             if kind != Kind::Colour {
-                let samples: Vec<Samples> = picks.iter().map(|p| channel(*p)).collect();
+                let samples: Vec<Samples> = (0..picks.len()).map(channel).collect();
                 let place = &mut line[at..at + (to - from)];
                 match samples[..] {
                     [a, b, c, d] if kind == Kind::Crypto => row_of_objects(place, [a, b, c, d]),
@@ -358,8 +398,8 @@ pub(super) fn read(mut file: Pieces, pass: Option<&Pass>, max_side: u32, unwante
                 next += 1;
                 continue;
             }
-            let colours = if picks.len() == 1 { [channel(picks[0]); 3] } else { [channel(picks[0]), channel(picks[1]), channel(picks[2])] };
-            let opaque = row(&mut line[at..at + (to - from)], colours, picks.get(3).map(|p| channel(*p)));
+            let colours = if picks.len() == 1 { [channel(0); 3] } else { [0, 1, 2].map(channel) };
+            let opaque = row(&mut line[at..at + (to - from)], colours, (picks.len() > 3).then(|| channel(3)));
             small.row(line.as_flattened(), opaque && (full || nothing[3] == 255));
             next += 1;
         }
