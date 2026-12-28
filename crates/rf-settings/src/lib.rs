@@ -629,8 +629,9 @@ pub enum LookImageTheme {
 #[serde(rename_all = "snake_case")]
 pub enum LookSequenceOpen {
     /// Shows that frame; the play button goes on from it.
-    #[default]
     Show,
+    /// Plays from that frame, as a video does, when it is surely a film (slides and pages wait for play).
+    #[default]
     Play,
     PlayFromStart,
 }

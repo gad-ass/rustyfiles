@@ -246,8 +246,8 @@ pub const EN: &[(&str, &str)] = &[
     ),
     ("Bir kare dizisinin karesi açılınca", "When a frame of an image sequence is opened"),
     (
-        "Numaralı kareler (kare.0001.png, kare.0002.png…) resmin altındaki düğmelerle film gibi oynar",
-        "Numbered frames (frame.0001.png, frame.0002.png…) play like a film with the buttons under the picture",
+        "Numaralı kareler (kare.0001.png…) film gibi oynar. Numarası dört haneden kısa olanlar (Slide1.png) oynat düğmesini bekler; EXR, DPX, HDR ve TGA beklemez",
+        "Numbered frames (frame.0001.png…) play like a film. With fewer than four digits (Slide1.png) they wait for play, except EXR, DPX, HDR and TGA",
     ),
     ("O kareyi göster", "Show that frame"),
     ("O kareden oynat", "Play from that frame"),

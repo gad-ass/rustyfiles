@@ -89,7 +89,7 @@ impl Default for LookSettings {
             look_svg_web: true,
             look_f3d: false,
             look_loop: false,
-            look_sequence_open: LookSequenceOpen::Show,
+            look_sequence_open: LookSequenceOpen::Play,
             look_sequence_fps: 24.0,
             look_muted: false,
             look_volume: 1.0,
@@ -199,7 +199,7 @@ pub fn get(cx: &mut App) -> &LookSettings {
 
 #[cfg(test)]
 mod tests {
-    use super::LookSettings;
+    use super::{LookSequenceOpen, LookSettings};
 
     #[test]
     fn defaults_follow_quicklook() {
@@ -224,6 +224,10 @@ mod tests {
         std::fs::write(&p, "look_topmost = false\nbilinmeyen = 3\n").unwrap();
         let l = LookSettings::load_from(&p);
         assert!(!l.look_topmost && l.look_transition);
+        // a sequence plays when it is opened, unless the file says otherwise
+        assert_eq!(l.look_sequence_open, LookSequenceOpen::Play);
+        std::fs::write(&p, "look_sequence_open = \"show\"\n").unwrap();
+        assert_eq!(LookSettings::load_from(&p).look_sequence_open, LookSequenceOpen::Show);
         // dosya yok: varsayılan
         assert_eq!(LookSettings::load_from(&dir.join("yok.toml")), LookSettings::default());
         let _ = std::fs::remove_dir_all(&dir);

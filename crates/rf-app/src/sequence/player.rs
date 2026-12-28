@@ -27,6 +27,13 @@ const LONGEST_START: Duration = Duration::from_millis(500);
 /// Somebody who stays at a picture for this long may press play; walking through the files with the arrows reads nothing ahead.
 const LOOKED_AT: Duration = Duration::from_millis(300);
 
+/// A film that was opened starts by itself after this long. An arrow key held down in the list goes on to the next file sooner, so the
+/// films it passes read nothing and take nothing from the disk of the one it stops at.
+const PASSED_BY: Duration = Duration::from_millis(120);
+
+/// The letters the player has (the viewer knows them before the player is there).
+pub const LETTERS: &[&str] = &["k", "p", "n", "f"];
+
 /// How long what was wrong with a frame stays readable: at 24 a second the frame itself is over in no time.
 const NOTE_FOR: Duration = Duration::from_millis(1800);
 
@@ -327,6 +334,22 @@ impl Player {
     pub fn play_from_start(&mut self, cx: &mut Context<Self>) {
         self.slot = 0;
         self.play(cx);
+    }
+
+    /// Plays a film that was just opened, when the user stays here.
+    pub fn play_soon(&mut self, from_start: bool, cx: &mut Context<Self>) {
+        self.settle = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(PASSED_BY).await;
+            // (whatever the user does with the film meanwhile takes this task away)
+            let _ = this.update(cx, |p, cx| {
+                p.settle = None;
+                // (typing a frame number)
+                if p.entry.is_some() {
+                    return;
+                }
+                if from_start { p.play_from_start(cx) } else { p.play(cx) }
+            });
+        }));
     }
 
     /// Makes the first frames ready before play is pressed, when the user stays here for a moment.

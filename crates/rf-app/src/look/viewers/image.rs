@@ -19,7 +19,7 @@ use super::zoom;
 use crate::look::viewer::{MoreItem, Prepared, Probe, ThemeChoice, Viewer};
 use crate::look::config::LookSettings;
 use crate::settings::{LookImageTheme, LookSequenceOpen};
-use crate::sequence::player::{Player, PlayerEvent};
+use crate::sequence::player::{LETTERS, Player, PlayerEvent};
 use crate::sequence::reader::{self, Shape, Shot};
 use crate::sequence::timeline::{Stamp, Timeline};
 use crate::t;
@@ -171,7 +171,13 @@ impl Viewer for ImageViewer {
                 _ => {}
             }
         }
-        let Some(player) = v.read(cx).player.clone().filter(|_| !(mods.control || mods.alt || mods.platform)) else { return false };
+        if mods.control || mods.alt || mods.platform {
+            return false;
+        }
+        let Some(player) = v.read(cx).player.clone() else {
+            // (the folder is still being looked through: the film's letters are nobody else's meanwhile)
+            return !mods.shift && v.read(cx).looks_for_sequence && LETTERS.contains(&key);
+        };
         player.update(cx, |p, cx| p.key(key, mods.shift, window, cx))
     }
     fn title_note(&self, cx: &App) -> Option<String> {
@@ -594,9 +600,9 @@ impl ImageView {
         })
         .detach();
         match open {
-            LookSequenceOpen::Show => player.update(cx, |p, cx| p.get_ready(cx)),
-            LookSequenceOpen::Play => player.update(cx, |p, cx| p.play(cx)),
-            LookSequenceOpen::PlayFromStart => player.update(cx, |p, cx| p.play_from_start(cx)),
+            LookSequenceOpen::Play if player.read(cx).line().surely_film() => player.update(cx, |p, cx| p.play_soon(false, cx)),
+            LookSequenceOpen::Show | LookSequenceOpen::Play => player.update(cx, |p, cx| p.get_ready(cx)),
+            LookSequenceOpen::PlayFromStart => player.update(cx, |p, cx| p.play_soon(true, cx)),
         }
         self.player = Some(player);
         cx.notify();

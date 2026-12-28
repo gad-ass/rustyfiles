@@ -8688,7 +8688,7 @@ fn look(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             p,
             L::Images,
             t!("Bir kare dizisinin karesi açılınca"),
-            Some(t!("Numaralı kareler (kare.0001.png, kare.0002.png…) resmin altındaki düğmelerle film gibi oynar")),
+            Some(t!("Numaralı kareler (kare.0001.png…) film gibi oynar. Numarası dört haneden kısa olanlar (Slide1.png) oynat düğmesini bekler; EXR, DPX, HDR ve TGA beklemez")),
             ldropdown(
                 "look-sequence-open",
                 p,
