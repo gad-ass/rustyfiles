@@ -4136,7 +4136,17 @@ pub mod handover {
             std::fs::create_dir_all(&dir).unwrap();
             let exe = dir.join("sleep");
             std::fs::copy("/bin/sleep", &exe).unwrap();
-            let mut child = std::process::Command::new(&exe).arg("30").spawn().unwrap();
+            let started = std::time::Instant::now();
+            // (a process that another test starts during the copy holds the copy's handle for a moment, and Linux starts no program
+            // that is open for writing: "Text file busy")
+            let mut child = loop {
+                match std::process::Command::new(&exe).arg("30").spawn() {
+                    Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && started.elapsed() < Duration::from_secs(5) => {
+                        std::thread::sleep(Duration::from_millis(10))
+                    }
+                    child => break child.unwrap(),
+                }
+            };
             let seen = || std::fs::read_link(format!("/proc/{}/exe", child.id())).unwrap();
             assert!(!replaced(&seen()), "the same file is still there");
             std::fs::remove_file(&exe).unwrap();

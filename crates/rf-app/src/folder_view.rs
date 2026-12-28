@@ -3563,6 +3563,16 @@ impl FolderView {
         self.column_cache.insert(dir, Arc::new(rows));
     }
 
+    /// What a listing without a single item says.
+    fn empty_text(&self) -> &'static str {
+        // (a search that found nothing is no empty folder)
+        if self.filter.query.is_empty() && self.filter.picks.is_empty() && !matches!(self.location(), Location::Search { .. }) {
+            t!("Bu klasör boş")
+        } else {
+            t!("Eşleşen öğe yok")
+        }
+    }
+
     /// The rows a side column showed of the list's folder, while the list itself is still being read and has none.
     fn rows_until_read(&self) -> Option<Arc<Vec<Entry>>> {
         if self.view_mode != ViewMode::Columns || !self.loading || !self.visible.is_empty() {
@@ -3839,7 +3849,8 @@ impl FolderView {
         let next_dir = cursor_next.clone().or_else(|| {
             self.col_blank_next
                 .as_ref()
-                .filter(|_| keep)
+                // (nor after the last item is gone: the folder shown there was one of them)
+                .filter(|_| keep && !self.visible.is_empty())
                 .filter(|(parent, _)| Some(parent.as_path()) == cur.as_deref())
                 .map(|(_, child)| child.clone())
         });
@@ -3916,6 +3927,9 @@ impl FolderView {
                         .size_full()
                         .p_1(),
                 )
+                .when(count == 0 && !self.loading, |d| {
+                    d.child(div().absolute().inset_0().child(empty_state(p, L::FolderOpen, self.empty_text().to_string(), "")))
+                })
                 // the thin scrollbar of the other layouts (issue 560)
                 .when(count > 0, |d| d.child(Scrollbar::list("col-cur-scrollbar", &self.scroll, scrollbar_mode())))
                 .into_any_element()
@@ -9325,6 +9339,8 @@ impl FolderView {
             self.place_back = self.col_scrolls.get(&dir).map(|h| (dir.clone(), h.0.borrow().base_handle.offset().y));
             self.col_no_autoselect = Some(dir.clone());
             self.navigate(Location::Path(dir), cx);
+            // (the second click comes in the listing this one opened: without this no double click went up here)
+            self.first_click = self.first_click.take().map(|f| f.in_listing(self.load_serial));
         } else if !double {
             self.finish_col_pick(cx);
         } else if cx.global::<crate::settings::Settings>().double_click_up && !(ev.modifiers.control && self.ctrl_double_on(cx)) {
@@ -12821,10 +12837,8 @@ impl FolderView {
         } else if shown == 0 && self.loading && self.load_started.elapsed() >= SLOW_LOAD && self.rows_until_read().is_none() {
             let text = self.search_stage.map_or_else(|| t!("Yükleniyor…").to_string(), |s| s.text().to_string());
             empty_state(p, L::LoaderCircle, text, "").into_any_element()
-        } else if shown == 0 && !self.loading {
-            // (a search that found nothing is no empty folder)
-            let msg = if self.filter.query.is_empty() && self.filter.picks.is_empty() && !matches!(self.location(), Location::Search { .. }) { t!("Bu klasör boş") } else { t!("Eşleşen öğe yok") };
-            empty_state(p, L::FolderOpen, msg.to_string(), "").into_any_element()
+        } else if shown == 0 && !self.loading && !empty_keeps_columns(self.view_mode, self.current_dir().is_some()) {
+            empty_state(p, L::FolderOpen, self.empty_text().to_string(), "").into_any_element()
         } else if self.view_mode == ViewMode::Columns {
             self.render_columns(p, cx)
         } else if self.column_list(cx) {
@@ -15784,10 +15798,26 @@ fn is_earlier_column(current: Option<&Path>, dir: &Path) -> bool {
     current.is_some_and(|c| c != dir && c.starts_with(dir))
 }
 
+/// Whether an empty listing is said in its own column, beside the columns of the folders above it, and not over the whole view. WHY
+/// (discussion 7342): the columns went away with the last file of a folder, and only the address bar led back. A search or a tag has
+/// no columns beside it.
+fn empty_keeps_columns(mode: ViewMode, in_folder: bool) -> bool {
+    mode == ViewMode::Columns && in_folder
+}
+
 #[cfg(test)]
 mod earlier_column_tests {
     use super::is_earlier_column;
     use std::path::Path;
+
+    /// Discussion 7342: an empty folder keeps the columns before it.
+    #[test]
+    fn an_empty_folder_keeps_the_columns() {
+        use super::{ViewMode, empty_keeps_columns};
+        assert!(empty_keeps_columns(ViewMode::Columns, true));
+        assert!(!empty_keeps_columns(ViewMode::Columns, false), "search results");
+        assert!(!empty_keeps_columns(ViewMode::Details, true) && !empty_keeps_columns(ViewMode::Grid, true));
+    }
 
     /// Issue 2670: an item is dragged out of a side column by its path, so one that is no file on this PC is left to the selection's drag.
     #[test]
@@ -16975,6 +17005,13 @@ struct FirstClick {
     name: Option<Arc<str>>,
 }
 
+impl FirstClick {
+    /// The same click, when it opened the listing `load` itself and the second one is made there.
+    fn in_listing(self, load: u64) -> FirstClick {
+        FirstClick { load, ..self }
+    }
+}
+
 /// A click on an item in a column beside the list's own: the item, and when.
 struct ColPick {
     target: PathBuf,
@@ -18158,6 +18195,8 @@ mod double_click_tests {
         let on_empty = first(7, None);
         assert!(completes_double(Some(&on_empty), 7, None));
         assert!(!completes_double(Some(&on_empty), 8, None), "the folder was just opened: it is not left again");
+        // issue 318: the first click on the empty space of another column opens that column's folder, the second goes up from it
+        assert!(completes_double(Some(&on_empty.clone().in_listing(8)), 8, None));
         assert!(!completes_double(Some(&on_msi), 7, None) && !completes_double(Some(&on_empty), 7, Some("MSI")), "a row and the empty area are not the same thing");
     }
 
