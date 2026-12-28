@@ -581,7 +581,7 @@ impl FolderView {
         if self.location().path().is_some_and(|p| rf_win::network::server_root(p).is_some()) {
             return Vec::new();
         }
-        let paste_ok = crate::ops::cloud_clipboard() || rf_win::clipboard::can_paste();
+        let paste_ok = crate::ops::cloud_clipboard() || crate::archive_view::can_paste();
         if !with_items {
             let paste_ok = paste_ok && !self.lists_shares();
             return vec![
@@ -737,7 +737,7 @@ impl FolderView {
         {
             v.push(bridge_row(me, exe, file.clone()));
         }
-        if explorer_theme && (crate::ops::cloud_clipboard() || rf_win::clipboard::can_paste()) {
+        if explorer_theme && (crate::ops::cloud_clipboard() || crate::archive_view::can_paste()) {
             v.push(
                 Item::action(
                     t!("Yapıştır"),
@@ -981,8 +981,13 @@ impl FolderView {
         }
         // the converter's rows (pictures, archives, text and documents, PDF pages, tables, audio, video): the same rows the convert
         // ring offers while dragging
-        if mp.convert && !in_archive && let Some(rows) = convert_rows(items) {
+        let folders = self.selected_are_dirs();
+        if mp.convert && !in_archive && !folders && let Some(rows) = convert_rows(items) {
             v.push(Item::sub(t!("Dönüştür"), icon(L::Replace), rows));
+        }
+        // every picture in a folder (issue 1151). In the full menu only: whether the folder has any is not known before it is read
+        if full && mp.convert && !in_archive && folders && let Some(rows) = folder_convert_rows(items) {
+            v.push(Item::sub(t!("Resimleri dönüştür"), icon(L::Replace), rows));
         }
         // a .torrent file, with HyperDownload installed: downloaded next to it
         if items.len() == 1
@@ -1145,7 +1150,9 @@ impl FolderView {
         let group = self.group;
         let mp = cx.global::<crate::settings::Settings>().menu.clone();
         let mut v: Vec<Item> = Vec::new();
-        v.push(Item::sub(t!("Sayfa düzeni"), icon(L::LayoutGrid), layout_items(me, mode, self.grid_style, cx)));
+        if mp.layout {
+            v.push(Item::sub(t!("Sayfa düzeni"), icon(L::LayoutGrid), layout_items(me, mode, self.grid_style, cx)));
+        }
         if mp.sort {
             let mut sort_menu = sort_items(me, sort, self.sort_offers(cx), self.property_sort_items(me, cx));
             if self.can_pin_folder_layout(cx) {
@@ -1886,6 +1893,17 @@ fn convert_targets(items: &[PathBuf]) -> Vec<rf_convert::PictureFormat> {
     rf_convert::picture_targets(exts.iter().map(String::as_str))
 }
 
+/// The "Resimleri dönüştür" submenu's rows for `folders`: every picture format, since what is in them is read only when one is
+/// chosen. None for a folder that has no path of its own (on a phone, on an FTP server).
+fn folder_convert_rows(folders: &[PathBuf]) -> Option<Vec<Item>> {
+    if folders.is_empty() || !folders.iter().all(|p| p.is_absolute() && !rf_win::ftp::is_remote(p)) {
+        return None;
+    }
+    let mut rows = picture_format_rows(folders, &rf_convert::PictureFormat::ALL);
+    rows.extend(options_hint());
+    Some(rows)
+}
+
 /// The archive formats a selection of archives can be turned into: zip, 7z and tar.zst, less the one every item already is. Empty
 /// when an item is no archive rustyfiles reads (told by the name, as for pictures).
 fn archive_convert_targets(items: &[PathBuf]) -> Vec<rf_archive::Format> {
@@ -2177,10 +2195,10 @@ fn archive_convert_menu(items: &[PathBuf], targets: &[rf_archive::Format]) -> Ve
         .collect()
 }
 
-/// The "Dönüştür" submenu: one row a target format. A click converts every selected picture, next to its original, as the
-/// options last chosen say; a click with Shift held asks for the options first (quality, size). The last row says so.
-fn convert_menu(items: &[PathBuf], targets: &[rf_convert::PictureFormat]) -> Vec<Item> {
-    let mut rows: Vec<Item> = targets
+/// One row a target format. A click converts every picture of `items` (pictures, or folders of them), next to its original, as the
+/// options last chosen say; a click with Shift held asks for the options first (quality, size).
+fn picture_format_rows(items: &[PathBuf], targets: &[rf_convert::PictureFormat]) -> Vec<Item> {
+    targets
         .iter()
         .map(|&format| {
             let items = items.to_vec();
@@ -2195,7 +2213,17 @@ fn convert_menu(items: &[PathBuf], targets: &[rf_convert::PictureFormat]) -> Vec
                 }
             })
         })
-        .collect();
+        .collect()
+}
+
+/// The last row of the picture rows: that Shift+click asks for the options.
+fn options_hint() -> [Item; 2] {
+    [Item::Separator, Item::action(t!("Shift+tık: seçenekler"), MenuIcon::None, |_, _| {}).enabled(false)]
+}
+
+/// The "Dönüştür" submenu of pictures: the formats, then the one they are in already.
+fn convert_menu(items: &[PathBuf], targets: &[rf_convert::PictureFormat]) -> Vec<Item> {
+    let mut rows = picture_format_rows(items, targets);
     // the format the files are in already (issue 2847: a smaller JPEG of a JPEG). It always asks for the options first, hence the "…":
     // at the usual ones the copy would only be the same again, a little worse
     let exts: Vec<String> = items.iter().map(|p| rf_convert::ext_of(p)).collect();
@@ -2203,8 +2231,7 @@ fn convert_menu(items: &[PathBuf], targets: &[rf_convert::PictureFormat]) -> Vec
         let items = items.to_vec();
         rows.push(Item::action(format!("{}…", own.label()), icon(L::FileImage), move |window, cx| convert_options_dialog(items.clone(), own, window, cx)));
     }
-    rows.push(Item::Separator);
-    rows.push(Item::action(t!("Shift+tık: seçenekler"), MenuIcon::None, |_, _| {}).enabled(false));
+    rows.extend(options_hint());
     rows
 }
 
@@ -2244,7 +2271,7 @@ fn convert_options(format: rf_convert::PictureFormat, quality: usize, side: usiz
 
 #[cfg(test)]
 mod convert_tests {
-    use super::{archive_convert_targets, convert_options, convert_sides};
+    use super::{archive_convert_targets, convert_options, convert_sides, folder_convert_rows};
 
     #[test]
     fn archives_are_offered_the_other_archive_formats() {
@@ -2256,6 +2283,16 @@ mod convert_tests {
         assert_eq!(archive_convert_targets(&[p("a.zip"), p("b.7z")]), [Format::Zip, Format::SevenZ, Format::TarZst], "a mixed selection");
         assert!(archive_convert_targets(&[p("a.zip"), p("b.txt")]).is_empty(), "not all archives");
         assert!(archive_convert_targets(&[]).is_empty());
+    }
+
+    /// Issue 1151: a folder is offered every format, and the hint; one that is not on a drive is offered nothing.
+    #[test]
+    fn a_folder_is_offered_every_picture_format() {
+        let here = std::env::temp_dir();
+        let rows = folder_convert_rows(&[here.join("a"), here.join("b.png")]).unwrap();
+        assert_eq!(rows.len(), rf_convert::PictureFormat::ALL.len() + 2);
+        assert!(folder_convert_rows(&[here, "ftp://nas/photos".into()]).is_none());
+        assert!(folder_convert_rows(&[]).is_none());
     }
 
     #[test]
@@ -2930,7 +2967,7 @@ fn strip_bracket_key(title: &str) -> &str {
         let inner = t.strip_suffix(close)?;
         let at = inner.rfind(open)?;
         let key = &inner[at + open.len_utf8()..];
-        (key.chars().count() == 1 && key.chars().all(|c| c.is_alphanumeric())).then(|| t[..at].trim_end())
+        (key.chars().count() == 1 && key.chars().all(|c| c.is_alphanumeric() || c.is_ascii_punctuation())).then(|| t[..at].trim_end())
     };
     cut('(', ')').or_else(|| cut('（', '）')).unwrap_or(t)
 }
@@ -3115,6 +3152,7 @@ mod twin_tests {
         // issue 902: an East Asian menu writes the access key after the title
         assert_eq!(twins(&t(&["Bandizip"]), &t(&["Bandizip(&B)"]), false), (vec![true], vec![false]));
         assert_eq!(twins(&t(&["Bandizip"]), &t(&["Bandizip (&B)"]), false), (vec![true], vec![false]));
+        assert_eq!(twins(&t(&["Tool"]), &t(&["Tool(&`)"]), false), (vec![true], vec![false]));
         // (a real word in brackets is no access key)
         assert_eq!(twins(&t(&["Open"]), &t(&["Open (new)"]), false), (vec![true], vec![true]));
     }

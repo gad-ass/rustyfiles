@@ -515,6 +515,8 @@ pub mod dock {
             pub fn from_xywh(x: i32, y: i32, w: i32, h: i32) -> Self {
                 Self { left: x, top: y, right: x + w, bottom: y + h }
             }
+            pub fn width(&self) -> i32 { self.right - self.left }
+            pub fn height(&self) -> i32 { self.bottom - self.top }
             pub fn contains(&self, x: i32, y: i32) -> bool {
                 x >= self.left && x < self.right && y >= self.top && y < self.bottom
             }
@@ -992,8 +994,8 @@ pub mod preview_host {
         pub position: f64,
         pub duration: f64,
     }
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum MediaEvent { Playing(bool), DoubleClick }
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum MediaEvent { Playing(bool), DoubleClick, Failed(std::path::PathBuf) }
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum HandlerLookup {
         Found(u32),

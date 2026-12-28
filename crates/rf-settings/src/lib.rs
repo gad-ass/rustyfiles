@@ -979,6 +979,8 @@ pub struct MenuPrefs {
     pub refresh: bool,
     /// Show the "Show hidden items" item in the context menu.
     pub show_hidden: bool,
+    /// Show "Layout" in the empty space's menu (issue 1465); the toolbar's layout button stays.
+    pub layout: bool,
     /// Show "Sort" in the empty space's menu (issue 5203); the toolbar's sort button and the column headers stay.
     pub sort: bool,
     /// Show "Group by" there.
@@ -1025,6 +1027,7 @@ impl Default for MenuPrefs {
             properties: true,
             refresh: true,
             show_hidden: true,
+            layout: true,
             sort: true,
             group_by: true,
             disk_usage: true,
@@ -1290,12 +1293,17 @@ pub struct Settings {
     pub sidebar_open: bool,
     /// The sidebar as a narrow strip of icons (drag it narrow to get there).
     pub sidebar_rail: bool,
+    /// The strip opens into the full sidebar, over the files, while the pointer rests on it.
+    pub sidebar_rail_opens_on_hover: bool,
+    /// The sidebar goes from the top of the window to the bottom, with the tabs and the address row beside it instead of over it (off;
+    /// issue 3576). The narrow strip of icons stays under them: its panel opens over the list.
+    pub sidebar_full_height: bool,
     /// Pane widths (drag the pane edge to resize).
     pub sidebar_width: f32,
     /// Width used only while the Windows File Explorer look is enabled.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub explorer_sidebar_width: Option<f32>,
-    /// Sidebar sections the user turned off ("drives", "devices", "cloud", "libraries", "network", "tags").
+    /// Sidebar sections the user turned off ("home", "drives", "devices", "cloud", "libraries", "network", "tags", "recycle").
     pub sidebar_hidden: Vec<String>,
     /// Set once a build where "devices" has a switch of its own has read the file (see `migrate`).
     pub sidebar_devices_split: bool,
@@ -1422,6 +1430,9 @@ pub struct Settings {
     /// The file's details under its preview (type, size, dates, location, the hash button). Asked for on the rustyfiles Discord: "Hope
     /// the Properties can have an option to hide".
     pub preview_details: bool,
+    /// An RGB histogram of the picture displayed in the right pane.
+    #[serde(skip_serializing_if = "is_false")]
+    pub preview_histogram: bool,
     /// The preview pane lists what is in the selected folder (issue 4163). Off.
     pub preview_folder_contents: bool,
     pub preview_autoplay_video: bool,
@@ -1454,6 +1465,10 @@ pub struct Settings {
     /// The drives that are not listed (the sidebar, the Home page, the address bar's list of drives), as letters ("V"). A drive
     /// Explorer hides by its own policy is hidden too, without being named here (`rf_win::drives::visible_drives`).
     pub hidden_drives: Vec<String>,
+    /// The sidebar's drives in the order the user dragged them into, by their roots (`D:\`; issue 2779). Empty: by letter, as Windows
+    /// lists them. A drive that is away keeps its place in it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub drive_order: Vec<PathBuf>,
     /// Cloud and WSL places taken off the sidebar one by one (their paths). Issue 141: "a way to hide a single entry in that section
     /// (right click > Hide), like "Hidden drives"".
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1680,6 +1695,8 @@ pub struct Settings {
     /// The pointer on a dual-pane tab whose title names only the active pane: a card folds out under the tab with the other pane's
     /// folder, so the second pane of a tab can be told without switching to it. Off.
     pub dual_pane_tab_card: bool,
+    /// In dual pane each pane has its folders, files and selection under it, not only the active one's in the status bar. Off.
+    pub dual_pane_status: bool,
     /// The share of the tab the first pane takes (the left one, or the upper one when stacked): the divider between the two panes is
     /// dragged (issue 284: "I kept trying to drag the middle divider, but I cannot"). 0.5 is the middle.
     pub dual_pane_split: f32,
@@ -1707,6 +1724,8 @@ pub struct Settings {
     pub folder_animations: FolderAnimPref,
     /// Those transitions also play on a switch to a tab that is already open (on, as it always was; issue 6109).
     pub folder_animations_on_tabs: bool,
+    /// How fast they run, in percent of their usual speed (100: as they always ran), as [`Settings::dock_animation_speed`].
+    pub folder_animation_speed: u8,
     /// Extend the Windows File Explorer look to the navigation, toolbar, and file-list appearance.
     pub windows_file_explorer_theme: bool,
     pub menu_material: MenuMaterial,
@@ -1720,6 +1739,8 @@ pub struct Settings {
     /// Menus at the size of Windows' own: rows 24 px apart (Windows' classic menu: 22), 12 px text, narrower (issue 693, 6489).
     /// Works on its own, including for the desktop context menu.
     pub compact_menus: bool,
+    /// Close open context menu submenus shortly after the pointer leaves every open menu panel (issue 6491). Off by default.
+    pub menu_close_submenu_on_leave: bool,
     /// With the Windows File Explorer look, the command bar stands over the list only, as without that look, instead of across the
     /// window over the sidebar too (issue 693).
     pub commandbar_over_list: bool,
@@ -1934,6 +1955,8 @@ pub struct Settings {
     pub windows_preview_icons: Option<PlaceholderIconsPref>,
     /// The bookmarks bar under the address bar (`bookmarks`, issue 694).
     pub bookmarks_bar: bool,
+    /// The bar in the Open / Save dialogs too (off; it needs `bookmarks_bar`).
+    pub bookmarks_bar_in_dialogs: bool,
     /// A bookmark dragged along the bar takes its new place while it is dragged, the others making room, as tabs do in a browser,
     /// instead of a line where it will go.
     pub bookmarks_live_drag: bool,
@@ -2018,6 +2041,11 @@ pub struct Settings {
     /// Home's recent list also shows the files that arrived lately: new in Downloads, or copied onto this PC (issue 421); off, only
     /// what was opened (issue 563).
     pub recent_arrivals: bool,
+    /// Skip matching files on Home only. Keep the list when switched off so a user can temporarily show everything.
+    pub recent_filter_enabled: bool,
+    pub recent_excluded_exts: String,
+    /// Paused entries stay in the list, in the same position, even when the whole filter is off.
+    pub recent_paused_exts: Vec<String>,
     /// A folder's tab shows its whole path (smaller, shortened from the front) instead of its name (issue 162).
     pub tab_shows_path: bool,
     /// Explorer windows that other programs open are closed and their place opened here (issue 37). Off by default; a new install's
@@ -2215,6 +2243,9 @@ pub struct Settings {
     pub address_slashes: bool,
     /// Double-clicking a ZIP/7z/tar opens it like a folder (read-only).
     pub browse_archives: bool,
+    /// Double-clicking a disk image (`.iso`) lets Windows mount it as a drive when Windows has a "mount" verb for it, instead of
+    /// opening it like a folder (issue 6693).
+    pub mount_disk_images_on_open: bool,
     /// Double-clicking an archive extracts it, as a click on "Çıkar" does (`quick_extract`), whatever `browse_archives` says (issue 3055).
     pub extract_on_open: bool,
     /// Keep passwords entered for encrypted archives in memory for the current session (on by default, issue 3484).
@@ -2319,6 +2350,9 @@ pub struct Settings {
     /// With nothing typed, HyperSearch lists what was opened lately; off: it shows nothing until something is typed (issue 41:
     /// "Add an option to show/hide recent searches").
     pub quick_search_recent: bool,
+    /// Keys of the user's own ("shift-space") that open and close the preview of the selected file in HyperSearch, as Space does in a
+    /// folder; Esc then closes an open preview before the search. Empty by default: Shift+Enter alone previews.
+    pub quick_search_preview_keys: String,
     /// A tap of the Windows key alone opens HyperSearch instead of Start, Windows' or ours (issue 5062). Off by default. It needs
     /// `quick_search`, and works with and without the Dock.
     pub quick_search_win_key: bool,
@@ -2336,6 +2370,9 @@ pub struct Settings {
     /// tree when it is shown (its own keys), the left pane and the right one of a split tab. Off: Tab walks the address bar, the tree
     /// and the list, as before.
     pub tab_focus_cycle: bool,
+    /// The third choice of what Tab does (discussion 6379): in a split tab, Tab and Shift+Tab in the file list go to the other pane.
+    /// With one pane they do what they did. `tab_focus_cycle` wins when both are on.
+    pub tab_switches_panes: bool,
     /// Win+. opens our emoji panel independently of Start and clipboard history.
     pub emoji_panel: bool,
     /// Keep the emoji panel open after inserting an emoji, kaomoji or symbol instead of closing immediately (issue 5761).
@@ -2356,6 +2393,8 @@ pub struct Settings {
     pub dock_maximized_backdrop: DockMaximizedBackdrop,
     /// Keep the chosen backdrop bar active even without a maximised window (still hidden in full screen and while tucked; issue 984).
     pub dock_backdrop_always: bool,
+    /// The look the one bar had when it was last turned off, so that turning it on again gives it back (`Off`: none yet, the merged glass).
+    pub dock_bar_before: DockMaximizedBackdrop,
     /// The three islands are drawn as one Dock: one continuous glass pill behind them while each island keeps its own settings,
     /// contents and behaviour (Settings › Dock › Dock style, "Tek ada"; issues 1864, 3385).
     pub dock_unified: bool,
@@ -2437,6 +2476,9 @@ pub struct Settings {
     /// The dock hides at the bottom of the screen and comes up when the pointer reaches the edge (off; issue 112). It reserves no
     /// band then: windows use the whole screen.
     pub dock_autohide: bool,
+    /// With auto-hide on: the dock's band stays reserved while it is hidden (off), so reaching for the buttons along the bottom of a
+    /// maximised window does not bring the dock up. Only with `dock_reserve`.
+    pub dock_autohide_keep_room: bool,
     /// With auto-hide on: the dock hides only while a window lies where it stands, and comes back up when that window is minimised,
     /// closed or moved away (off: it hides whenever the pointer leaves it). A user on Discord, 2026-11-20.
     pub dock_autohide_windows: bool,
@@ -2596,6 +2638,10 @@ pub struct Settings {
     pub dock_icon_gap: u8,
     /// The size of the window previews over the Dock's icons, in percent of the normal (issue 463): 80, 100, 130 or 160.
     pub dock_preview_size: u8,
+    /// Time on a running app's icon before the first preview opens (0 to 500 ms).
+    pub dock_preview_open_ms: u16,
+    /// Time on another app's icon before the preview switches (0 to 200 ms).
+    pub dock_preview_switch_ms: u16,
     /// How long the hover preview stays after the pointer leaves the icon or the preview, in ms (220 to 500; default 300; issue 6202).
     /// Clamped above `SWAP_MS` (200) where it is applied so an open preview does not close before a swap.
     pub dock_preview_close_ms: u16,
@@ -2978,6 +3024,8 @@ impl Default for Settings {
             dialog_auto_jump: false,
             sidebar_open: true,
             sidebar_rail: false,
+            sidebar_rail_opens_on_hover: true,
+            sidebar_full_height: false,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             sidebar_text_percent: 0,
             sidebar_icon_px: 16,
@@ -3031,6 +3079,7 @@ impl Default for Settings {
             pinned_names: Vec::new(),
             folder_aliases: Default::default(),
             hidden_drives: Vec::new(),
+            drive_order: Vec::new(),
             hidden_places: Vec::new(),
             accent_color: String::new(),
             accent_active_tab: false,
@@ -3122,6 +3171,7 @@ impl Default for Settings {
             pane_nav_buttons: false,
             dual_pane_tab_titles: false,
             dual_pane_tab_card: false,
+            dual_pane_status: false,
             dual_pane_split: 0.5,
             menu: MenuPrefs::default(),
             convert_defaults: Default::default(),
@@ -3134,11 +3184,13 @@ impl Default for Settings {
             selection_fade_ms: default_selection_fade_ms(),
             folder_animations: FolderAnimPref::Off,
             folder_animations_on_tabs: true,
+            folder_animation_speed: 100,
             windows_file_explorer_theme: false,
             menu_material: MenuMaterial::default(),
             compact_window: false,
             explorer_metrics: false,
             compact_menus: false,
+            menu_close_submenu_on_leave: false,
             commandbar_over_list: false,
             commandbar_on_home: false,
             commandbar_on_home_explorer_look: true,
@@ -3225,6 +3277,7 @@ impl Default for Settings {
             windows_placeholder_icons: PlaceholderIconsPref::Off,
             windows_preview_icons: None,
             bookmarks_bar: false,
+            bookmarks_bar_in_dialogs: false,
             bookmarks_live_drag: true,
             bookmarks_bar_tab_height: false,
             show_overlays: true,
@@ -3259,6 +3312,9 @@ impl Default for Settings {
             pinch_zoom: false,
             swipe_history: false,
             recent_arrivals: true,
+            recent_filter_enabled: false,
+            recent_excluded_exts: ".lock".into(),
+            recent_paused_exts: Vec::new(),
             tab_shows_path: false,
             catch_explorer_windows: false,
             theme_folder: String::new(),
@@ -3267,6 +3323,7 @@ impl Default for Settings {
             before_bundle: None,
             tab_terminal_button: true,
             preview_details: true,
+            preview_histogram: false,
             preview_folder_contents: false,
             preview_autoplay_video: false,
             preview_autoplay_audio: false,
@@ -3341,6 +3398,7 @@ impl Default for Settings {
             address_real_names: false,
             address_slashes: false,
             browse_archives: true,
+            mount_disk_images_on_open: false,
             extract_on_open: false,
             archive_remember_passwords: true,
             quick_compress: QuickCompress::Zip,
@@ -3382,12 +3440,14 @@ impl Default for Settings {
             quick_search_bookmarks: true,
             quick_search_file_limit: crate::DEFAULT_FILE_RESULT_LIMIT,
             quick_search_recent: true,
+            quick_search_preview_keys: String::new(),
             quick_search_win_key: false,
             quick_search_bar: false,
             quick_search_allow_fullscreen: false,
             quick_search_bar_moved: None,
             palette_folder_history: true,
             tab_focus_cycle: false,
+            tab_switches_panes: false,
             emoji_panel: false,
             emoji_panel_stay_open: false,
             usb_stop_hotkey: false,
@@ -3396,6 +3456,7 @@ impl Default for Settings {
             dock_reserve: true,
             dock_maximized_backdrop: DockMaximizedBackdrop::Off,
             dock_backdrop_always: false,
+            dock_bar_before: DockMaximizedBackdrop::Off,
             dock_unified: false,
             dock_backdrop_hide_maximized: false,
             dock_bar_app_theme: false,
@@ -3426,6 +3487,7 @@ impl Default for Settings {
             dock_other_same: true,
             dock_other_size: 100,
             dock_autohide: false,
+            dock_autohide_keep_room: false,
             dock_autohide_windows: false,
             dock_autohide_search: false,
             dock_autohide_delay: 9,
@@ -3480,6 +3542,8 @@ impl Default for Settings {
             dock_edge_gap: 4,
             dock_icon_gap: 10,
             dock_preview_size: 100,
+            dock_preview_open_ms: 80,
+            dock_preview_switch_ms: 200,
             dock_preview_close_ms: 300,
             dock_preview_near: false,
             dock_ignored_apps: String::new(),
@@ -3636,6 +3700,8 @@ pub static MAIN_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 
 pub static ANIM: AtomicU8 = AtomicU8::new(0);
 pub static FOLDER_ANIM: AtomicU8 = AtomicU8::new(0);
+/// [`Settings::folder_animation_speed`], read by [`folder_animation_speed`].
+pub static FOLDER_ANIM_SPEED: AtomicU8 = AtomicU8::new(100);
 
 /// [`Settings::dock_hypertask`], read by the Dock's actions (where there is no `App`).
 pub static DOCK_HYPERTASK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -3680,6 +3746,11 @@ pub fn folder_animations() -> FolderAnimPref {
     FolderAnimPref::from_u8(FOLDER_ANIM.load(Ordering::Relaxed))
 }
 
+/// How fast the folder transitions run, in percent ([`Settings::folder_animation_speed`] as written).
+pub fn folder_animation_speed() -> u8 {
+    FOLDER_ANIM_SPEED.load(Ordering::Relaxed)
+}
+
 /// "Solid" background material: the palette paints an opaque window background. Also on a Windows without materials, whatever the
 /// setting says and in every process (a side process that never loads these settings asks too).
 /// Settings › Right-click menu › "rustyfiles' menu on Recent items", read by the list's selection (where there is no `App`).
@@ -3715,6 +3786,16 @@ pub fn list_text_px(window: &Window) -> Pixels {
 /// Settings › "Compact menus": read by the menus' measures, where there is no `App` at hand.
 pub fn compact_menus() -> bool {
     COMPACT_MENUS.load(Ordering::Relaxed)
+}
+
+static MENU_CLOSE_SUBMENU_ON_LEAVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn menu_close_submenu_on_leave() -> bool {
+    MENU_CLOSE_SUBMENU_ON_LEAVE.load(Ordering::Relaxed)
+}
+
+pub fn set_menu_close_submenu_on_leave(on: bool) {
+    MENU_CLOSE_SUBMENU_ON_LEAVE.store(on, Ordering::Relaxed);
 }
 
 /// Settings › Appearance › "Text size" as the base size (rem) of a window: the popup menus and lists open windows of their own, which
@@ -4301,12 +4382,27 @@ impl Settings {
         self.windows_preview_icons.unwrap_or(self.windows_placeholder_icons)
     }
 
-    /// Toggles `dock_backdrop_always`; turning it on while `dock_maximized_backdrop` is `Off` automatically selects `MergeBar`
+    /// Toggles `dock_backdrop_always`; turning it on while `dock_maximized_backdrop` is `Off` automatically selects a look
     /// in the same write so the full-width bar activates immediately (issue 984).
     pub fn set_dock_backdrop_always(&mut self, on: bool) {
         self.dock_backdrop_always = on;
-        if on && !self.dock_maximized_backdrop.is_on() {
-            self.dock_maximized_backdrop = DockMaximizedBackdrop::MergeBar;
+        if on {
+            self.need_dock_bar();
+        }
+    }
+
+    /// The one bar needs a look: with none it gets the one it had before, or the merged glass.
+    pub fn need_dock_bar(&mut self) {
+        if !self.dock_maximized_backdrop.is_on() {
+            self.dock_maximized_backdrop = if self.dock_bar_before.is_on() { self.dock_bar_before } else { DockMaximizedBackdrop::MergeBar };
+        }
+    }
+
+    /// No bar any more, always or while a window is maximised. Its look is kept for the next time.
+    pub fn drop_dock_bar(&mut self) {
+        self.dock_backdrop_always = false;
+        if self.dock_maximized_backdrop.is_on() {
+            self.dock_bar_before = std::mem::replace(&mut self.dock_maximized_backdrop, DockMaximizedBackdrop::Off);
         }
     }
 
@@ -4574,6 +4670,28 @@ mod preview_prefetch_tests {
             let text = toml::to_string(&settings).unwrap();
             let loaded: Settings = toml::from_str(&text).unwrap();
             assert_eq!(loaded.preview_prefetch_jpeg, enabled);
+        }
+    }
+}
+
+#[cfg(test)]
+mod recent_filter_tests {
+    use super::Settings;
+
+    #[test]
+    fn filtering_is_opt_in_and_remembers_paused_extensions() {
+        assert!(!Settings::default().recent_filter_enabled);
+        let mut settings: Settings = toml::from_str("recent_arrivals = true").unwrap();
+        assert!(!settings.recent_filter_enabled);
+        assert_eq!(settings.recent_excluded_exts, ".lock");
+        settings.recent_excluded_exts = ".lock;.bak".into();
+        settings.recent_paused_exts = vec![".bak".into()];
+        for enabled in [true, false] {
+            settings.recent_filter_enabled = enabled;
+            let loaded: Settings = toml::from_str(&toml::to_string(&settings).unwrap()).unwrap();
+            assert_eq!(loaded.recent_filter_enabled, enabled);
+            assert_eq!(loaded.recent_excluded_exts, ".lock;.bak");
+            assert_eq!(loaded.recent_paused_exts, [".bak"]);
         }
     }
 }

@@ -40,7 +40,8 @@ pub struct EditStats {
     pub added_files: u64,
     /// Folders added (including the ones inside added folders).
     pub added_dirs: u64,
-    /// Top-level added items that were auto-renamed (`name (2).ext`) because the name existed.
+    /// Added items that were auto-renamed (`name (2).ext`) because the name existed: top-level ones, and in a folder that went
+    /// into one that is there, a file whose name a folder has or the other way round.
     pub renamed: u64,
     /// Archive entries removed (a deleted folder counts all of its entries).
     pub removed: u64,
@@ -88,6 +89,58 @@ pub fn add(
 struct AddTargets {
     exact: HashMap<String, crate::ArchiveEntry>,
     folded: HashMap<String, String>,
+    /// Everything below those names: the path as stored, and whether it is a folder.
+    below: Vec<(String, bool)>,
+}
+
+/// What the folders an added folder goes into hold already, by the path of each.
+#[derive(Default)]
+struct There {
+    /// Whether it is a folder (one with no entry of its own too).
+    dir: HashMap<String, bool>,
+    /// The stored path by its folder's path and its own name in lower case.
+    folded: HashMap<String, String>,
+}
+
+impl There {
+    fn of(targets: &AddTargets) -> There {
+        let mut there = There::default();
+        for (path, is_dir) in &targets.below {
+            there.put(path, *is_dir);
+            let mut up = path.as_str();
+            while let Some((dir, _)) = up.rsplit_once('/') {
+                if there.dir.insert(dir.to_string(), true) == Some(true) {
+                    break;
+                }
+                there.fold(dir);
+                up = dir;
+            }
+        }
+        there
+    }
+
+    fn put(&mut self, path: &str, is_dir: bool) {
+        *self.dir.entry(path.to_string()).or_default() |= is_dir;
+        self.fold(path);
+    }
+
+    fn fold(&mut self, path: &str) {
+        self.folded.entry(folded_name(path)).or_insert_with(|| path.to_string());
+    }
+
+    /// What `path` would meet: the exact name first, then one that differs only in case (as [`AddTargets::get`]).
+    fn get(&self, path: &str) -> Option<(&str, bool)> {
+        let (path, is_dir) = self.dir.get_key_value(path).or_else(|| self.dir.get_key_value(self.folded.get(&folded_name(path))?))?;
+        Some((path, *is_dir))
+    }
+}
+
+/// `path` with its last name in lower case.
+fn folded_name(path: &str) -> String {
+    match path.rsplit_once('/') {
+        Some((dir, name)) => format!("{dir}/{}", name.to_lowercase()),
+        None => path.to_lowercase(),
+    }
 }
 
 impl AddTargets {
@@ -111,6 +164,7 @@ fn add_targets(archive: &Path, inner: &str, opts: &Options) -> Result<AddTargets
             targets.exact.entry(top.to_string()).or_insert_with(|| crate::ArchiveEntry {
                 path: join(inner, top), size: 0, packed: 0, is_dir: true, modified_ms: 0, encrypted: false, is_link: false,
             });
+            targets.below.push((n, e.is_dir));
         }
     }
     Ok(targets)
@@ -132,8 +186,10 @@ pub fn add_clashes(archive: &Path, sources: &[PathBuf], inner_dir: &str, opts: &
 }
 
 /// [`add`], with `taken` saying what becomes of an added item whose top-level name is already in `inner_dir` (given that name as
-/// added): [`crate::Taken::Replace`] takes the old entry out (a folder with everything below it), [`crate::Taken::Skip`] leaves the
-/// item out, [`crate::Taken::As`] adds it under that name, [`crate::Taken::KeepBoth`] numbers it as [`add`] does.
+/// added): [`crate::Taken::Replace`] takes the old entry out, [`crate::Taken::Skip`] leaves the item out, [`crate::Taken::As`] adds
+/// it under that name, [`crate::Taken::KeepBoth`] numbers it as [`add`] does. A folder that replaces a folder goes into it, as on a
+/// disk: its files take the place of those of the same path, and what else the old one holds stays. A file never replaces a folder, or a
+/// folder a file: both stay. (It took all of the old one out, and an archive has no Recycle Bin and no Undo.)
 ///
 /// WHY (Discord thread 1584951157380485440): a file pasted into a .zip over one of the same name always came in as "name (2)", with
 /// no way to replace the one inside, as Explorer's ZIP folder and a plain folder ask.
@@ -256,9 +312,10 @@ fn add_waited(
     // Resolve top-level collisions, then move everything under `inner`.
     let mut tops: Vec<(String, String)> = Vec::new(); // (old top, new top)
     let mut renamed = 0u64;
-    // the entries a replaced item takes the place of (as stored, under `inner`), and the items left out
-    let mut replaced: Vec<String> = Vec::new();
+    let mut replaced_files: HashSet<String> = HashSet::new();
     let mut skipped: HashSet<String> = HashSet::new();
+    // the added folders that go into one that is there: where each of their folders goes
+    let mut merged: HashMap<String, String> = HashMap::new();
     for it in &items {
         let top = it.name.split('/').next().unwrap_or("").to_string();
         if tops.iter().any(|(o, _)| *o == top) || skipped.contains(&top) {
@@ -272,8 +329,15 @@ fn add_waited(
                     skipped.insert(top);
                     continue;
                 }
+                crate::Taken::Replace if is_dir && target.is_dir => {
+                    merged.insert(top.clone(), target.path.clone());
+                    tops.push((top, new));
+                    continue;
+                }
+                // (a file where a folder is, or the other way round: both stay, as on a disk)
+                crate::Taken::Replace if is_dir != target.is_dir => {}
                 crate::Taken::Replace => {
-                    replaced.push(target.path.clone());
+                    replaced_files.insert(target.path.clone());
                     tops.push((top, new));
                     continue;
                 }
@@ -298,7 +362,42 @@ fn add_waited(
     if items.is_empty() {
         return Ok(EditStats::default());
     }
-    for it in &mut items {
+    let mut there = if merged.is_empty() { There::default() } else { There::of(&targets) };
+    // the names that come in: a number is free only when none of them has it either, before or after this one
+    let coming: HashSet<String> = if merged.is_empty() { HashSet::new() } else { items.iter().map(|it| folded_name(&it.name)).collect() };
+    items.retain_mut(|it| {
+        if merged.contains_key(&it.name) {
+            return false; // the folder that is there stays
+        }
+        // (a folder comes before what is in it)
+        if let Some((dir, name)) = it.name.rsplit_once('/')
+            && let Some(at) = merged.get(dir)
+        {
+            let mut new = join(at, name);
+            match there.get(&new).map(|(path, is_dir)| (path.to_string(), is_dir)) {
+                Some((path, true)) if it.is_dir => {
+                    merged.insert(it.name.clone(), path);
+                    return false;
+                }
+                Some((path, false)) if !it.is_dir => {
+                    replaced_files.insert(path);
+                }
+                // a file where a folder is, or the other way round: both stay, as on a disk
+                Some(_) => {
+                    let (stem, ext) = if it.is_dir { (name, "") } else { split_name(name) };
+                    let free = |name: &String| there.get(&join(at, name)).is_none() && !coming.contains(&folded_name(&format!("{dir}/{name}")));
+                    new = join(at, &(2..).map(|n| format!("{stem} ({n}){ext}")).find(free).expect("a free number"));
+                    there.put(&new, it.is_dir);
+                    renamed += 1;
+                }
+                None => {}
+            }
+            if it.is_dir {
+                merged.insert(it.name.clone(), new.clone());
+            }
+            it.name = new;
+            return true;
+        }
         let (top, rest) = match it.name.split_once('/') {
             Some((t, r)) => (t.to_string(), Some(r.to_string())),
             None => (it.name.clone(), None),
@@ -309,15 +408,16 @@ fn add_waited(
             None => new.clone(),
         };
         it.name = join(&inner, &name);
+        true
+    });
+    if items.is_empty() {
+        return Ok(EditStats::default());
     }
 
     let added_files = items.iter().filter(|i| !i.is_dir).count() as u64;
     let added_dirs = items.iter().filter(|i| i.is_dir).count() as u64;
-    let below: Vec<String> = replaced.iter().map(|r| format!("{r}/")).collect();
-    let removed = |name: &str| {
-        let n = norm(name);
-        replaced.iter().zip(&below).any(|(r, b)| n == *r || n.starts_with(b.as_str()))
-    };
+    // A ZIP can hold "Photos", "Photos/" and "Photos/one.jpg". Replacing the file must leave the other two alone.
+    let removed = |name: &str| !name.ends_with(['/', '\\']) && replaced_files.contains(&norm(name));
     let info = rewrite(archive, opts, &removed, &|_| None, items, progress, cancelled)?;
     Ok(EditStats { added_files, added_dirs, renamed, removed: info.removed, archive_bytes: info.archive_bytes })
 }
@@ -624,10 +724,10 @@ fn rewrite_zip(
         encrypted |= f.encrypted();
         let name = names.name(f.name_raw(), f.name().context(crate::tr::tr("Zip girdi adı çözülemedi"))?).into_owned();
         if !removed(&name) {
-            keep_bytes += f.compressed_size();
+            keep_bytes = keep_bytes.saturating_add(f.compressed_size());
         }
     }
-    ctx.total += keep_bytes;
+    ctx.total = ctx.total.saturating_add(keep_bytes);
     // A file added to a protected archive is protected too, with the password the archive has: without one it went in for anyone to
     // read, and with a mistyped one the archive ended up with two passwords (a private security report).
     if encrypted && items.iter().any(|i| !i.is_dir) {
@@ -655,7 +755,7 @@ fn rewrite_zip(
             None => zw.raw_copy_file(f).context(crate::tr::tr("Zip girdisi kopyalanamadı"))?,
         }
         ctx.current = name;
-        ctx.done += csize;
+        ctx.done = ctx.done.saturating_add(csize);
         ctx.emit(false);
     }
     for item in items {
@@ -795,11 +895,11 @@ fn sz_check_password(archive: &Path, ar: &sevenz_rust2::Archive, opts: &Options)
     let Some((whole, _, b)) = pick else { return Ok(()) };
     let pw = sz_password(opts);
     let mut src = BufReader::with_capacity(CHUNK, open_source(archive)?);
-    let (mut want, mut read) = (0, 0);
+    let (mut want, mut read) = (0u64, 0u64);
     sevenz_rust2::BlockDecoder::new(1, b, ar, &pw, &mut src)
         .for_each_entries(&mut |e, r| {
-            want += e.size;
-            read += io::copy(r, &mut io::sink())?;
+            want = want.saturating_add(e.size);
+            read = read.saturating_add(io::copy(r, &mut io::sink())?);
             Ok(whole)
         })
         .map_err(|e| super::map_7z_pw(e, opts))?;
@@ -921,19 +1021,19 @@ fn rewrite_7z(
         if removed(&e.name) {
             gone[b] += 1;
         } else {
-            kept[b] += e.size;
+            kept[b] = kept[b].saturating_add(e.size);
         }
     }
     // A raw copy needs every entry's CRC (a lone entry may keep it on the block).
     let raw: Vec<bool> = (0..blocks).map(|b| gone[b] == 0 && (crcs[b] || files[b] == 1 && ar.blocks[b].has_crc)).collect();
     let (firsts, sizes) = (ar.stream_map.block_first_pack_stream_index(), ar.pack_sizes());
     for b in (0..blocks).filter(|&b| files[b] > 0) {
-        ctx.total += if raw[b] {
+        ctx.total = ctx.total.saturating_add(if raw[b] {
             let end = firsts.get(b + 1).copied().unwrap_or(sizes.len());
-            sizes.get(firsts[b]..end).map_or(0, |s| s.iter().sum())
+            sizes.get(firsts[b]..end).map_or(0, |s| s.iter().copied().fold(0u64, u64::saturating_add))
         } else {
             kept[b]
-        };
+        });
     }
 
     let file = crate::create_part(part).with_context(|| crate::tr::tr("7z oluşturulamadı"))?;
@@ -993,39 +1093,38 @@ fn rewrite_tar(
     ctx: &mut CompressCtx,
 ) -> Result<u64> {
     let old_len = super::source_len(archive)?;
-    ctx.total += old_len;
-    let counter = Rc::new(Cell::new(0u64));
-    let mut ar = tar::Archive::new(open_stream(kind, archive, counter.clone())?);
+    ctx.total = ctx.total.saturating_add(old_len);
+    let open = |read: Rc<Cell<u64>>| open_stream(kind, archive, read);
     let out = BufWriter::with_capacity(CHUNK, crate::create_part(part)?);
     let n: u64;
     let finish: Box<dyn FnOnce() -> io::Result<()>>;
     match kind {
         Kind::Tar => {
-            let (k, out) = tar_copy(out, &mut ar, &counter, old_len, removed, map, items, ctx)?;
+            let (k, out) = tar_copy(out, &open, old_len, removed, map, items, ctx)?;
             n = k;
             finish = Box::new(move || out.into_inner().map_err(|e| e.into_error())?.flush());
         }
         Kind::TarGz => {
             let enc = flate2::write::GzEncoder::new(out, flate2::Compression::new(6));
-            let (k, enc) = tar_copy(enc, &mut ar, &counter, old_len, removed, map, items, ctx)?;
+            let (k, enc) = tar_copy(enc, &open, old_len, removed, map, items, ctx)?;
             n = k;
             finish = Box::new(move || enc.finish()?.flush());
         }
         Kind::TarZst => {
             let enc = zstd::Encoder::new(out, zstd_level(5))?;
-            let (k, enc) = tar_copy(enc, &mut ar, &counter, old_len, removed, map, items, ctx)?;
+            let (k, enc) = tar_copy(enc, &open, old_len, removed, map, items, ctx)?;
             n = k;
             finish = Box::new(move || enc.finish()?.flush());
         }
         Kind::TarXz => {
             let enc = lzma_rust2::XzWriter::new(out, lzma_rust2::XzOptions::with_preset(5))?;
-            let (k, enc) = tar_copy(enc, &mut ar, &counter, old_len, removed, map, items, ctx)?;
+            let (k, enc) = tar_copy(enc, &open, old_len, removed, map, items, ctx)?;
             n = k;
             finish = Box::new(move || enc.finish()?.flush());
         }
         Kind::TarBz2 => {
             let enc = bzip2::write::BzEncoder::new(out, bzip2::Compression::new(6));
-            let (k, enc) = tar_copy(enc, &mut ar, &counter, old_len, removed, map, items, ctx)?;
+            let (k, enc) = tar_copy(enc, &open, old_len, removed, map, items, ctx)?;
             n = k;
             finish = Box::new(move || enc.finish()?.flush());
         }
@@ -1035,11 +1134,33 @@ fn rewrite_tar(
     Ok(n)
 }
 
-/// Copies the old tar entries (minus the removed ones) into a new builder, then the new items.
-fn tar_copy<W: Write, R: Read>(
+/// The bytes a tar reader reads, kept from `from` on. The reader takes the headers of an entry apart, and an entry that does not
+/// change goes into the new archive as it was.
+struct Tape {
+    old: Box<dyn Read>,
+    at: u64,
+    from: u64,
+    kept: Vec<u8>,
+}
+
+struct Taped(Rc<RefCell<Tape>>);
+
+impl Read for Taped {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let t = &mut *self.0.borrow_mut();
+        let n = t.old.read(buf)?;
+        let before = t.from.saturating_sub(t.at).min(n as u64) as usize;
+        t.kept.extend_from_slice(&buf[before..n]);
+        t.at += n as u64;
+        Ok(n)
+    }
+}
+
+/// Copies the old tar entries (minus the removed ones) into a new builder, then the new items. An entry whose name stays is copied
+/// byte for byte: its name need not be UTF-8, and its records may say more than the reader knows.
+fn tar_copy<W: Write>(
     w: W,
-    ar: &mut tar::Archive<R>,
-    counter: &Rc<Cell<u64>>,
+    open: &dyn Fn(Rc<Cell<u64>>) -> Result<Box<dyn Read>>,
     old_len: u64,
     removed: &dyn Fn(&str) -> bool,
     map: &dyn Fn(&str) -> Option<String>,
@@ -1048,38 +1169,56 @@ fn tar_copy<W: Write, R: Read>(
 ) -> Result<(u64, W)> {
     let mut tb = tar::Builder::new(w);
     let mut n_removed = 0u64;
+    let added: HashSet<&str> = items.iter().map(|i| i.name.as_str()).collect();
+    let counter = Rc::new(Cell::new(0u64));
+    let tape = Rc::new(RefCell::new(Tape { old: open(counter.clone())?, at: 0, from: 0, kept: Vec::new() }));
+    let mut ar = tar::Archive::new(Taped(tape.clone()));
+    let mut chunk = vec![0; CHUNK];
     for e in ar.entries().context(crate::tr::tr("Tar okunamadı"))? {
         check(ctx)?;
-        let mut e = e.context(crate::tr::tr("Tar girdisi okunamadı"))?;
+        let mut e = e.and_then(crate::holes::Entry::new).context(crate::tr::tr("Tar girdisi okunamadı"))?;
+        let stored = tar_stored(e.raw()).context(crate::tr::tr("Tar girdisi okunamadı"))?;
+        // everything in front of the content: the headers with their long names and records. The next ones start at `end`.
+        let (head, end) = {
+            let t = &mut *tape.borrow_mut();
+            t.from = t.at.saturating_add(stored.next_multiple_of(512));
+            (std::mem::take(&mut t.kept), t.from)
+        };
         let t = e.header().entry_type();
-        if !(t.is_file() || t.is_dir() || t.is_contiguous() || t.is_gnu_sparse() || t.is_symlink() || t.is_hard_link()) {
-            continue; // pax / GNU metadata records are regenerated by the builder
-        }
-        let name = String::from_utf8_lossy(&e.path_bytes()).into_owned();
-        if removed(&name) {
-            n_removed += 1;
+        // (a record of its own, as `git archive` writes one for the whole archive, is no file)
+        let record = t.is_pax_global_extensions() || t.is_pax_local_extensions() || t.is_gnu_longname() || t.is_gnu_longlink();
+        let old_name = e.path_bytes().into_owned();
+        let name = String::from_utf8_lossy(&old_name).into_owned();
+        // (what the list does not show was not asked about: an added item takes the place of the entry of its name)
+        let listed = t.is_file() || t.is_dir() || t.is_contiguous() || t.is_gnu_sparse() || t.is_symlink();
+        let gone = removed(&name);
+        if !record && (gone || !listed && added.contains(norm(&name).as_str())) {
+            n_removed += gone as u64;
             continue;
         }
-        let new_name = map(&name).unwrap_or_else(|| name.clone());
-        let mut h = e.header().clone();
-        if t.is_symlink() || t.is_hard_link() {
-            let target = e.link_name().context(crate::tr::tr("Tar bağlantısı okunamadı"))?.map(|l| l.into_owned());
-            match target {
-                Some(l) => tb.append_link(&mut h, &new_name, l)?,
-                None => continue,
-            }
+        let new_name = if record { None } else { map(&name).map(|new| tar_renamed(&old_name, &new)) };
+        let failed = || crate::tr::tr("Kopyalanamadı: {name}").replace("{name}", &name);
+        if let Some(new) = new_name {
+            tar_keep(&mut tb, &mut e, &new).with_context(failed)?;
         } else {
-            // the data is read whole, holes filled in, so the header has to say that size: the old one may hold another, or none
-            // (a file over 8 GB has it in a record beside the header)
-            if t.is_gnu_sparse() {
-                h.set_entry_type(tar::EntryType::Regular);
-                if let Some(g) = h.as_gnu_mut() {
-                    g.sparse.iter_mut().for_each(|s| (s.offset, s.numbytes) = ([0; 12], [0; 12]));
-                    (g.isextended, g.realsize) = ([0], [0; 12]);
+            tb.get_mut().write_all(&head).with_context(failed)?;
+            tape.borrow_mut().from = 0;
+            loop {
+                check(ctx)?;
+                let n = e.raw().read(&mut chunk).with_context(failed)?;
+                let t = &mut *tape.borrow_mut();
+                tb.get_mut().write_all(&t.kept).with_context(failed)?;
+                t.kept.clear();
+                if n == 0 {
+                    // (more than a block missing: the archive ends here, which the reader says at the next entry)
+                    let fill = end.saturating_sub(t.at).min(511) as usize;
+                    tb.get_mut().write_all(&[0; 512][..fill]).with_context(failed)?;
+                    t.from = end;
+                    break;
                 }
+                ctx.done = counter.get();
+                ctx.emit(false);
             }
-            h.set_size(if t.is_dir() { 0 } else { e.size() });
-            tb.append_data(&mut h, &new_name, &mut e).with_context(|| crate::tr::tr("Kopyalanamadı: {name}").replace("{name}", &name.to_string()))?;
         }
         ctx.current = name;
         ctx.done = counter.get();
@@ -1090,6 +1229,85 @@ fn tar_copy<W: Write, R: Read>(
         tar_put(&mut tb, item, ctx)?;
     }
     Ok((n_removed, tb.into_inner()?))
+}
+
+/// How many bytes of the archive the content of an entry takes. (the size of a file with holes counts the holes)
+fn tar_stored<R: Read>(e: &mut tar::Entry<R>) -> io::Result<u64> {
+    if !e.header().entry_type().is_gnu_sparse() {
+        return Ok(e.size());
+    }
+    let record = e.pax_extensions()?.and_then(|mut all| all.find_map(|r| r.ok().filter(|r| r.key_bytes() == b"size")));
+    match record.and_then(|r| r.value().ok()?.parse().ok()) {
+        Some(size) => Ok(size),
+        None => e.header().entry_size(),
+    }
+}
+
+/// `new` as bytes: the parts of the path the edit left alone are taken from the old name, whose letters `new` may not have.
+fn tar_renamed(old: &[u8], new: &str) -> Vec<u8> {
+    let old: Vec<&[u8]> = old.split(|b| *b == b'/').filter(|c| !c.is_empty() && *c != b".").collect();
+    let parts: Vec<&str> = new.split('/').filter(|c| !c.is_empty()).collect();
+    if old.len() != parts.len() {
+        return new.as_bytes().to_vec();
+    }
+    let same = old.iter().zip(&parts).map(|(old, new)| if String::from_utf8_lossy(old) == **new { *old } else { new.as_bytes() });
+    let mut name = same.collect::<Vec<_>>().join(&b'/');
+    if new.ends_with('/') {
+        name.push(b'/');
+    }
+    name
+}
+
+/// Puts a name, and what a link leads to, into `h`, the way [`tar::Builder`] does it. That one takes a `Path`, which on Windows cannot
+/// hold a name that is not UTF-8.
+fn tar_names<W: Write>(tb: &mut tar::Builder<W>, h: &mut tar::Header, name: &[u8], to: Option<&[u8]>) -> io::Result<()> {
+    if let Some(u) = h.as_ustar_mut() {
+        u.prefix = [0; 155];
+    }
+    let old = h.as_old_mut();
+    let name = (&mut old.name, tar::EntryType::GNULongName, name);
+    let to = to.map(|to| (&mut old.linkname, tar::EntryType::GNULongLink, to));
+    for (field, long, value) in [Some(name), to].into_iter().flatten() {
+        let fits = value.len().min(field.len());
+        field.fill(0);
+        field[..fits].copy_from_slice(&value[..fits]);
+        if fits < value.len() {
+            let mut l = tar::Header::new_gnu();
+            l.as_old_mut().name[..13].copy_from_slice(b"././@LongLink");
+            l.set_mode(0o644);
+            l.set_uid(0);
+            l.set_gid(0);
+            l.set_mtime(0);
+            l.set_size(value.len() as u64 + 1);
+            l.set_entry_type(long);
+            l.set_cksum();
+            tb.append(&l, value.chain(&[0u8][..]))?;
+        }
+    }
+    h.set_cksum();
+    Ok(())
+}
+
+/// Writes an entry of the old tar under another name.
+fn tar_keep<W: Write, R: Read>(tb: &mut tar::Builder<W>, e: &mut crate::holes::Entry<R>, name: &[u8]) -> Result<()> {
+    let t = e.header().entry_type();
+    let mut h = e.header().clone();
+    let link = t.is_symlink() || t.is_hard_link();
+    let to = if link { e.link_name_bytes().map(|to| to.into_owned()) } else { None };
+    // the data is read whole, holes filled in, so the header has to say that size: the old one may hold another, or none
+    // (a file over 8 GB has it in a record beside the header)
+    if t.is_gnu_sparse() {
+        h.set_entry_type(tar::EntryType::Regular);
+        if let Some(g) = h.as_gnu_mut() {
+            g.sparse.iter_mut().for_each(|s| (s.offset, s.numbytes) = ([0; 12], [0; 12]));
+            (g.isextended, g.realsize) = ([0], [0; 12]);
+        }
+    }
+    let size = if t.is_dir() || link { 0 } else { e.size() };
+    h.set_size(size);
+    tar_names(tb, &mut h, name, to.as_deref())?;
+    tb.append(&h, e.take(size))?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1381,7 +1599,7 @@ mod tests {
         let out = tmp("replace-case");
         let arch = out.join("both.zip");
         let mut zw = zip::ZipWriter::new(File::create(&arch).unwrap());
-        for (name, data) in [("README.txt", "first"), ("Readme.txt", "replace"), ("docs/old", "keep"), ("Docs/old", "remove")] {
+        for (name, data) in [("README.txt", "first"), ("Readme.txt", "replace"), ("docs/old", "keep"), ("Docs/old", "stays"), ("docs/fresh", "keep too"), ("Docs/fresh", "replace")] {
             zw.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
             zw.write_all(data.as_bytes()).unwrap();
         }
@@ -1397,14 +1615,131 @@ mod tests {
         let st = add_with(&arch, &sources, "", &o, &|_| crate::Taken::Replace, &mut |_| {}, &|| false).unwrap();
         assert_eq!(st.removed, 2);
         let mut za = zip::ZipArchive::new(File::open(&arch).unwrap()).unwrap();
-        assert!(za.by_name("Docs/old").is_err());
-        for (name, data) in [("README.txt", "first"), ("Readme.txt", "new"), ("docs/old", "keep"), ("Docs/fresh", "added")] {
+        for (name, data) in [("README.txt", "first"), ("Readme.txt", "new"), ("docs/old", "keep"), ("Docs/old", "stays"), ("docs/fresh", "keep too"), ("Docs/fresh", "added")] {
             let mut text = String::new();
             za.by_name(name).unwrap().read_to_string(&mut text).unwrap();
             assert_eq!(text, data, "{name}");
         }
         drop(za);
         let _ = fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn replacing_a_file_keeps_the_folder_of_the_same_name() {
+        let out = tmp("replace-file");
+        let arch = out.join("both.zip");
+        let mut zw = zip::ZipWriter::new(File::create(&arch).unwrap());
+        zw.add_directory("Photos/", zip::write::SimpleFileOptions::default()).unwrap();
+        for (name, data) in [("Photos", "old"), ("Photos/one.jpg", "keep"), ("Photos/Trip/two.jpg", "keep too")] {
+            zw.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            zw.write_all(data.as_bytes()).unwrap();
+        }
+        zw.finish().unwrap();
+        let sources = [out.join("Photos")];
+        fs::write(&sources[0], b"new").unwrap();
+        let o = opts(None);
+        let clashes = add_clashes(&arch, &sources, "", &o).unwrap();
+        assert!(!clashes[0].1.is_dir);
+        let st = add_with(&arch, &sources, "", &o, &|_| crate::Taken::Replace, &mut |_| {}, &|| false).unwrap();
+        assert_eq!(st.removed, 1);
+        let mut za = zip::ZipArchive::new(File::open(&arch).unwrap()).unwrap();
+        assert!(za.by_name("Photos/").unwrap().is_dir());
+        for (name, data) in [("Photos", "new"), ("Photos/one.jpg", "keep"), ("Photos/Trip/two.jpg", "keep too")] {
+            let mut text = String::new();
+            za.by_name(name).unwrap().read_to_string(&mut text).unwrap();
+            assert_eq!(text, data, "{name}");
+        }
+        drop(za);
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    /// "Replace" for a folder took everything out of the archive that the old folder held.
+    #[test]
+    fn a_folder_that_replaces_one_in_an_archive_goes_into_it() {
+        for ext in ["zip", "7z", "tar", "tar.gz"] {
+            let out = tmp(&format!("replace-folder-{}", ext.replace('.', "-")));
+            let arch = out.join(format!("backup.{ext}"));
+            let write = |rel: &str, text: &str| {
+                let p = out.join(rel);
+                fs::create_dir_all(p.parent().unwrap()).unwrap();
+                fs::write(p, text).unwrap();
+            };
+            let o = opts(None);
+            let read = || -> Vec<(String, String)> {
+                let dest = tmp("replace-folder-out");
+                extract_with(&arch, &dest, &o, &mut |_| {}, &|| false).unwrap();
+                let mut all: Vec<_> = collect(&[dest.join("Photos")], &[]).unwrap().into_iter()
+                    .filter(|i| !i.is_dir)
+                    .map(|i| (i.name.strip_prefix("Photos/").unwrap().to_string(), fs::read_to_string(&i.path).unwrap()))
+                    .collect();
+                all.sort();
+                let _ = fs::remove_dir_all(&dest);
+                all
+            };
+            let is = |want: &[(&str, &str)]| {
+                let want: Vec<(String, String)> = want.iter().map(|(n, t)| (n.to_string(), t.to_string())).collect();
+                assert_eq!(read(), want, "{ext}");
+            };
+            // what the archive has: "note" is a file there, "pic.txt" and "thing" are folders
+            for (rel, text) in [("1.jpg", "old"), ("2.jpg", "old"), ("Edited/1.jpg", "old"), ("Edited/3.jpg", "old"), ("note", "old"), ("pic.txt/x", "old"), ("thing/x", "old")] {
+                write(&format!("old/Photos/{rel}"), text);
+            }
+            if let Some(tar) = ext.strip_prefix("tar") {
+                // (folders with no entries of their own, as many programs write them)
+                let f = File::create(&arch).unwrap();
+                let w: Box<dyn Write> = if tar.is_empty() { Box::new(f) } else { Box::new(flate2::write::GzEncoder::new(f, flate2::Compression::new(3))) };
+                let mut tb = tar::Builder::new(w);
+                for i in collect(&[out.join("old/Photos")], &[]).unwrap().iter().filter(|i| !i.is_dir) {
+                    tb.append_path_with_name(&i.path, &i.name).unwrap();
+                }
+                tb.into_inner().unwrap().flush().unwrap();
+            } else {
+                let format = if ext == "7z" { Format::SevenZ } else { Format::Zip };
+                crate::compress(&[out.join("old/Photos")], &arch, format, 5, &mut |_| {}, &|| false).unwrap();
+            }
+            for (rel, text) in [("2.JPG", "new"), ("4.jpg", "new"), ("EDITED/3.jpg", "new"), ("EDITED/More/5.jpg", "new"), ("note/y", "new"), ("pic.txt", "new"), ("thing", "new")] {
+                write(&format!("new/Photos/{rel}"), text);
+            }
+            // the first free number is the name of another added one, which comes later ("thing") or came before ("pic.txt")
+            for rel in ["note (2)/z", "pic (2).txt", "thing (2)"] {
+                write(&format!("new/Photos/{rel}"), "new 2");
+            }
+            let src = [out.join("new/Photos")];
+            let put = |taken: crate::Taken, stop_at: u32| {
+                let asked = Cell::new(0);
+                add_with(&arch, &src, "", &o, &|_| taken.clone(), &mut |_| {}, &|| asked.replace(asked.get() + 1) >= stop_at)
+            };
+            let before = fs::read(&arch).unwrap();
+            // skipped, or stopped on the way: the archive stays as it was
+            put(crate::Taken::Skip, u32::MAX).unwrap();
+            assert!(put(crate::Taken::Replace, 4).unwrap_err().is::<Cancelled>());
+            assert_eq!(fs::read(&arch).unwrap(), before, "{ext}");
+            let st = put(crate::Taken::Replace, u32::MAX).unwrap();
+            assert_eq!((st.removed, st.renamed), (2, 3), "{ext}: {st:?}");
+            is(&[
+                ("1.jpg", "old"), ("2.JPG", "new"), ("4.jpg", "new"), ("Edited/1.jpg", "old"), ("Edited/3.jpg", "new"), ("Edited/More/5.jpg", "new"),
+                ("note", "old"), ("note (2)/z", "new 2"), ("note (3)/y", "new"), ("pic (2).txt", "new 2"), ("pic (3).txt", "new"), ("pic.txt/x", "old"),
+                ("thing (2)", "new 2"), ("thing (3)", "new"), ("thing/x", "old"),
+            ]);
+            // an archive's own spelling of a folder is kept, so there are not two of them
+            assert!(list_with(&arch, &o).unwrap().iter().all(|e| !e.path.contains("EDITED")), "{ext}");
+            // both kept: beside it, as before
+            assert_eq!(put(crate::Taken::KeepBoth, u32::MAX).unwrap().renamed, 1);
+            assert_eq!(read().len(), 15, "{ext}");
+            assert!(list_with(&arch, &o).unwrap().iter().any(|e| norm(&e.path) == "Photos (2)/EDITED/3.jpg"), "{ext}");
+            // a file never takes a folder's place, nor a folder a file's
+            write("list", "old");
+            write("odd/Photos", "new");
+            write("odd/list/z", "new");
+            add(&arch, &[out.join("list")], "", &o, &mut |_| {}, &|| false).unwrap();
+            let odd = [out.join("odd/Photos"), out.join("odd/list")];
+            let st = add_with(&arch, &odd, "", &o, &|_| crate::Taken::Replace, &mut |_| {}, &|| false).unwrap();
+            assert_eq!((st.removed, st.renamed), (0, 2), "{ext}: {st:?}");
+            assert_eq!(read().len(), 15, "{ext}");
+            let now: Vec<String> = list_with(&arch, &o).unwrap().iter().map(|e| norm(&e.path)).collect();
+            assert!(["Photos (3)", "list", "list (2)/z"].iter().all(|p| now.iter().any(|n| n == p)), "{ext}: {now:?}");
+            let _ = fs::remove_dir_all(&out);
+        }
     }
 
     #[test]
@@ -1445,6 +1780,189 @@ mod tests {
         assert_eq!(names(&link, &opts(None)), names(&arch, &opts(None)));
         assert!(!part_path(&arch).exists() && !part_path(&link).exists());
         let _ = fs::remove_dir_all(&out);
+    }
+
+    /// The archive `name` with this tar in it.
+    fn tar_file(name: &str, raw: &[u8]) -> PathBuf {
+        let arch = tmp("tar").join(name);
+        let bytes = match kind_of(&arch).unwrap() {
+            Kind::Tar => raw.to_vec(),
+            Kind::TarGz => {
+                let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(6));
+                e.write_all(raw).unwrap();
+                e.finish().unwrap()
+            }
+            Kind::TarZst => zstd::encode_all(raw, 3).unwrap(),
+            Kind::TarXz => {
+                let mut e = lzma_rust2::XzWriter::new(Vec::new(), lzma_rust2::XzOptions::with_preset(5)).unwrap();
+                e.write_all(raw).unwrap();
+                e.finish().unwrap()
+            }
+            _ => {
+                let mut e = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::new(6));
+                e.write_all(raw).unwrap();
+                e.finish().unwrap()
+            }
+        };
+        fs::write(&arch, bytes).unwrap();
+        arch
+    }
+
+    fn tar_bytes(arch: &Path) -> Vec<u8> {
+        let mut raw = Vec::new();
+        open_stream(kind_of(arch).unwrap(), arch, Rc::default()).unwrap().read_to_end(&mut raw).unwrap();
+        raw
+    }
+
+    fn run_delete(arch: &Path, paths: &[&str]) -> EditStats {
+        let paths: Vec<String> = paths.iter().map(|p| p.to_string()).collect();
+        delete(arch, &paths, &opts(None), &mut |_| {}, &|| false).unwrap()
+    }
+
+    /// One entry of a tar as it lies in the archive. The name goes into the header as these bytes.
+    fn tar_entry(mut h: tar::Header, t: tar::EntryType, name: &[u8], data: &[u8]) -> Vec<u8> {
+        h.set_entry_type(t);
+        h.as_old_mut().name[..name.len()].copy_from_slice(name);
+        h.set_mode(0o640);
+        h.set_mtime(1_600_000_000);
+        h.set_size(data.len() as u64);
+        h.set_cksum();
+        let mut raw = [&h.as_bytes()[..], data].concat();
+        raw.resize(raw.len().next_multiple_of(512), 0);
+        raw
+    }
+
+    /// The names of old Linux archives are not UTF-8. Any edit wrote "\u{fffd}" for their letters, in entries it had nothing to do with:
+    /// the names were lost, and two of them could become one, of which only the last file came out.
+    #[test]
+    fn an_edit_of_a_tar_leaves_the_other_entries_byte_for_byte() {
+        use tar::EntryType as T;
+        let (gnu, ustar) = (tar::Header::new_gnu, tar::Header::new_ustar);
+        let old_name = |n: usize| [&b"long/".repeat(n)[..], b"\xb1.txt"].concat();
+        let mut link = gnu();
+        link.as_old_mut().linkname[..5].copy_from_slice(b"to\xea/x");
+        let mut owner = ustar();
+        owner.set_uid(1000);
+        owner.set_username("someone").unwrap();
+        // four parts in the header, one in a block of its own, holes between them
+        let mut sparse = gnu();
+        let part = |offset: usize, len: usize| [format!("{offset:011o}\0"), format!("{len:011o}\0")].concat().into_bytes();
+        let g = sparse.as_gnu_mut().unwrap();
+        for (i, s) in g.sparse.iter_mut().enumerate() {
+            s.offset.copy_from_slice(&part(i * 1024, 512)[..12]);
+            s.numbytes.copy_from_slice(&part(0, 512)[12..]);
+        }
+        g.isextended = [1];
+        g.realsize.copy_from_slice(&part(4101, 0)[..12]);
+        let mut holes = tar_entry(sparse, T::GNUSparse, b"holes.bin", &[7; 2053]);
+        let mut more = part(4096, 5);
+        more.resize(512, 0);
+        holes.splice(512..512, more);
+        let entries: Vec<(&str, Vec<u8>)> = vec![
+            ("", tar_entry(ustar(), T::XGlobalHeader, b"pax_global_header", b"19 comment=abcdefg\n")),
+            ("a.txt", tar_entry(gnu(), T::Regular, b"a.txt", b"other")),
+            ("zdj\u{fffd}cie.txt", tar_entry(gnu(), T::Regular, b"zdj\xeacie.txt", b"first")),
+            ("d\u{fffd}/", tar_entry(gnu(), T::Directory, b"d\xb1/", b"")),
+            (
+                "long",
+                [
+                    tar_entry(gnu(), T::GNULongName, b"././@LongLink", &[&old_name(30)[..], b"\0"].concat()),
+                    tar_entry(gnu(), T::Regular, &old_name(30)[..100], b"long"),
+                ]
+                .concat(),
+            ),
+            ("link", tar_entry(link, T::Symlink, b"link", b"")),
+            ("holes.bin", holes),
+            (
+                "pax",
+                [
+                    tar_entry(ustar(), T::XHeader, b"PaxHeaders/p", b"14 path=pax/\xb1\n22 mtime=1600000000.5\n25 SCHILY.xattr.user.a=b\n"),
+                    tar_entry(owner, T::Regular, b"p", &[b'p'; 600]),
+                ]
+                .concat(),
+            ),
+            // the holes of a pax tar: the pieces, with a list of them in front, and the name in a record
+            (
+                "disk.img",
+                [
+                    tar_entry(
+                        ustar(),
+                        T::XHeader,
+                        b"PaxHeaders/d",
+                        b"22 GNU.sparse.major=1\n22 GNU.sparse.minor=0\n28 GNU.sparse.name=disk.img\n28 GNU.sparse.realsize=6000\n",
+                    ),
+                    tar_entry(ustar(), T::Regular, b"GNUSparseFile.1/disk.img", &[&b"1\n0\n5\n"[..], &[0; 506], b"piece"].concat()),
+                ]
+                .concat(),
+            ),
+            ("pipe", tar_entry(gnu(), T::Fifo, b"pipe", b"")),
+        ];
+        let tar_of = |entries: &[&[u8]]| [&entries.concat()[..], &[0; 1024]].concat();
+        let all: Vec<&[u8]> = entries.iter().map(|(_, e)| &e[..]).collect();
+        for ext in ["tar", "tar.gz", "tar.zst", "tar.xz", "tar.bz2"] {
+            let arch = tar_file(&format!("a.{ext}"), &tar_of(&all));
+            run_rename(&arch, "a.txt", "b.txt", &opts(None)).unwrap();
+            let renamed = tar_entry(gnu(), T::Regular, b"b.txt", b"other");
+            let mut now = all.clone();
+            now[1] = &renamed;
+            assert!(tar_bytes(&arch) == tar_of(&now), "{ext} rename");
+            // each of them goes alone
+            for (i, (name, _)) in entries.iter().enumerate().skip(1) {
+                let arch = tar_file(&format!("a.{ext}"), &tar_of(&all));
+                assert_eq!(run_delete(&arch, &[*name]).removed, 1, "{ext} {name}");
+                let mut now = all.clone();
+                now.remove(i);
+                assert!(tar_bytes(&arch) == tar_of(&now), "{ext} delete {name}");
+            }
+            let arch = tar_file(&format!("a.{ext}"), &tar_of(&all));
+            let new = arch.with_file_name("new.txt");
+            fs::write(&new, "new").unwrap();
+            add(&arch, &[new], "", &opts(None), &mut |_| {}, &|| false).unwrap();
+            let (raw, old) = (tar_bytes(&arch), all.concat());
+            assert!(raw.starts_with(&old) && raw.len() == old.len() + 1024 + 1024, "{ext} add");
+        }
+        // the list does not show a pipe: the file added under its name takes its place
+        let arch = tar_file("a.tar", &tar_of(&all));
+        let new = arch.with_file_name("pipe");
+        fs::write(&new, "new").unwrap();
+        assert_eq!(add(&arch, &[new], "", &opts(None), &mut |_| {}, &|| false).unwrap().renamed, 0);
+        assert_eq!(tar_bytes(&arch).len(), tar_of(&all).len() - 512 + 1024);
+        // a file with holes under another name is the whole file
+        for name in ["holes.bin", "disk.img"] {
+            let was = list_with(&arch, &opts(None)).unwrap().iter().find(|e| e.path == name).unwrap().size;
+            run_rename(&arch, name, "whole", &opts(None)).unwrap();
+            let raw = tar_bytes(&arch);
+            let mut ar = tar::Archive::new(&raw[..]);
+            let mut e = ar.entries().unwrap().map(|e| e.unwrap()).find(|e| &*e.path_bytes() == b"whole").unwrap();
+            let mut data = Vec::new();
+            e.read_to_end(&mut data).unwrap();
+            assert!(e.header().entry_type().is_file() && data.len() as u64 == was, "{name}: {} of {was}", data.len());
+            run_delete(&arch, &["whole"]);
+        }
+    }
+
+    /// Of a renamed folder only its own name changes, whatever letters the names in it have.
+    #[test]
+    fn renaming_a_folder_of_a_tar_keeps_the_names_in_it() {
+        use tar::EntryType as T;
+        let gnu = tar::Header::new_gnu;
+        let long = [&b"l\xf3/".repeat(40)[..], b"x"].concat();
+        let raw = [
+            tar_entry(gnu(), T::Directory, b"./p\xb1/", b""),
+            tar_entry(gnu(), T::Regular, b"./p\xb1/zdj\xeacie", b"first"),
+            tar_entry(gnu(), T::Regular, b"./p\xb1/zdj\xb1cie", b"second"),
+            tar_entry(gnu(), T::GNULongName, b"././@LongLink", &[&b"p\xb1/"[..], &long[..], b"\0"].concat()),
+            tar_entry(gnu(), T::Regular, b"cut", b"long"),
+            vec![0; 1024],
+        ]
+        .concat();
+        let arch = tar_file("a.tar", &raw);
+        run_rename(&arch, "p\u{fffd}", "ż", &opts(None)).unwrap();
+        let raw = tar_bytes(&arch);
+        let mut ar = tar::Archive::new(&raw[..]);
+        let names: Vec<Vec<u8>> = ar.entries().unwrap().map(|e| e.unwrap().path_bytes().into_owned()).collect();
+        let name = |rest: &[u8]| ["ż/".as_bytes(), rest].concat();
+        assert_eq!(names, [name(b""), name(b"zdj\xeacie"), name(b"zdj\xb1cie"), name(&long)]);
     }
 
     #[test]

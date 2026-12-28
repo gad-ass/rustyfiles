@@ -1499,6 +1499,27 @@ impl Render for ColumnGhost {
 /// Quick Look is showing (Esc closes it instead of clearing the selection).
 pub static QUICK_LOOK_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The preview was pressed with the pointer since the key that opened it went down (`ToApp::Used`): it is in use, and letting the
+/// key go does not close it (issue 404).
+pub static QUICK_LOOK_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether letting go of the key that opened the preview closes it: held to peek, and not `used` meanwhile.
+pub(crate) fn peek_ends(held: std::time::Duration, used: bool) -> bool {
+    held >= std::time::Duration::from_millis(400) && !used
+}
+
+#[cfg(test)]
+mod peek_tests {
+    use std::time::Duration;
+
+    #[test]
+    fn a_preview_in_use_outlives_the_space_that_opened_it() {
+        assert!(super::peek_ends(Duration::from_millis(900), false), "held to peek, then let go");
+        assert!(!super::peek_ends(Duration::from_millis(900), true), "clicked in the meantime");
+        assert!(!super::peek_ends(Duration::from_millis(120), false), "a short press only opens it");
+    }
+}
+
 /// Filter + sort + grouping result, computable on any thread.
 struct View {
     visible: Vec<u32>,
@@ -2033,6 +2054,16 @@ mod visible_selection_tests {
     }
 }
 
+/// The item of the selection the list shows after a sort: the one under the cursor when it is selected, else the first selected in the
+/// list's order. None when nothing is selected.
+fn focus_in_selection(cursor: Option<usize>, selected: &HashSet<u32>, visible: &[u32]) -> Option<usize> {
+    if selected.is_empty() {
+        return None;
+    }
+    let chosen = |vi: &usize| visible.get(*vi).is_some_and(|ei| selected.contains(ei));
+    cursor.filter(chosen).or_else(|| (0..visible.len()).find(chosen))
+}
+
 /// Where a place in the old shown order stands in the new one: with its file when that file is still shown and at the same
 /// place when it is not. Issue 2130: a sort or a filter moved the selected file and left the keyboard at its old place. When
 /// that place was the last one Down had nowhere to go while Up still moved.
@@ -2234,6 +2265,9 @@ pub struct FolderView {
     /// result is used only while nothing else has started or installed a view since.
     view_task: Option<Task<()>>,
     view_job: u64,
+    /// The user has just changed the sort: once the list stands in the new order, the item with the focus is brought into view (issue
+    /// 7163, see `reveal_sorted`). Not for a list made again for another reason (measured folder sizes, the watcher, a setting).
+    reveal_after_sort: bool,
     /// Entries when the grouped view was last rebuilt during a listing (see `apply`).
     grouped_at: usize,
     /// Whether any entry is a cloud file, for the entries generation it was worked out for (the
@@ -2473,6 +2507,8 @@ pub struct FolderView {
     soft_pending: Option<Vec<Entry>>,
     /// When Space opened Quick Look (a long press closes it again on release).
     space_hold: Option<Instant>,
+    /// When the Space key last reached the list as a key: a space an input method writes right after it is the same press.
+    space_key_at: Option<Instant>,
     /// When the current soft reload (watcher) started (for the live trace).
     soft_started: Instant,
     _watch: Option<rf_win::watch::DirWatch>,
@@ -2551,6 +2587,9 @@ pub struct FolderView {
     _slow_task: Option<Task<()>>,
     /// Where a left-button press started on a row (for drag-out detection).
     drag_origin: Option<RowPress>,
+    /// Linux: the press that has just become a drag, by its entry, and the files it drags (see [`file_drag_source`]).
+    #[cfg(target_os = "linux")]
+    own_drag: Option<(u32, ExternalPaths)>,
     /// Windows' own menu (Shift and a right click) is open over this list: the items' details cards are held back, as they are
     /// under our own menu (issue 310: the card of the item under the pointer stood behind that menu).
     pub(crate) native_menu: bool,
@@ -2578,13 +2617,16 @@ pub struct FolderView {
     _rename_sub: Option<Subscription>,
     /// Pending WinUI-style content transition armed on navigation and started when content arrives.
     pending_nav_anim: Option<crate::nav_anim::NavTransition>,
-    /// Active WinUI-style content transition `(kind, unique_serial, started)`.
-    nav_anim: Option<(crate::nav_anim::NavTransition, usize, Instant)>,
+    /// Active WinUI-style content transition `(kind, unique_serial, started, duration in ms)`: one under way ends at the speed it
+    /// began with.
+    nav_anim: Option<(crate::nav_anim::NavTransition, usize, Instant, u64)>,
     nav_anim_serial: usize,
     /// Incremented whenever `selected` changes so cached selection aggregates stay valid.
     selection_gen: u64,
     /// Cached `(count, total_size, has_dir)` for `selection_summary`, keyed by `(selection_gen, entries_gen)`.
     selection_summary_cache: SelectionSummaryCache,
+    /// How many of `visible` are folders, for the listing, the view and the length it was counted at (see `kind_counts`).
+    folder_count_cache: std::cell::Cell<Option<((u64, u64, usize), usize)>>,
 }
 
 /// Cached selection aggregate `(count, total_size, has_dir)` keyed by `(selection_gen, entries_gen)`.
@@ -2873,6 +2915,7 @@ impl FolderView {
             entries_gen: 0,
             view_task: None,
             view_job: 0,
+            reveal_after_sort: false,
             grouped_at: 0,
             cloud_cache: Default::default(),
             parents: Vec::new(),
@@ -3011,6 +3054,7 @@ impl FolderView {
             load_serial: 0,
             soft_pending: None,
             space_hold: None,
+            space_key_at: None,
             soft_started: Instant::now(),
             _watch: None,
             _watch_task: None,
@@ -3019,6 +3063,8 @@ impl FolderView {
             net_place: Default::default(),
             _rename_sub: None,
             drag_origin: None,
+            #[cfg(target_os = "linux")]
+            own_drag: None,
             native_menu: false,
             prepared_menu: None,
             prefetch_serial: 0,
@@ -3075,6 +3121,7 @@ impl FolderView {
             nav_anim_serial: 0,
             selection_gen: 0,
             selection_summary_cache: SelectionSummaryCache::default(),
+            folder_count_cache: std::cell::Cell::new(None),
         };
         this.load(cx);
         this
@@ -3168,7 +3215,7 @@ impl FolderView {
             return;
         };
         self.nav_anim_serial = self.nav_anim_serial.wrapping_add(1);
-        self.nav_anim = Some((kind, self.nav_anim_serial, Instant::now()));
+        self.nav_anim = Some((kind, self.nav_anim_serial, Instant::now(), kind.duration_ms(crate::settings::folder_animation_speed())));
     }
 
     /// Plays a brief WinUI-style content transition when switching to an already-loaded tab.
@@ -3183,7 +3230,7 @@ impl FolderView {
         };
         self.pending_nav_anim = None;
         self.nav_anim_serial = self.nav_anim_serial.wrapping_add(1);
-        self.nav_anim = Some((kind, self.nav_anim_serial, Instant::now()));
+        self.nav_anim = Some((kind, self.nav_anim_serial, Instant::now(), kind.duration_ms(crate::settings::folder_animation_speed())));
         cx.notify();
     }
 
@@ -3193,14 +3240,13 @@ impl FolderView {
             self.nav_anim = None;
             return el;
         }
-        let Some((kind, serial, started)) = self.nav_anim else {
+        let Some((kind, serial, started, ms)) = self.nav_anim else {
             return el;
         };
         if !allow_horizontal && kind.is_horizontal() {
             self.nav_anim = None;
             return el;
         }
-        let ms = kind.duration_ms();
         if started.elapsed() >= Duration::from_millis(ms + 120) {
             self.nav_anim = None;
             return el;
@@ -3543,6 +3589,16 @@ impl FolderView {
         self.column_cache.insert(dir, Arc::new(rows));
     }
 
+    /// What a listing without a single item says.
+    fn empty_text(&self) -> &'static str {
+        // (a search that found nothing is no empty folder)
+        if self.filter.query.is_empty() && self.filter.picks.is_empty() && !matches!(self.location(), Location::Search { .. }) {
+            t!("Bu klasör boş")
+        } else {
+            t!("Eşleşen öğe yok")
+        }
+    }
+
     /// The rows a side column showed of the list's folder, while the list itself is still being read and has none.
     fn rows_until_read(&self) -> Option<Arc<Vec<Entry>>> {
         if self.view_mode != ViewMode::Columns || !self.loading || !self.visible.is_empty() {
@@ -3724,7 +3780,7 @@ impl FolderView {
                     )
                     .on_mouse_down(MouseButton::Middle, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.middle_open(vi, ev.modifiers.shift, ev.position, cx)))
                     .when_some(self.path_of(ei), |d, path| file_drop_target(d, path, is_dir, &p, Some(cx.entity().downgrade())))
-                    .map(|d| file_drag_source(d, cx))
+                    .map(|d| file_drag_source(d, self.own_drag(ei), cx))
                     .on_hover(cx.listener(move |this, on: &bool, window, cx| {
                         this.item_hover(vi, *on, window, cx);
                         if hover_select {
@@ -3814,11 +3870,13 @@ impl FolderView {
         // `cursor_next` alone would make the right-hand column vanish. Keep the last shown child
         // folder while the current folder is unchanged.
         // (nothing selected, that is: beside a selected file no folder's column stands)
-        let nothing_selected = self.cursor_entry().is_none();
+        // (with Settings → "Keep the next columns open" on only: off, an empty click closes them, as it says there; issue 7353)
+        let keep = self.cursor_entry().is_none() && cx.global::<crate::settings::Settings>().column_view_keep_open;
         let next_dir = cursor_next.clone().or_else(|| {
             self.col_blank_next
                 .as_ref()
-                .filter(|_| nothing_selected)
+                // (nor after the last item is gone: the folder shown there was one of them)
+                .filter(|_| keep && !self.visible.is_empty())
                 .filter(|(parent, _)| Some(parent.as_path()) == cur.as_deref())
                 .map(|(_, child)| child.clone())
         });
@@ -3895,6 +3953,9 @@ impl FolderView {
                         .size_full()
                         .p_1(),
                 )
+                .when(count == 0 && !self.loading, |d| {
+                    d.child(div().absolute().inset_0().child(empty_state(p, L::FolderOpen, self.empty_text().to_string(), "")))
+                })
                 // the thin scrollbar of the other layouts (issue 560)
                 .when(count > 0, |d| d.child(Scrollbar::list("col-cur-scrollbar", &self.scroll, scrollbar_mode())))
                 .into_any_element()
@@ -4807,6 +4868,12 @@ impl FolderView {
         self.selected.len() == 1 && self.selected.iter().all(|&i| self.entries.get(i as usize).is_some_and(|e| e.is_dir()))
     }
 
+    /// Whether everything selected is a folder, told by the rows (no disk is asked).
+    pub(crate) fn selected_are_dirs(&self) -> bool {
+        self.selected_is_single_dir()
+            || self.home_target().is_none() && !self.selected.is_empty() && self.selected.iter().all(|&i| self.entries.get(i as usize).is_some_and(|e| e.is_dir()))
+    }
+
     /// Settings › "rustyfiles' menu on Recent items" (issue 594): on Home, the recent item a click or a right click selected stands
     /// for the selection, so that the menu's commands (open, delete, copy, cut, properties, Windows' own) act on it. (Not "only with
     /// nothing selected": Home has no rows of its own, so a selection there is one left over from the folder before.)
@@ -4881,6 +4948,7 @@ impl FolderView {
             self.error = None;
             self.load_ms = None;
             self.back_row = None;
+            self.reveal_after_sort = false;
             self.scroll.scroll_to_item(0, ScrollStrategy::Top);
             // slow sources (offline share, FTP, big network folder): show a placeholder after a
             // moment instead of a blank pane; fast folders never see it
@@ -5908,6 +5976,8 @@ impl FolderView {
         if let Some(s) = sorted {
             self.sorted_cache = Some((self.sort, self.entries_gen, Arc::new(s)));
         }
+        // (the selection still names the old entries: a sort waiting to show its item does it below, once the selection is right)
+        let reveal = std::mem::take(&mut self.reveal_after_sort);
         if !self.try_install_view(view) {
             self.rebuild_visible();
         }
@@ -5933,6 +6003,8 @@ impl FolderView {
         // the cursor's file renamed or deleted in the background: keep the pre-swap place, not the stale-index remap from `install_view` (issue 3659)
         self.cursor = restored_place(cursor_name.as_deref(), old_cursor, &self.entries, &self.visible);
         self.anchor = restored_place(anchor_name.as_deref(), old_anchor, &self.entries, &self.visible);
+        self.reveal_after_sort = reveal;
+        self.reveal_sorted();
         if trace_live() {
             log::info!(
                 "live: update of {} entries, relisted in {} ms, applied in {} ms; selected {} of {}, cursor {:?}",
@@ -6235,6 +6307,28 @@ impl FolderView {
         if self.cursor.is_none() {
             self.focus_walk = false;
         }
+        self.reveal_sorted();
+    }
+
+    /// After the user changed the sort: scrolls just enough to show the item with the focus, as Explorer does (issue 7163). Nothing
+    /// selected, nothing scrolls. A sort by a property, a tag or the path keeps the old order until its values are read: it waits.
+    fn reveal_sorted(&mut self) {
+        // (the List filled column by column scrolls sideways, once its columns are made again: `take_reveal_after_sort` there)
+        if self.list_rows > 0 {
+            return;
+        }
+        if let Some(vi) = self.take_reveal_after_sort() {
+            self.reveal_item(vi);
+        }
+    }
+
+    /// The place of the item a finished sort is to show, once.
+    fn take_reveal_after_sort(&mut self) -> Option<usize> {
+        if !self.reveal_after_sort || self.view_task.is_some() || self.props.sort_running() || self.sortx_must_wait() {
+            return None;
+        }
+        self.reveal_after_sort = false;
+        focus_in_selection(self.cursor, &self.selected, &self.visible)
     }
 
     pub fn set_group(&mut self, g: GroupBy, cx: &mut Context<Self>) {
@@ -6948,6 +7042,7 @@ impl FolderView {
     }
 
     pub fn set_sort_spec(&mut self, spec: SortSpec, cx: &mut Context<Self>) {
+        self.reveal_after_sort = true;
         // (choosing where the folders go changes neither the key nor the direction, and stands)
         let spec = if (spec.key, spec.dir) == (self.sort.key, self.sort.dir) { spec } else { folders_follow(spec, cx.global()) };
         // a list sorted by a property column follows a change of direction or folder order
@@ -6990,6 +7085,7 @@ impl FolderView {
 
     /// A plain click on a column header: that column alone (the second click on it flips it).
     pub fn set_sort(&mut self, key: SortKey, cx: &mut Context<Self>) {
+        self.reveal_after_sort = true;
         // from a sort by a property column, a fixed column starts as a new sort (not a flip of the one under it)
         let spec = if self.props.sort_active() { self.props_fixed_sort(key) } else { self.sort.toggled(key) };
         self.sort = folders_follow(spec, cx.global());
@@ -7011,6 +7107,7 @@ impl FolderView {
         if self.props.sort_active() || self.sort.key.needs_ranks() || key.needs_ranks() {
             return self.set_sort(key, cx);
         }
+        self.reveal_after_sort = true;
         let before = self.sort;
         (self.sort, self.sort_then) = self.sort.shift_toggled(self.sort_then, key);
         if self.sort != before {
@@ -7598,6 +7695,9 @@ impl FolderView {
         if let Some(name) = self.list_reveal.take()
             && let Some(vi) = self.visible.iter().position(|&i| *self.entries[i as usize].name == *name)
         {
+            self.reveal_list_column(vi);
+        }
+        if let Some(vi) = self.take_reveal_after_sort() {
             self.reveal_list_column(vi);
         }
         let total = x + LIST_PAD_LEFT;
@@ -8362,13 +8462,14 @@ impl FolderView {
                 return label;
             }
             // (the name's own width, so that the marks and the name are centred together under the picture)
+            // (while renaming the box has no width of its own so the wrapper takes the room the marks leave: issue 7248)
             h_flex()
                 .w_full()
                 .justify_center()
                 .items_start()
                 .children(mark.map(|m| m.mt(px(1.))))
                 .children(sync.map(|m| m.mt(px(1.)).px_0p5()))
-                .child(div().flex_shrink_1().min_w_0().child(label))
+                .child(div().flex_shrink_1().min_w_0().when(renaming_here, |d| d.flex_1()).child(label))
                 .into_any_element()
         };
         // Settings › "Show checkboxes when selecting items" in every layout, not only Details (issues 650, 667)
@@ -8620,7 +8721,7 @@ impl FolderView {
             )
             .on_mouse_down(MouseButton::Middle, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.middle_open(vi, ev.modifiers.shift, ev.position, cx)))
             .when_some(self.path_of(ei), |d, path| file_drop_target(d, path, e.is_dir(), &p, Some(cx.entity().downgrade())))
-            .map(|d| file_drag_source(d, cx))
+            .map(|d| file_drag_source(d, self.own_drag(ei), cx))
             // Settings → "Select files and folders on hover"; in a sliced row the tile's fill follows the whole tile.
             .on_hover(cx.listener(move |this, on: &bool, window, cx| {
                 let sliced = part.is_some();
@@ -8821,6 +8922,10 @@ impl FolderView {
         let from_rows = boxes_from_rows(self.view_mode, s.row_selection_box, s.details_box_in_columns);
         let band = row_press_band(self.view_mode, on_name || on_icon || on_text, was_selected, from_rows, plain);
         self.side_press = None;
+        #[cfg(target_os = "linux")]
+        {
+            self.own_drag = None;
+        }
         self.drag_origin = Some(RowPress { origin: ev.position, item: ei, open_on_release: plain && single && !second, on_release, band });
         // Explorer: a click on the name of the item that was already the only one selected
         // renames it, once the double-click time passes without a second click or a drag
@@ -9263,14 +9368,9 @@ impl FolderView {
             self.clear_reselect();
             self.place_back = self.col_scrolls.get(&dir).map(|h| (dir.clone(), h.0.borrow().base_handle.offset().y));
             self.col_no_autoselect = Some(dir.clone());
-            // Activating an ancestor column by clicking its empty space clears the selection;
-            // keep the folder that was shown to its right (the previous current folder).
-            if let Some(c) = self.current_dir()
-                && c.parent() == Some(dir.as_path())
-            {
-                self.col_blank_next = Some((dir.clone(), c));
-            }
             self.navigate(Location::Path(dir), cx);
+            // (the second click comes in the listing this one opened: without this no double click went up here)
+            self.first_click = self.first_click.take().map(|f| f.in_listing(self.load_serial));
         } else if !double {
             self.finish_col_pick(cx);
         } else if cx.global::<crate::settings::Settings>().double_click_up && !(ev.modifiers.control && self.ctrl_double_on(cx)) {
@@ -9350,6 +9450,12 @@ impl FolderView {
             self.slow_click = None;
             self.hover_pick = None;
             self.start_drag_out(grabbed, window, cx);
+            #[cfg(target_os = "linux")]
+            if let Some(ExternalDragPayload::Files(files)) = self.drag_out_payload() {
+                let paths = crate::ops::from_grabbed(files.entries().iter().map(|(p, _)| p.clone()).collect(), self.path_of(grabbed).as_ref());
+                self.own_drag = Some((grabbed, ExternalPaths(paths.into_iter().collect())));
+                cx.notify();
+            }
         }
     }
 
@@ -9641,7 +9747,7 @@ impl FolderView {
             return;
         }
         let Some(pressed) = self.space_hold.take() else { return };
-        if pressed.elapsed() >= std::time::Duration::from_millis(400)
+        if peek_ends(pressed.elapsed(), QUICK_LOOK_USED.load(Ordering::Relaxed))
             && QUICK_LOOK_OPEN.load(Ordering::Relaxed)
             && crate::look::config::LookSettings::load().look_hold_to_close
         {
@@ -9677,6 +9783,9 @@ impl FolderView {
             return;
         }
         let now = Instant::now();
+        if ev.keystroke.key == "space" {
+            self.space_key_at = Some(now);
+        }
         // Settings → "tc_keys", Total Commander's keys: Space marks or unmarks the item under the cursor (it stays), * marks all or
         // none, F3 is the preview (Space's, upstream). The list has the keyboard here, so a text box never gets these; a name being
         // typed ahead keeps its Space.
@@ -9712,6 +9821,7 @@ impl FolderView {
                 // Home keeps its selection in home_selected and has no folder cursor (issue 3024): ask what the preview would show instead.
                 if self.can_preview() || QUICK_LOOK_OPEN.load(Ordering::Relaxed) {
                     self.space_hold = (!QUICK_LOOK_OPEN.load(Ordering::Relaxed)).then_some(now);
+                    QUICK_LOOK_USED.store(false, Ordering::Relaxed);
                     cx.emit(FolderEvent::QuickLook);
                     cx.stop_propagation();
                 }
@@ -9876,6 +9986,20 @@ impl FolderView {
         self.visible.len()
     }
 
+    /// The folders and the files among the listed items (a list that is being read grows without a new view, so its length counts too).
+    pub fn kind_counts(&self) -> (usize, usize) {
+        let key = (self.entries_gen, self.view_gen, self.visible.len());
+        let folders = match self.folder_count_cache.get() {
+            Some((k, n)) if k == key => n,
+            _ => {
+                let n = self.visible.iter().filter(|&&i| self.entries.get(i as usize).is_some_and(|e| e.is_dir())).count();
+                self.folder_count_cache.set(Some((key, n)));
+                n
+            }
+        };
+        (folders, self.visible.len() - folders)
+    }
+
     pub fn selection_summary(&self) -> (usize, u64, bool) {
         self.selection_summary_cache.get_or_compute(self.selection_gen, self.entries_gen, &self.selected, &self.entries)
     }
@@ -9989,7 +10113,13 @@ impl FolderView {
         if let Some(v) = self.folder_sizes.get(&p) {
             return *v;
         }
-        self.folder_sizes.insert(p.clone(), DirSize::Partial(0));
+        // A size already known is in the column from the first frame: left as "…" until the walk's first answer, the column blinked
+        // at every folder opened (issue 7295). Not with Everything's sizes, whose answers go to the folders still at "…".
+        let known = (!cx.global::<crate::settings::Settings>().folder_sizes_everything)
+            .then(|| rf_win::foldersize::shared_cache().last_known(&p))
+            .flatten();
+        let first = known.map_or(DirSize::Partial(0), DirSize::Done);
+        self.folder_sizes.insert(p.clone(), first);
         if self.size_queue.is_empty() {
             let this = cx.entity().downgrade();
             cx.defer(move |cx| {
@@ -9997,7 +10127,7 @@ impl FolderView {
             });
         }
         self.size_queue.push(p);
-        DirSize::Partial(0)
+        first
     }
 
     /// Sorted by Size with folder sizes on: every folder of the listing is measured, not only those on the screen, so the biggest
@@ -10169,14 +10299,19 @@ impl FolderView {
                                 }
                             }
                         }
+                        // (a batch that ends with the very sizes shown from the start changes nothing above, and they still have
+                        // to go into the entries)
+                        finished |= v.size_batches.iter().any(|(b, _)| b.finished());
                         v.size_batches.retain(|(b, _)| !b.finished());
                         if changed {
                             v.push_hover_size(cx);
-                            // running totals only redraw; a finished size goes into the entries
-                            // (a pass over every folder of the listing), not ten times a second
-                            if finished {
-                                v.resort_for_sizes(cx);
-                            }
+                        }
+                        // running totals only redraw; a finished size goes into the entries
+                        // (a pass over every folder of the listing), not ten times a second
+                        if finished {
+                            v.resort_for_sizes(cx);
+                        }
+                        if changed || finished {
                             cx.notify();
                         }
                         let more = !v.size_batches.is_empty();
@@ -10266,16 +10401,16 @@ impl FolderView {
             && !crate::places::is_google_drive_mount(d))
     }
 
-    /// The drives "Send to" lists after the SendTo folder's entries, as Explorer's does: the removable and the network ones (root,
-    /// name, icon).
+    /// The drives and devices "Send to" lists after the SendTo folder's entries.
     pub(crate) fn send_to_drives(&self, cx: &App) -> Vec<(PathBuf, String, rf_ui::IconName)> {
         use rf_win::drives::DriveKind;
-        self.places
-            .read(cx)
+        let places = self.places.read(cx);
+        places
             .drives
             .iter()
             .filter(|d| matches!(d.kind, DriveKind::Removable | DriveKind::Network))
             .map(|d| (d.root.clone(), places::drive_name(d), places::drive_icon(d)))
+            .chain(places::send_to_devices(&places.devices))
             .collect()
     }
 
@@ -10884,6 +11019,31 @@ impl FolderView {
         }
     }
 
+    /// The one selected folder, or what opens as one (an archive that is browsed, a saved search, a shortcut to a folder), goes to the
+    /// other pane. The keyboard stays in this one, as with Ctrl+double-click. `false`: there is no such item.
+    fn open_selected_in_other_pane(&mut self, cx: &mut Context<Self>) -> bool {
+        let sel = self.acted_on();
+        let &[ei] = sel.as_slice() else { return false };
+        if self.renaming.is_some() {
+            return false;
+        }
+        let Some(p) = self.cloud_child(ei).or_else(|| self.path_of(ei)) else { return false };
+        match opens_as_folder(self.entries[ei as usize].is_dir(), cx.global::<crate::settings::Settings>().browse_archives, p) {
+            AsFolder::Place(loc) => cx.emit(FolderEvent::OpenInOtherPane(loc)),
+            // (the link is read off the UI thread; one to a file opens nothing here)
+            AsFolder::Link(p) => cx
+                .spawn(async move |this, cx| {
+                    let place = cx.background_executor().spawn(async move { shortcut_navigation(&p) }).await;
+                    if let Some(loc) = place {
+                        let _ = this.update(cx, |_, cx| cx.emit(FolderEvent::OpenInOtherPane(loc)));
+                    }
+                })
+                .detach(),
+            AsFolder::No => return false,
+        }
+        true
+    }
+
     fn on_background_right_down(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
         crate::hover_tip::press(cx);
@@ -11107,13 +11267,14 @@ impl FolderView {
         // a later part of a split archive opens the whole archive, from its first part when that is listed here too
         let first = crate::archive_view::first_part(&path)
             .filter(|f| f.file_name().and_then(|n| n.to_str()).is_some_and(|n| self.entries.iter().any(|x| *x.name == *n)));
+        let s = cx.global::<crate::settings::Settings>();
         // (in an Open dialog an archive is a file to hand to the program, as in Explorer's: issue 283, a zip picked to upload
         // somewhere opened as a folder instead)
         let archive = !e.is_dir()
             && !self.picking
             && crate::archive_view::is_browsable(first.as_deref().unwrap_or(&path))
-            && !crate::archive_view::runs_as_program(&path);
-        let s = cx.global::<crate::settings::Settings>();
+            && !crate::archive_view::runs_as_program(&path)
+            && !crate::archive_view::mounts_as_disk_image(&path, s.mount_disk_images_on_open);
         // Settings → Archives → "Extract archives on a double click" (issue 3055). An archive inside another one is still opened: what
         // comes out of it would land beside the outer archive, out of sight.
         if archive && s.extract_on_open && crate::archive_view::split_inside(&path).is_none() {
@@ -12444,7 +12605,7 @@ impl FolderView {
                     }),
                 )
                 .when_some(self.path_of(ei), |d, path| file_drop_target(d, path, e.is_dir(), &p, Some(cx.entity().downgrade())))
-                .map(|d| file_drag_source(d, cx))
+                .map(|d| file_drag_source(d, self.own_drag(ei), cx))
                 .on_mouse_down(MouseButton::Middle, cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                     let hit_name = this.hits_name(ei, ev.position);
                     let middle_up = cx.global::<crate::settings::Settings>().middle_click_up;
@@ -12713,10 +12874,8 @@ impl FolderView {
         } else if shown == 0 && self.loading && self.load_started.elapsed() >= SLOW_LOAD && self.rows_until_read().is_none() {
             let text = self.search_stage.map_or_else(|| t!("Yükleniyor…").to_string(), |s| s.text().to_string());
             empty_state(p, L::LoaderCircle, text, "").into_any_element()
-        } else if shown == 0 && !self.loading {
-            // (a search that found nothing is no empty folder)
-            let msg = if self.filter.query.is_empty() && self.filter.picks.is_empty() && !matches!(self.location(), Location::Search { .. }) { t!("Bu klasör boş") } else { t!("Eşleşen öğe yok") };
-            empty_state(p, L::FolderOpen, msg.to_string(), "").into_any_element()
+        } else if shown == 0 && !self.loading && !empty_keeps_columns(self.view_mode, self.current_dir().is_some()) {
+            empty_state(p, L::FolderOpen, self.empty_text().to_string(), "").into_any_element()
         } else if self.view_mode == ViewMode::Columns {
             self.render_columns(p, cx)
         } else if self.column_list(cx) {
@@ -13428,6 +13587,15 @@ impl FolderView {
             .cloned()
             .collect();
         sort_recent(&mut recent, self.recent_sort);
+        // A settings change in another tab can remove a checked file from Recent.
+        self.recent_selected.retain(|path| all_recent.iter().any(|r| r.target == *path));
+        if self.home_selected.as_ref().is_some_and(|path| {
+            self.home_groups.iter().any(|g| g.kind == 5 && g.items.iter().any(|(p, _)| p == path))
+                && !all_recent.iter().any(|r| r.target == *path)
+        }) {
+            self.home_selected = None;
+            self.home_tile = None;
+        }
         // the ticked rows as the removal will store them: path and the moment it was used
         let selected_removals: Vec<(String, i64)> = all_recent
             .iter()
@@ -15667,10 +15835,26 @@ fn is_earlier_column(current: Option<&Path>, dir: &Path) -> bool {
     current.is_some_and(|c| c != dir && c.starts_with(dir))
 }
 
+/// Whether an empty listing is said in its own column, beside the columns of the folders above it, and not over the whole view. WHY
+/// (discussion 7342): the columns went away with the last file of a folder, and only the address bar led back. A search or a tag has
+/// no columns beside it.
+fn empty_keeps_columns(mode: ViewMode, in_folder: bool) -> bool {
+    mode == ViewMode::Columns && in_folder
+}
+
 #[cfg(test)]
 mod earlier_column_tests {
     use super::is_earlier_column;
     use std::path::Path;
+
+    /// Discussion 7342: an empty folder keeps the columns before it.
+    #[test]
+    fn an_empty_folder_keeps_the_columns() {
+        use super::{ViewMode, empty_keeps_columns};
+        assert!(empty_keeps_columns(ViewMode::Columns, true));
+        assert!(!empty_keeps_columns(ViewMode::Columns, false), "search results");
+        assert!(!empty_keeps_columns(ViewMode::Details, true) && !empty_keeps_columns(ViewMode::Grid, true));
+    }
 
     /// Issue 2670: an item is dragged out of a side column by its path, so one that is no file on this PC is left to the selection's drag.
     #[test]
@@ -16165,6 +16349,44 @@ fn shortcut_navigation(link: &Path) -> Option<Location> {
     }
 }
 
+/// What `OpenSelectedInOtherPane` makes of an item, see [`opens_as_folder`].
+enum AsFolder {
+    Place(Location),
+    /// A shortcut: only reading it tells where it leads.
+    Link(PathBuf),
+    No,
+}
+
+/// Whether the item `p` opens as a folder does: a folder (`dir`), an archive while archives are browsed (`browse`), a saved search, or
+/// maybe a shortcut.
+fn opens_as_folder(dir: bool, browse: bool, p: PathBuf) -> AsFolder {
+    if dir || browse && crate::archive_view::is_browsable(&p) {
+        AsFolder::Place(Location::Path(p))
+    } else if let Some(loc) = Location::from_saved_search_file(&p) {
+        AsFolder::Place(loc)
+    } else if is_lnk(&p) {
+        AsFolder::Link(p)
+    } else {
+        AsFolder::No
+    }
+}
+
+#[cfg(test)]
+mod opens_as_folder_tests {
+    use super::{AsFolder, Location, PathBuf, opens_as_folder};
+
+    #[test]
+    fn folders_browsed_archives_and_links_open_in_the_other_pane_and_files_do_not() {
+        let to = |dir, browse, name: &str| opens_as_folder(dir, browse, PathBuf::from(name));
+        assert!(matches!(to(true, false, "Letters"), AsFolder::Place(Location::Path(p)) if p.as_os_str() == "Letters"));
+        assert!(matches!(to(true, true, "old.lnk"), AsFolder::Place(_)), "a folder is one whatever its name");
+        assert!(matches!(to(false, true, "photos.zip"), AsFolder::Place(Location::Path(_))));
+        assert!(matches!(to(false, false, "photos.zip"), AsFolder::No), "archives are not browsed: a file");
+        assert!(matches!(to(false, true, "Letters.lnk"), AsFolder::Link(_)), "where it leads is read later");
+        assert!(matches!(to(false, true, "plan.txt"), AsFolder::No), "the key goes on to the command it had");
+    }
+}
+
 /// [`open_in_background`] for a file that may be a saved search or shortcut to a folder: that place is handed to `folder`
 /// (to open it in rustyfiles, as a folder would be), anything else goes to the shell as before. The link is read off the UI thread.
 pub(crate) fn open_file_or_link(path: PathBuf, cx: &mut App, folder: impl FnOnce(Location, &mut App) + 'static) {
@@ -16587,6 +16809,12 @@ impl Render for FolderView {
                     cx.emit(FolderEvent::OpenInNewTab(Location::Path(d)));
                 }
             }))
+            .on_action(cx.listener(|this, _: &OpenSelectedInOtherPane, _, cx| {
+                if !this.open_selected_in_other_pane(cx) {
+                    // (nothing to open there: the keys go on to the command they had, as Ctrl+Enter to DirectLook)
+                    cx.propagate();
+                }
+            }))
             .on_action(cx.listener(|this, _: &Properties, _, cx| {
                 // Home: the tile a click selected (a drive, a pinned folder, a recent item) is what Alt+Enter is about, whatever
                 // Settings says about the recent items' menu (issue 1456: Alt+Enter on a selected drive did nothing)
@@ -16812,6 +17040,13 @@ fn trace_live() -> bool {
 struct FirstClick {
     load: u64,
     name: Option<Arc<str>>,
+}
+
+impl FirstClick {
+    /// The same click, when it opened the listing `load` itself and the second one is made there.
+    fn in_listing(self, load: u64) -> FirstClick {
+        FirstClick { load, ..self }
+    }
 }
 
 /// A click on an item in a column beside the list's own: the item, and when.
@@ -17364,7 +17599,7 @@ mod filter_enter_tests {
 mod extend_selection_tests {
     use std::collections::HashSet;
 
-    use super::{Entry, add_between, extend_range, patch_entries, remapped_place, restored_place, select_between};
+    use super::{Entry, add_between, extend_range, focus_in_selection, patch_entries, remapped_place, restored_place, select_between};
 
     #[test]
     fn ctrl_shift_adds_a_second_run_to_the_first() {
@@ -17421,6 +17656,23 @@ mod extend_selection_tests {
         assert_eq!(remapped_place(Some((2, Some(2))), &[0, 1]), Some(1));
         assert_eq!(remapped_place(Some((2, Some(2))), &[]), None);
         assert_eq!(remapped_place(None, &[0, 1]), None);
+    }
+
+    #[test]
+    fn a_sort_shows_the_selected_item_with_the_focus_and_nothing_without_a_selection() {
+        let chosen = |of: &[u32]| of.iter().copied().collect::<HashSet<u32>>();
+        let visible = [12, 4, 9, 7];
+        assert_eq!(focus_in_selection(Some(2), &chosen(&[9]), &visible), Some(2));
+        // of several, the one under the cursor
+        assert_eq!(focus_in_selection(Some(3), &chosen(&[4, 7]), &visible), Some(3));
+        // the cursor walked off the selection, or there is none: the first selected in the new order
+        assert_eq!(focus_in_selection(Some(0), &chosen(&[7, 4]), &visible), Some(1));
+        assert_eq!(focus_in_selection(None, &chosen(&[7]), &visible), Some(3));
+        // nothing selected: the list stays, also with a cursor left from before
+        assert_eq!(focus_in_selection(Some(2), &chosen(&[]), &visible), None);
+        // not in the list (a folded group), or a cursor past its end
+        assert_eq!(focus_in_selection(Some(9), &chosen(&[30]), &visible), None);
+        assert_eq!(focus_in_selection(Some(0), &chosen(&[1]), &[]), None);
     }
 
     #[test]
@@ -17980,6 +18232,8 @@ mod double_click_tests {
         let on_empty = first(7, None);
         assert!(completes_double(Some(&on_empty), 7, None));
         assert!(!completes_double(Some(&on_empty), 8, None), "the folder was just opened: it is not left again");
+        // issue 318: the first click on the empty space of another column opens that column's folder, the second goes up from it
+        assert!(completes_double(Some(&on_empty.clone().in_listing(8)), 8, None));
         assert!(!completes_double(Some(&on_msi), 7, None) && !completes_double(Some(&on_empty), 7, Some("MSI")), "a row and the empty area are not the same thing");
     }
 
@@ -18450,26 +18704,62 @@ fn valid_item_drop(sources: &[PathBuf], target: &std::path::Path, is_dir: bool) 
     }
 }
 
-/// Linux: an item is a GPUI drag source as well. The press is followed here as on Windows (`on_drag_motion`), but the OLE drag that
-/// `start_drag_out` asks for does nothing on Linux (`rf_win::dnd::drag_out` is a stub there), so a drag out of the window handed
-/// nothing to the other program. With a GPUI drag running, GPUI gives the dragged files to the compositor as a `text/uri-list` once
-/// the held button leaves the window (Wayland; rf-gpui has no outbound drag on X11 yet). Inside the window the GPUI drag carries
-/// nothing that a drop target here takes, so what a drag does in rustyfiles stays as it was.
+/// Linux: a dragged item is a GPUI drag. The press is followed here as on Windows (`on_drag_motion`), but the OLE drag that
+/// `start_drag_out` asks for does nothing on Linux (`rf_win::dnd::drag_out` is a stub there). So once the press has become a drag, its
+/// item (`files`, see [`FolderView::own_drag`]) gets a GPUI drag of the files, in the type a drag from another program arrives in:
+/// the folders, tabs and sidebar rows here take it the same way (issue 7308: nothing in the window took a dragged item). GPUI starts
+/// it at the next move, from the press it noted; the click listener is there for that alone, since an item without any listener notes
+/// no press. When the held button leaves the window GPUI gives the files to the compositor as a `text/uri-list` (Wayland; rf-gpui has
+/// no outbound drag on X11 yet).
 #[cfg(target_os = "linux")]
-fn file_drag_source(row: Stateful<Div>, cx: &Context<FolderView>) -> Stateful<Div> {
-    let view = cx.entity().downgrade();
-    row.on_drag(DragOut(view), |_, _, _, cx| cx.new(|_| Empty))
-        .external_drag_payload(|d: &DragOut, _, cx| d.0.upgrade()?.read(cx).drag_out_payload())
+fn file_drag_source(row: Stateful<Div>, files: Option<ExternalPaths>, cx: &Context<FolderView>) -> Stateful<Div> {
+    let row = row.on_click(|_, _, _| {});
+    let Some(files) = files else { return row };
+    let (view, dragged) = (cx.entity().downgrade(), cx.entity().downgrade());
+    row.on_drag(files, move |files: &ExternalPaths, at, _, cx| {
+        let _ = view.update(cx, |v, _| v.own_drag = None);
+        let name = files.paths().first().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let label = if files.paths().len() > 1 { format!("{name} +{}", files.paths().len() - 1) } else { name };
+        cx.new(|_| DragLabel { label: label.into(), at })
+    })
+    .external_drag_payload(move |_: &ExternalPaths, _, cx| dragged.upgrade()?.read(cx).drag_out_payload())
 }
 
 #[cfg(not(target_os = "linux"))]
-fn file_drag_source(row: Stateful<Div>, _cx: &Context<FolderView>) -> Stateful<Div> {
+fn file_drag_source(row: Stateful<Div>, _files: Option<ExternalPaths>, _cx: &Context<FolderView>) -> Stateful<Div> {
     row
 }
 
-/// The GPUI drag of [`file_drag_source`]: the view whose selection it hands over.
+/// The dragged files beside the pointer: the first one's name and how many more there are. GPUI draws it where the item stood under
+/// the pointer (`at`), and an item may be as wide as the list, so it is moved to the pointer.
 #[cfg(target_os = "linux")]
-struct DragOut(WeakEntity<FolderView>);
+struct DragLabel {
+    label: SharedString,
+    at: Point<Pixels>,
+}
+
+#[cfg(target_os = "linux")]
+impl Render for DragLabel {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let p = Palette::for_window(window);
+        div().pl(self.at.x + px(14.)).pt(self.at.y + px(10.)).child(
+            div().max_w(px(260.)).px_2().py_1().rounded_md().bg(p.accent).text_sm().text_color(p.accent_text).truncate().child(self.label.clone()),
+        )
+    }
+}
+
+impl FolderView {
+    /// The files a drag of entry `ei` hands over, while its press has become a drag that GPUI has yet to start (Linux).
+    fn own_drag(&self, ei: u32) -> Option<ExternalPaths> {
+        #[cfg(target_os = "linux")]
+        return self.own_drag.as_ref().filter(|(item, _)| *item == ei).map(|(_, files)| files.clone());
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = ei;
+            None
+        }
+    }
+}
 
 #[cfg(target_os = "linux")]
 impl FolderView {
