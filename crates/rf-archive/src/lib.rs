@@ -325,6 +325,15 @@ pub struct ExtractStats {
     pub skipped: u64,
 }
 
+/// What [`convert`] made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Converted {
+    /// The new archive.
+    pub path: PathBuf,
+    /// Links of the old one that are not in it: what they lead to is not in the archive, or it does not say.
+    pub links_left_out: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
     Zip,
@@ -978,8 +987,11 @@ fn list_stored(path: &Path, opts: &Options) -> Result<Vec<(usize, ArchiveEntry)>
             let counter = Rc::new(Cell::new(0));
             let stream = open_stream(k, path, counter)?;
             let mut ar = tar::Archive::new(stream);
+            let mut names = names::TarNames::default();
             for e in ar.entries().context(crate::tr::tr("Tar okunamadı"))? {
                 let e = e.and_then(holes::Entry::new).context(crate::tr::tr("Tar girdisi okunamadı"))?;
+                // (of every entry, also one that is not listed)
+                let name = names.name(&e.path_bytes());
                 anyhow::ensure!(out.len() < LIST_TAR_MAX, crate::tr::tr("Tar arşivinde çok fazla girdi var"));
                 let h = e.header();
                 let t = h.entry_type();
@@ -990,7 +1002,6 @@ fn list_stored(path: &Path, opts: &Options) -> Result<Vec<(usize, ArchiveEntry)>
                 }
                 // `tar -cf a.tar ./a.log` stores "./a.log" (and a bare "./" root entry): without the "./" the view
                 // would show a folder named "." instead of the file
-                let name = String::from_utf8_lossy(&e.path_bytes()).into_owned();
                 let name = name.trim_start_matches("./");
                 if name.is_empty() || name == "." {
                     continue;
@@ -2124,13 +2135,14 @@ fn extract_tar(
     // Files that are only another name for one written before (hard links: tar packs a file with two names once), and the files written.
     let mut same: Vec<(PathBuf, String, PathBuf, Option<SystemTime>, Option<u32>)> = Vec::new();
     let mut there: HashSet<PathBuf> = HashSet::new();
+    let mut names = names::TarNames::default();
     // small files are written by a pool while the stream keeps decoding (see parwrite)
     let pw = parwrite::ParWriter::new(parwrite::threads(), direct::wanted(dest));
     let res = (|| -> Result<()> {
         for e in ar.entries().context(crate::tr::tr("Tar okunamadı"))? {
             let mut e = e.and_then(holes::Entry::new).context(crate::tr::tr("Tar girdisi okunamadı"))?;
             pw.check()?;
-            let name = String::from_utf8_lossy(&e.path_bytes()).into_owned();
+            let name = names.name(&e.path_bytes());
             let t = e.header().entry_type();
             let mt = e.header().mtime().ok().and_then(tar_mtime);
             let mode = e.header().mode().ok().filter(|_| cfg!(not(windows)));
@@ -2170,7 +2182,7 @@ fn extract_tar(
             } else if t.is_hard_link() {
                 let Some(rel) = sanitize(&name)? else { continue };
                 // (its target is the name of a file of the archive, not a path from where it is)
-                let of = e.link_name_bytes().and_then(|to| sanitize(&String::from_utf8_lossy(&to)).ok().flatten());
+                let of = e.link_name_bytes().and_then(|to| sanitize(&names.known(&to)).ok().flatten());
                 if ex.only.wants(&rel) {
                     same.push((rel, name, of.unwrap_or_default(), mt, mode));
                 }
@@ -2419,14 +2431,15 @@ pub fn compress(
 
 /// Turns `archive` into a new archive of `format` beside it (the converter's step 1e: zip, 7z, tar.zst into one another), named after
 /// it (`photos.zip` -> `photos.7z`, `photos (2).7z` when that is taken: no file is ever replaced). Written to `<name>.rustyfiles.part`, renamed
-/// at the end. An archive with a password fails as its extraction does ([`PasswordError`]): it is not converted.
+/// at the end. An archive with a password fails as its extraction does ([`PasswordError`]): it is not converted. A symbolic link stays
+/// one; the second name of a file in a tar (a hard link) becomes a file with the same content, as when it is extracted.
 pub fn convert(
     archive: &Path,
     format: Format,
     level: u32,
     progress: &mut dyn FnMut(Progress),
     cancelled: &dyn Fn() -> bool,
-) -> Result<PathBuf> {
+) -> Result<Converted> {
     convert::convert(archive, format, level, progress, cancelled)
 }
 
@@ -3328,7 +3341,7 @@ mod tests {
         compress(&[src.join("a.txt"), src.join("alt")], &zip, Format::Zip, 5, &mut |_| {}, &|| false).unwrap();
         fs::write(base.join("photos.7z"), b"already here").unwrap();
         let mut last = (0, 0);
-        let made = convert(&zip, Format::SevenZ, 5, &mut |p| last = (p.done_bytes, p.total_bytes), &|| false).unwrap();
+        let made = convert(&zip, Format::SevenZ, 5, &mut |p| last = (p.done_bytes, p.total_bytes), &|| false).unwrap().path;
         assert_eq!(made, base.join("photos (2).7z"), "the name that was taken is left alone");
         assert_eq!(fs::read(base.join("photos.7z")).unwrap(), b"already here");
         let mut names: Vec<String> = list(&made).unwrap().into_iter().map(|e| e.path.replace('\\', "/")).collect();
@@ -3476,7 +3489,7 @@ mod tests {
         assert_eq!(made.path, dir.join("a (3).zip"));
 
         let tar = dir.join("a (3).tar");
-        let converted = convert(&made.path, Format::Tar, 0, &mut |_| claim(&tar), &|| false).unwrap();
+        let converted = convert(&made.path, Format::Tar, 0, &mut |_| claim(&tar), &|| false).unwrap().path;
         assert_eq!(fs::read(&tar).unwrap(), b"taken");
         assert_eq!(converted, dir.join("a (3) (2).tar"));
         assert_eq!(list(&converted).unwrap()[0].path, "a.txt");
@@ -4456,7 +4469,7 @@ mod tests {
                 assert_eq!(fs::read(out.join("last.txt")).unwrap(), b"last");
             };
             check(&arch, "as made");
-            check(&convert(&arch, Format::Zip, 1, &mut |_| {}, &|| false).unwrap(), "converted");
+            check(&convert(&arch, Format::Zip, 1, &mut |_| {}, &|| false).unwrap().path, "converted");
             create_dir(&arch, "", "new", &Options::default(), &mut |_| {}, &|| false).unwrap();
             delete(&arch, &["new".into()], &Options::default(), &mut |_| {}, &|| false).unwrap();
             check(&arch, "changed");

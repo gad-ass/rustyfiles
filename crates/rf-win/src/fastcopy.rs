@@ -1146,17 +1146,20 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: A
     }
     let (here, there) = if kind == Transfer::Move { by_volume(sources, dest_dir) } else { (Vec::new(), sources.to_vec()) };
     let mut ok = true;
+    // Cancel at a question (a taken name, no room) is an answer to one part only; it is meant for the whole move
+    let mut cancelled = false;
     if !here.is_empty() {
         // one thread: renames into one folder from several threads at once wait on each other in NTFS (2,000 files from a folder
         // of 50,000 into its subfolder: 42.7 s on 4 threads, 0.59 s on 1, where a plain loop of renames takes 0.61 s)
         let (out, jr) = execute(Transfer::Move, &here, dest_dir, &tracker, 1, true);
+        cancelled = out.cancelled;
         let r = finish(Transfer::Move, &here, dest_dir, &tracker, out);
         if let Some(j) = jr {
             j.close();
         }
         ok &= r?;
     }
-    if !there.is_empty() && !tracker.cancel.load(Ordering::Relaxed) {
+    if !there.is_empty() && !cancelled && !tracker.cancel.load(Ordering::Relaxed) {
         let threads = threads_for(&there, dest_dir);
         let (out, jr) = execute(kind, &there, dest_dir, &tracker, threads, false);
         let r = finish(kind, &there, dest_dir, &tracker, out);
@@ -1255,11 +1258,11 @@ fn finish(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &Arc<Tr
     // the app was closed. Size and date alone cannot justify removing that original.
     let bad = if kind == Transfer::Move && mode == Verify::Quick && out.before_resume != 0 {
         let (earlier, now) = out.copied.split_at(out.before_resume);
-        let mut bad = check(earlier, Verify::Full, tracker);
-        bad.extend(check(now, mode, tracker));
+        let mut bad = check(kind, earlier, Verify::Full, tracker);
+        bad.extend(check(kind, now, mode, tracker));
         bad
     } else {
-        check(&out.copied, mode, tracker)
+        check(kind, &out.copied, mode, tracker)
     };
     // Pause on the last verification update must still hold the removal of the originals (#322).
     if tracker.stopped() {
@@ -1730,7 +1733,7 @@ fn walk_dirs(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 /// Sources whose copy doesn't match.
-fn check(pairs: &[(PathBuf, PathBuf)], mode: Verify, tracker: &Tracker) -> Vec<PathBuf> {
+fn check(kind: Transfer, pairs: &[(PathBuf, PathBuf)], mode: Verify, tracker: &Tracker) -> Vec<PathBuf> {
     if mode == Verify::Off || pairs.is_empty() {
         return Vec::new();
     }
@@ -1751,7 +1754,7 @@ fn check(pairs: &[(PathBuf, PathBuf)], mode: Verify, tracker: &Tracker) -> Vec<P
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some((a, b)) = pairs.get(i) else { return };
                     let same = match mode {
-                        Verify::Quick if same_meta(a, b) => true,
+                        Verify::Quick if same_meta(kind, a, b) => true,
                         // (a drive that gives the copy a date of its own, such as a cloud drive: then the bytes decide, or a move
                         // there would keep every source)
                         Verify::Quick => {
@@ -1779,14 +1782,19 @@ fn check(pairs: &[(PathBuf, PathBuf)], mode: Verify, tracker: &Tracker) -> Vec<P
     bad.into_inner().unwrap()
 }
 
-/// Same size and modification time (CopyFile2 keeps it; 2 s of slack for FAT/exFAT sticks).
-fn same_meta(a: &Path, b: &Path) -> bool {
+/// Copies allow for a drive rounding dates to two seconds. Before deleting a move's original,
+/// even a difference of one second can be an edit, so let the bytes decide as for other dates.
+/// (exFAT keeps a date to 10 ms: without that much slack a move to a stick read every file on it once more)
+fn same_meta(kind: Transfer, a: &Path, b: &Path) -> bool {
     let (Ok(ma), Ok(mb)) = (std::fs::metadata(exact(a)), std::fs::metadata(exact(b))) else { return false };
     if ma.len() != mb.len() {
         return false;
     }
     match (ma.modified(), mb.modified()) {
-        (Ok(x), Ok(y)) => x.duration_since(y).or_else(|_| y.duration_since(x)).is_ok_and(|d| d <= Duration::from_secs(2)),
+        (Ok(x), Ok(y)) => {
+            let slack = if kind == Transfer::Move { Duration::from_millis(10) } else { Duration::from_secs(2) };
+            x.duration_since(y).or_else(|_| y.duration_since(x)).is_ok_and(|d| d <= slack)
+        }
         _ => false,
     }
 }
@@ -2777,6 +2785,45 @@ mod tests {
     }
 
     #[test]
+    fn a_move_keeps_a_file_edited_one_second_after_it_was_copied() {
+        let base = base("move-close-dates");
+        for mode in [Verify::Off, Verify::Quick, Verify::Full] {
+            let dir = base.join(format!("{mode:?}"));
+            std::fs::create_dir(&dir).unwrap();
+            let sources = ["source.txt", "copy.txt", "rounded.txt"].map(|name| base.join(name));
+            for path in &sources {
+                std::fs::write(path, b"old!").unwrap();
+            }
+            let t = Arc::new(tracker());
+            t.set_verify(mode);
+            let (out, jr) = execute(Transfer::Move, &sources, &dir, &t, 1, false);
+            // Two same-size edits while other files are being moved. The third copy only has a rounded date.
+            let save_later = |path: &Path, bytes: &[u8]| {
+                let time = std::fs::metadata(path).unwrap().modified().unwrap();
+                std::fs::write(path, bytes).unwrap();
+                std::fs::File::options().write(true).open(path).unwrap().set_modified(time + Duration::from_secs(1)).unwrap();
+            };
+            save_later(&sources[0], b"new!");
+            save_later(&dir.join("copy.txt"), b"new!");
+            save_later(&dir.join("rounded.txt"), b"old!");
+            assert!(same_meta(Transfer::Copy, &sources[2], &dir.join("rounded.txt")));
+            assert!(!same_meta(Transfer::Move, &sources[2], &dir.join("rounded.txt")));
+            let result = finish(Transfer::Move, &sources, &dir, &t, out);
+            if let Some(j) = jr { j.close(); }
+            assert!(sources[0].exists() && sources[1].exists(), "{mode:?}: {result:?}");
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains("source.txt") && err.contains("copy.txt"));
+            assert_eq!(std::fs::read(&sources[0]).unwrap(), b"new!");
+            assert_eq!(std::fs::read(dir.join("source.txt")).unwrap(), b"old!");
+            assert_eq!(std::fs::read(&sources[1]).unwrap(), b"old!");
+            assert_eq!(std::fs::read(dir.join("copy.txt")).unwrap(), b"new!");
+            assert!(!sources[2].exists());
+            assert_eq!(std::fs::read(dir.join("rounded.txt")).unwrap(), b"old!");
+        }
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn pausing_a_move_at_verification_keeps_the_original_until_resume() {
         use std::sync::mpsc;
         let base = base("move-pause-check");
@@ -2830,7 +2877,7 @@ mod tests {
         t.set_verify(Verify::Full);
         assert!(transfer(Transfer::Copy, &[src.clone()], &dst, Arc::new(t)).unwrap(), "a clean copy verifies");
         let pairs = vec![(src.join("a/b/büyük.bin"), dst.join("kaynak/a/b/büyük.bin"))];
-        assert!(check(&pairs, Verify::Full, &tracker()).is_empty());
+        assert!(check(Transfer::Copy, &pairs, Verify::Full, &tracker()).is_empty());
         // flip one byte in the middle, keep size and time
         let f = dst.join("kaynak/a/b/büyük.bin");
         let time = std::fs::metadata(&f).unwrap().modified().unwrap();
@@ -2838,8 +2885,8 @@ mod tests {
         bytes[1_500_000] ^= 0xFF;
         std::fs::write(&f, &bytes).unwrap();
         std::fs::File::options().write(true).open(&f).unwrap().set_modified(time).unwrap();
-        assert!(check(&pairs, Verify::Quick, &tracker()).is_empty(), "size and time still match");
-        assert_eq!(check(&pairs, Verify::Full, &tracker()), vec![src.join("a/b/büyük.bin")]);
+        assert!(check(Transfer::Copy, &pairs, Verify::Quick, &tracker()).is_empty(), "size and time still match");
+        assert_eq!(check(Transfer::Copy, &pairs, Verify::Full, &tracker()), vec![src.join("a/b/büyük.bin")]);
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -2856,16 +2903,16 @@ mod tests {
         std::fs::File::options().write(true).open(&src).unwrap().set_modified(old).unwrap();
         let pairs = vec![(src.clone(), dst.clone())];
         for mode in [Verify::Quick, Verify::Full] {
-            assert!(check(&pairs, mode, &tracker()).is_empty(), "the same bytes, only the date differs");
+            assert!(check(Transfer::Copy, &pairs, mode, &tracker()).is_empty(), "the same bytes, only the date differs");
         }
         let mut other = bytes.clone();
         other[700_000] ^= 1;
         std::fs::write(&dst, &other).unwrap();
         for mode in [Verify::Quick, Verify::Full] {
-            assert_eq!(check(&pairs, mode, &tracker()), vec![src.clone()], "one byte differs");
+            assert_eq!(check(Transfer::Copy, &pairs, mode, &tracker()), vec![src.clone()], "one byte differs");
         }
         std::fs::write(&dst, &bytes[..1_000_000]).unwrap();
-        assert_eq!(check(&pairs, Verify::Quick, &tracker()), vec![src.clone()], "cut short");
+        assert_eq!(check(Transfer::Copy, &pairs, Verify::Quick, &tracker()), vec![src.clone()], "cut short");
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -3095,6 +3142,27 @@ mod tests {
         assert_eq!(left, 3);
     }
 
+    /// Items of two drives moved together go in two parts. Cancel at the first one's question left the second to go on.
+    #[test]
+    fn cancel_at_the_question_stops_the_items_of_the_other_drive_too() {
+        let b = base("fastcopy-cancel-two-drives");
+        let (from, dst) = (b.join("from"), b.join("to"));
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(from.join("a.txt"), b"new").unwrap();
+        std::fs::write(dst.join("a.txt"), b"old").unwrap();
+        // (never there: when its part is reached all the same, it goes to the shell, which refuses here)
+        let letter = if volume_key(&b) == "Q:" { "R" } else { "Q" };
+        let other = PathBuf::from(format!("{letter}:\\rf-no-such-folder\\b.txt"));
+        let mut t = tracker();
+        t.ask = Some(Box::new(|_| None));
+        let r = crate::engine_guard::with_no_shell(|| transfer(Transfer::Move, &[from.join("a.txt"), other], &dst, Arc::new(t)));
+        assert!(matches!(r, Ok(false)), "{r:?}");
+        assert_eq!(std::fs::read(from.join("a.txt")).unwrap(), b"new");
+        assert_eq!(std::fs::read(dst.join("a.txt")).unwrap(), b"old");
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
     #[test]
     fn cancelled_replace_does_not_record_untouched_undo() {
         let base = base("fastcopy-cancel-replace-undo");
@@ -3162,7 +3230,7 @@ mod tests {
             let time = std::fs::metadata(&dst).unwrap().modified().unwrap();
             std::fs::write(&src, b"new!").unwrap();
             std::fs::File::options().write(true).open(&src).unwrap().set_modified(time).unwrap();
-            assert!(same_meta(&src, &dst));
+            assert!(same_meta(Transfer::Move, &src, &dst));
             assert!(resume(&journal, Arc::new(tracker())).unwrap_err().to_string().contains("a.txt"));
             assert_eq!(std::fs::read(&src).unwrap(), b"new!");
             assert_eq!(std::fs::read(&dst).unwrap(), b"old!");

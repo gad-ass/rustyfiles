@@ -988,7 +988,8 @@ pub(crate) fn web_url(engine: WebSearch, q: &str) -> String {
         })
         .collect();
     match engine {
-        WebSearch::Google => format!("https://www.google.com/search?q={enc}"),
+        // (off, there is no row that would ask for the address)
+        WebSearch::Google | WebSearch::Off => format!("https://www.google.com/search?q={enc}"),
         WebSearch::Bing => format!("https://www.bing.com/search?q={enc}"),
         WebSearch::DuckDuckGo => format!("https://duckduckgo.com/?q={enc}"),
         WebSearch::Brave => format!("https://search.brave.com/search?q={enc}"),
@@ -1003,6 +1004,7 @@ pub(crate) fn engine_name(engine: WebSearch) -> &'static str {
         WebSearch::DuckDuckGo => "DuckDuckGo",
         WebSearch::Brave => "Brave Search",
         WebSearch::Yandex => "Yandex",
+        WebSearch::Off => "",
     }
 }
 
@@ -1453,15 +1455,19 @@ pub(crate) fn search_local(query: &str, engine: WebSearch, with_bookmarks: bool)
         b.sort_by_key(|i| std::cmp::Reverse(i.score));
         items.extend(b.into_iter().take(MAX_BOOKMARKS));
     }
-    // the web, always last
-    items.push(Item {
+    items.extend(web_item(query, engine));
+    items
+}
+
+/// The web search, always last; none with it off in Settings (issue 7283).
+fn web_item(query: &str, engine: WebSearch) -> Option<Item> {
+    (engine != WebSearch::Off).then(|| Item {
         target: Target::Web { query: query.trim().to_string() },
         title: query.trim().to_string(),
         detail: engine_name(engine).to_string(),
         section: Section::Web,
         score: 0,
-    });
-    items
+    })
 }
 
 /// What the file index found for a query.
@@ -2237,16 +2243,19 @@ impl QuickSearch {
             // (the rows of the last letter are not there yet, and their first may be an app: looked at again when they come)
             self.preview_wanted = !self.preview_wanted;
             self.preview_held = self.preview_wanted.then(Instant::now);
+            crate::folder_view::QUICK_LOOK_USED.store(false, std::sync::atomic::Ordering::Relaxed);
         } else if self.items.get(self.selected).is_some_and(|i| matches!(i.target, Target::Path { .. })) {
             self.activate(How::Preview, cx);
             self.preview_held = Some(Instant::now());
+            crate::folder_view::QUICK_LOOK_USED.store(false, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
     /// The preview's own keys were let go: held for a while, they showed it only for that long, as a held Space does in a folder.
     fn preview_let_go(&mut self, cx: &mut Context<Self>) {
         let Some(pressed) = self.preview_held.take() else { return };
-        if (self.previewing || self.preview_wanted) && pressed.elapsed() >= Duration::from_millis(400) && crate::look::config::LookSettings::load().look_hold_to_close {
+        let used = crate::folder_view::QUICK_LOOK_USED.load(std::sync::atomic::Ordering::Relaxed);
+        if (self.previewing || self.preview_wanted) && crate::folder_view::peek_ends(pressed.elapsed(), used) && crate::look::config::LookSettings::load().look_hold_to_close {
             self.preview_wanted = false;
             if self.previewing {
                 self.toggle_preview(cx);
@@ -2941,6 +2950,7 @@ impl Render for QuickSearch {
         };
         v_flex()
             .size_full()
+            .children(rf_ui::wheel_pan::in_window(window, cx))
             .when(!bar && !corner, |d| d.bg(fill))
             // (above the card and beside it: a click there closes the search, as one in the folder does)
             .when(corner, |d| d.justify_end().p(px(corner_look::MARGIN)).on_mouse_down(MouseButton::Left, |_, _, cx| cx.defer(close)))
@@ -3597,6 +3607,14 @@ mod tests {
         }
         assert!(recycle_bin_item(&fold("notepad"), &|_| 0).is_none());
         assert_eq!(drag_path(&Target::RecycleBin), None);
+    }
+
+    #[test]
+    fn the_web_search_can_be_turned_off() {
+        assert!(super::web_item("rust", WebSearch::Off).is_none());
+        assert_eq!(super::web_item(" rust ", WebSearch::Bing).unwrap().target, Target::Web { query: "rust".into() });
+        // an address typed whole is still opened: it is no search
+        assert!(direct_web_url("https://example.com").is_some());
     }
 
     #[test]
