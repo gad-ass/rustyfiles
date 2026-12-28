@@ -718,7 +718,10 @@ impl ImageCache {
         if rf_win::sftp::is_sftp(dir) || rf_win::ftp::is_remote(dir) {
             return self.icon_sized(dir, e, size, cx);
         }
-        if let Some(f) = crate::themes::icon_file(true, crate::icons::icon_ext(e), false) {
+        // (a folder with its own desktop.ini icon keeps it, as in the file views: issue 7304)
+        if let Some(f) = crate::themes::icon_file(true, crate::icons::icon_ext(e), false)
+            && !self.cached_folder_flag(&CUSTOM_ICON_DONE, &CUSTOM_ICON_BUSY, &path, cx, folder_has_custom_icon_on_disk)
+        {
             return self.theme_icon(f, size, cx);
         }
         match self.themed_picture_async(dir, e, false, size, cx) {
@@ -1055,12 +1058,11 @@ impl ImageCache {
             }
         }
         let icon = crate::themes::folder_icon_file(empty)?;
-        // The theme's folder stands in for Windows' plain one only: a folder given an icon of its own (desktop.ini) keeps it, as
-        // with an icon pack (issue 7304).
-        if self.folder_check_async(dir.join(&*e.name), e.modified_ms, e.attrs, cx) {
-            return None;
-        }
-        Some(icon)
+        // A theme's folder picture replaces only Windows' default folder icon: a folder given its own icon in
+        // Properties (desktop.ini) keeps the one Windows draws for it (issue 7304). `desktop.ini` is read on a
+        // worker by `folder_check_async`; until it answers, the theme icon shows and flips on the redraw.
+        let custom = self.folder_check_async(dir.join(&*e.name), e.modified_ms, e.attrs, cx);
+        theme_folder_icon_may_replace(e.attrs, custom).then_some(icon)
     }
 
     /// The theme folder's picture `file` at `px` pixels, decoded on a worker (`None` until it has come, or when it cannot be read).
@@ -1571,6 +1573,12 @@ fn folder_has_custom_icon_on_disk(path: &Path) -> bool {
     marked && rf_win::folder_custom::folder_icon_info(path).is_some_and(|info| folder_icon_shows_on_pin(&info, path))
 }
 
+/// Whether a theme's folder picture may replace the folder's own icon (issue 7304). `custom` is the off-thread
+/// `desktop.ini` answer from `folder_check_async`, so ordinary folders take the theme icon at once.
+fn theme_folder_icon_may_replace(attrs: u32, custom: bool) -> bool {
+    !(folder_has_own_icon(attrs) && custom)
+}
+
 pub(crate) fn folder_path_keeps_shell_icon(path: &Path, modified_ms: i64, attrs: u32) -> bool {
     if !folder_has_own_icon(attrs) {
         return false;
@@ -2004,6 +2012,35 @@ mod tests {
         let _ = rf_win::folder_custom::set_folder_icon(&custom, None);
         assert!(!super::folder_has_custom_icon_on_disk(&custom));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A theme's folder picture replaces only the default folder icon: a folder given its own icon in Windows
+    /// keeps the one `desktop.ini` names (issue 7304).
+    #[test]
+    fn a_theme_folder_icon_gives_way_to_a_custom_desktop_ini_icon() {
+        let plain = 0x10; // FILE_ATTRIBUTE_DIRECTORY
+        let marked = 0x10 | 0x1; // READONLY, as Windows marks a customised folder
+        assert!(super::theme_folder_icon_may_replace(plain, true), "an unmarked folder takes the theme icon");
+        assert!(super::theme_folder_icon_may_replace(marked, false), "until desktop.ini is read, the theme icon shows");
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            let root = std::env::temp_dir().join(format!(
+                "rf-theme-folder-icon-{}",
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            ));
+            let custom = root.join("Custom");
+            std::fs::create_dir_all(&custom).unwrap();
+            let icon = root.join("pin.ico");
+            std::fs::write(&icon, b"ico").unwrap();
+            rf_win::folder_custom::set_folder_icon(&custom, Some((&icon.to_string_lossy(), 0))).unwrap();
+            let attrs = std::fs::metadata(&custom).unwrap().file_attributes();
+            let found = super::folder_path_keeps_shell_icon(&custom, 0, attrs);
+            assert!(found, "desktop.ini names a real icon for this folder");
+            assert!(!super::theme_folder_icon_may_replace(attrs, found));
+            let _ = rf_win::folder_custom::set_folder_icon(&custom, None);
+            let _ = std::fs::remove_dir_all(root);
+        }
     }
 
     /// A pin shows an icon file the user chose; Windows' own type icons, the plain folder
