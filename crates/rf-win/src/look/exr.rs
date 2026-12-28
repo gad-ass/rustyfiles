@@ -226,7 +226,7 @@ fn fill(meta: &MetaData, part: usize, file: &mut BufReader<Source>, pictures: &m
                 source.0.seek(SeekFrom::Start(at))?;
                 (number, Chunk::read(&mut source.0, meta)?)
             };
-            let strip = UncompressedBlock::decompress_chunk(chunk, meta, false)?;
+            let strip = super::exr_strips::unpack(chunk, meta)?;
             ensure!(strip.index.layer == part && strip.index.level.0 == 0 && strip.index.level.1 == 0, "a strip of another picture");
             let pieces: Vec<Option<Piece>> = plans.iter().map(|plan| plan.piece(&strip)).collect();
             drop(strip);

@@ -890,6 +890,9 @@ pub struct Tracker {
     /// (source, result) for every item the shell finished: the new copy/moved location, or the
     /// item's path inside the Recycle Bin for deletes. Used to build undo records.
     pub results: std::sync::Mutex<Vec<(PathBuf, PathBuf)>>,
+    /// Which of `results` (by their new places) a move has only copied: their originals are still there, as it ended before it took
+    /// them away. Undo removes these copies; it does not move them back onto their originals.
+    pub copies: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
     /// The work waits while this is set: our engine in its own loops, the shell's engine in its progress sink (`Sink::check`).
     pub paused: Arc<AtomicBool>,
     /// Copy speed limit in bytes per second; 0 = none (our engine only).
@@ -981,6 +984,7 @@ impl Tracker {
             on_progress,
             cancel,
             results: Default::default(),
+            copies: Default::default(),
             paused: Default::default(),
             limit: Default::default(),
             verify: Default::default(),

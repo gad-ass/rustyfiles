@@ -7,4 +7,5 @@ pub mod hook;
 pub mod win;
 pub mod decode;
 pub mod exr;
+mod exr_strips;
 pub mod pdf;
