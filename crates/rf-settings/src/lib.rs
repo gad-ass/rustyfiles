@@ -923,6 +923,31 @@ pub struct ArchiveChoices {
     pub own: String,
 }
 
+/// The click that opens the convert ring on a file (`MenuPrefs::convert_ring`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum RingClick {
+    /// The wheel, whatever keys are held.
+    #[default]
+    Wheel,
+    /// The wheel with this key held and no other: the wheel alone then does what it does on a file the converter has nothing for.
+    Ctrl,
+    Shift,
+    Alt,
+}
+
+impl RingClick {
+    /// Whether a wheel click with these keys held is the one.
+    pub fn is(self, ctrl: bool, shift: bool, alt: bool) -> bool {
+        match self {
+            Self::Wheel => true,
+            Self::Ctrl => ctrl && !shift && !alt,
+            Self::Shift => shift && !ctrl && !alt,
+            Self::Alt => alt && !ctrl && !shift,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MenuPrefs {
@@ -940,6 +965,8 @@ pub struct MenuPrefs {
     /// The convert ring: resting while dragging files over the folder they come from shows their target formats around the
     /// pointer, and letting go on one converts them (the converter's step 1c, Filee-style).
     pub convert_ring: bool,
+    /// Which click on a file opens it.
+    pub convert_ring_click: RingClick,
     pub tags: bool,
     /// "Seç": select all, none, invert (Discord, 2026-11-29: "a new context sub menu that gives you options to quickly select/de-select
     /// items without having to rely on keyboard shortcuts").
@@ -985,6 +1012,9 @@ pub struct MenuPrefs {
     pub prepare_on_hover: bool,
     /// Show the "Open" item in the context menu.
     pub open: bool,
+    /// In the File Explorer look "Open" has a line icon like the other rows, not the file's or folder's own (issue 6427). Off by
+    /// default: Windows 11's menu shows the item's icon there.
+    pub open_plain_icon: bool,
     /// Show the "Properties" item in the context menu.
     pub properties: bool,
     /// Show the "Refresh" item in the context menu.
@@ -1018,6 +1048,7 @@ impl Default for MenuPrefs {
             compress: true,
             convert: true,
             convert_ring: true,
+            convert_ring_click: RingClick::Wheel,
             tags: true,
             select: true,
             shelf: true,
@@ -1036,6 +1067,7 @@ impl Default for MenuPrefs {
             home_recent_own_menu: false,
             prepare_on_hover: false,
             open: true,
+            open_plain_icon: false,
             properties: true,
             refresh: true,
             show_hidden: true,
@@ -1207,6 +1239,8 @@ pub enum WebSearch {
     DuckDuckGo,
     Brave,
     Yandex,
+    /// No such row: the search finds only what is on this PC (issue 7283).
+    Off,
 }
 
 
@@ -1787,6 +1821,9 @@ pub struct Settings {
     /// rows next to each other are told apart.
     #[serde(default)]
     pub alternating_rows: bool,
+    /// The shading of "Alternating row colors" goes on in the empty space below the last item (off; issue 7292, the Mac app's option).
+    #[serde(default)]
+    pub alternating_rows_fill: bool,
     /// Thin lines between the rows and columns of Details, in every folder (issue 3063). None by default.
     #[serde(default)]
     pub grid_lines: GridLines,
@@ -1878,6 +1915,8 @@ pub struct Settings {
     /// Shake to find, as on a Mac: the pointer grows while the mouse is shaken (the user, 2026-12-13: "it gets lost sometimes"). Its
     /// own switch, apart from the blur; drawn by the same helper. Off by default.
     pub cursor_shake: bool,
+    /// How many times its size it grows to, in tenths (issue 7057: "make it larger").
+    pub cursor_shake_size: u8,
     /// UI font family; `None` = Segoe UI Variable / system.
     pub font: Option<String>,
     /// The text size of the file manager's windows, percent of the usual (87, 93, 100, 112 or 125). Issue 89: "For lower resolution screens,
@@ -2103,6 +2142,9 @@ pub struct Settings {
     pub double_click_up: bool,
     /// Middle-clicking empty space (or a Details row outside its name when `details_name_only` is on) goes up to the parent folder (#4349). Off by default.
     pub middle_click_up: bool,
+    /// The wheel held and moved takes the list or page under the pointer along, as in Blender; a click of the wheel then acts when it
+    /// is let go. Off by default.
+    pub middle_drag_scroll: bool,
     /// A ".." row first in the file list, the folder above, as in Total Commander: a double click or Enter on it goes up. It is no
     /// item (nothing selects, counts, drags or deletes it). Off.
     pub parent_row: bool,
@@ -2253,6 +2295,8 @@ pub struct Settings {
     pub sidebar_tree: bool,
     /// The tree opens the branch to the open folder, marks it and scrolls it into view after every navigation.
     pub sidebar_tree_follow: bool,
+    /// The pinned folders always show, without their heading, and each has an arrow that opens its subfolders in place. Off by default.
+    pub sidebar_pins_tree: bool,
     /// Text typed into the address field that names no place that exists is tried as a program (`cmd`, `wt`, `"C:\Tools\x.exe" /s`) and
     /// started in the open folder, as Explorer does (see `workspace/address_cmd.rs`). On by default, as in Explorer (the issue that asked
     /// for it expects it to work); only a name that IS a program on the search path starts anything, and the switch turns it off.
@@ -3220,6 +3264,7 @@ impl Default for Settings {
             command_bar_height: 0,
             compact_items: false,
             alternating_rows: false,
+            alternating_rows_fill: false,
             grid_lines: GridLines::Off,
             size_column_unit: SizeUnit::Auto,
             selection_accent: 0,
@@ -3259,6 +3304,7 @@ impl Default for Settings {
             cursor_blur_speed: rf_win::cursor_blur::Params::default().min_speed,
             cursor_blur_hide: rf_win::cursor_blur::Params::default().hide,
             cursor_shake: false,
+            cursor_shake_size: rf_win::cursor_blur::SHAKE_SIZE,
             font: None,
             text_percent: 100,
             seasonal_decor: false,
@@ -3360,6 +3406,7 @@ impl Default for Settings {
             ctrl_double_other_pane: false,
             double_click_up: true,
             middle_click_up: false,
+            middle_drag_scroll: false,
             parent_row: false,
             row_selection_box: true,
             details_box_in_columns: false,
@@ -3418,6 +3465,7 @@ impl Default for Settings {
             sidebar_network_drives_apart: false,
             sidebar_tree: false,
             sidebar_tree_follow: true,
+            sidebar_pins_tree: false,
             address_commands: true,
             address_real_names: false,
             address_slashes: false,
