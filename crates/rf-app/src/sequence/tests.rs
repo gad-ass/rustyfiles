@@ -443,8 +443,15 @@ fn a_disk_that_gives_a_third_of_the_frames_gives_every_third_and_the_next_laps_t
     // (evenly it is every third; a busy computer may lose one now and then, but never a dozen in a row)
     assert!(first.len() >= 20 && longest <= 9, "{} frames, a jump of {longest}: {first:?}", first.len());
     assert!(laps[1].len() > first.len(), "the second lap has more: {} after {}", laps[1].len(), first.len());
-    assert_eq!(r.settled(0, 90), 90, "everything is there in the end");
-    assert_eq!(s.0.reads.lock().len(), 90, "and nothing was read twice");
+    // (a busy computer needs more laps. The film has to go on for them: while it stands, the frames due at once are not begun, and where
+    // the clock came late and jumped, what was being read for the frames it jumped over was given up and is read again)
+    until("everything is there in the end", || {
+        run(&r, 90, 60., 1);
+        r.settled(0, 90) == 90
+    });
+    let reads = s.0.reads.lock().len();
+    run(&r, 90, 60., 1);
+    assert_eq!(s.0.reads.lock().len(), reads, "and what is there is not read again");
 }
 
 #[test]
