@@ -1423,6 +1423,9 @@ fn journal_start(kind: Transfer, rename: bool, verify: Verify, sources: &[PathBu
         for j in &p.jobs {
             w.record(&["J", if j.op == Op::Copy { "c" } else { "r" }, b(j.replace), &j.size.to_string(), &ps(&j.src), &ps(&j.dst)])?;
         }
+        for (role, root, serial) in drives(sources, dest) {
+            w.record(&["V", role, &ps(&root), &serial.to_string()])?;
+        }
         w.record(&["P"])?;
         w.sync()
     })();
@@ -1433,6 +1436,37 @@ fn journal_start(kind: Transfer, rename: bool, verify: Verify, sources: &[PathBu
         return None;
     }
     Some(Jr { w: Mutex::new((w, Instant::now())), path })
+}
+
+/// The drives of a job with their serial numbers, once each: the one it writes to ("d") and those it reads from ("s"). Not a network
+/// drive, whose server may give it another number.
+fn drives(sources: &[PathBuf], dest: &Path) -> Vec<(&'static str, PathBuf, u32)> {
+    let mut roots: Vec<(&'static str, PathBuf)> = Vec::new();
+    for (role, p) in std::iter::once(("d", dest)).chain(sources.iter().map(|s| ("s", s.as_path()))) {
+        let root = PathBuf::from(format!("{}\\", volume_key(p)));
+        if !roots.iter().any(|(_, r)| *r == root) {
+            roots.push((role, root));
+        }
+    }
+    roots.retain(|(_, r)| !crate::drives::is_network_path(r));
+    roots.into_iter().filter_map(|(role, r)| volume_serial(&r).filter(|n| *n != 0).map(|n| (role, r, n))).collect()
+}
+
+/// Whether the drives of an interrupted job are the ones it was started with (a journal from before they were noted says nothing).
+///
+/// WHY: the job goes by paths, and camera cards name their files alike. With another card under the letter of the first, its photos
+/// were copied in between the first one's, and with another stick at the destination the rest went there and the job was over.
+fn same_drives(records: &[Vec<String>]) -> Result<(), SourceAway> {
+    for r in records.iter().filter(|r| r[0] == "V" && r.len() == 4) {
+        let at = PathBuf::from(&r[2]);
+        match volume_serial(&at) {
+            Some(now) if now.to_string() != r[3] => return Err(SourceAway { at, other: true }),
+            // (a source that is away is looked into item by item: a move may have taken everything already)
+            None if r[1] == "d" && !there(&at) => return Err(SourceAway { at, other: false }),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// A job that was cut off (the app closed or crashed while it ran).
@@ -1503,12 +1537,14 @@ pub fn discard(journal: &Path) {
     let _ = std::fs::remove_file(journal);
 }
 
-/// An interrupted job whose source is not there now (a camera card or a stick that is not plugged in, a share that is away). Nothing
-/// was changed and the job is kept, so that it can be carried on once the source is back.
+/// An interrupted job whose source is not there now (a camera card or a stick that is not plugged in, a share that is away), or one of
+/// whose drives is away or another one. Nothing was changed and the job is kept, so that it can be carried on once it is back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceAway {
     /// The outermost folder (or the drive) that is missing.
     pub at: PathBuf,
+    /// Another drive has the letter of the one that is missing.
+    pub other: bool,
 }
 
 impl std::fmt::Display for SourceAway {
@@ -1608,7 +1644,7 @@ fn items_gone(info: &Interrupted, p: &mut Plan, jobs: &[Job], finished: &HashSet
     let away = out.items.iter().find(|i| gone_sources.contains(i.as_path()) && !i.parent().is_some_and(there)).cloned();
     if let Some(away) = away.or(first.filter(|_| !any_there)) {
         let at = away.ancestors().take_while(|a| !a.as_os_str().is_empty() && !there(a)).last().unwrap_or(&away).to_path_buf();
-        return Err(SourceAway { at });
+        return Err(SourceAway { at, other: false });
     }
     Ok(out)
 }
@@ -1711,6 +1747,7 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
         }
     }
     // before anything is changed: a job whose source is away stays exactly as it is
+    same_drives(&l.records)?;
     let gone = items_gone(&l.info, &mut p, &jobs, &(&finished | &skipped))?;
     let written = Written::of(journal, &l.info.dest);
     let (at, strangers): (Vec<usize>, Vec<Conflict>) =
@@ -2359,7 +2396,7 @@ mod tests {
                 }
                 let e = resume(&journal, Arc::new(tracker())).expect_err("nothing was copied");
                 let at = if another { src.join("2.jpg") } else { card.clone() };
-                assert_eq!(e.downcast_ref::<SourceAway>(), Some(&SourceAway { at }), "{kind:?}: {e:#}");
+                assert_eq!(e.downcast_ref::<SourceAway>(), Some(&SourceAway { at, other: false }), "{kind:?}: {e:#}");
                 assert!(journal.exists(), "{kind:?}: the job is kept");
                 assert_eq!(std::fs::read(to.join("2.jpg")).unwrap()[2048..], [0; 2048], "nothing is touched");
                 if another {
@@ -2375,6 +2412,31 @@ mod tests {
             assert!(!journal.exists());
             let _ = std::fs::remove_dir_all(&base);
         }
+    }
+
+    #[test]
+    fn a_job_is_not_carried_on_with_another_drive() {
+        let b = base("resume-other-drive");
+        let (_, to, journal) = cut_job(&b, Transfer::Copy);
+        let records = crate::journal::read(&journal).unwrap();
+        let v = records.iter().position(|r| r[0] == "V").expect("the drive is noted");
+        let free = ('A'..='Z').rev().map(|c| format!("{c}:\\")).find(|r| !there(Path::new(r))).expect("a free letter");
+        let here = records[v][2].clone();
+        // another number under the letter, as source and as destination, and no destination drive at all
+        for (role, root, serial, other) in [("s", &here, "1", true), ("d", &here, "1", true), ("d", &free, "1", false)] {
+            let mut swapped = records.clone();
+            swapped[v] = ["V", role, root.as_str(), serial].map(str::to_string).to_vec();
+            drop(crate::journal::rewrite(&journal, &swapped).unwrap());
+            let e = resume(&journal, Arc::new(tracker())).expect_err("another drive");
+            assert_eq!(e.downcast_ref::<SourceAway>(), Some(&SourceAway { at: root.into(), other }), "{e:#}");
+            assert!(journal.exists(), "the job is kept");
+            assert_eq!(std::fs::read(to.join("2.jpg")).unwrap()[2048..], [0; 2048], "nothing is touched");
+            assert!(!to.join("3.jpg").exists());
+        }
+        drop(crate::journal::rewrite(&journal, &records).unwrap());
+        assert!(resume(&journal, Arc::new(tracker())).unwrap());
+        assert!(to.join("3.jpg").exists() && !journal.exists());
+        let _ = std::fs::remove_dir_all(&b);
     }
 
     /// Between the cut and "Continue" (the question can be put off for days) a file came to the destination by another way: it was
