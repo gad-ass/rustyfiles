@@ -3171,6 +3171,12 @@ fn click_opens_tab(on: bool, dialog: bool, front: &Location, to: &Location, this
     on && !dialog && !one_tab_per_window(to) && !same_place(front, to, this_pc_opens_home)
 }
 
+/// Whether Ctrl+click on a place of the sidebar opens it in the other pane of a split tab (`dual`) and not in a new tab: the setting
+/// `on` is the one for Ctrl+double-click in the list. The pages a window has once keep their tab.
+fn ctrl_click_goes_across(on: bool, dual: bool, to: &Location) -> bool {
+    on && dual && !one_tab_per_window(to)
+}
+
 fn should_reuse_tab(loc: &Location, reuse_existing_tab: bool) -> bool {
     one_tab_per_window(loc) || (!matches!(loc, Location::Home) && reuse_existing_tab)
 }
@@ -4734,6 +4740,34 @@ impl Workspace {
             return;
         }
         self.open_tab_as_set(loc, shift, window, cx);
+    }
+
+    /// Whether the tab in front is split in two panes.
+    fn in_dual_pane(&self) -> bool {
+        self.tabs.get(self.active).is_some_and(|t| t.right.is_some())
+    }
+
+    /// Ctrl+click on a place of the sidebar or of its folder tree: the other pane with `ctrl_double_other_pane` on, else a new tab.
+    fn open_place_beside(&mut self, loc: Location, shift: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if ctrl_click_goes_across(cx.global::<crate::settings::Settings>().ctrl_double_other_pane, self.in_dual_pane(), &loc) {
+            self.open_in_other_pane(loc, window, cx);
+        } else {
+            self.open_place_tab(loc, shift, window, cx);
+        }
+    }
+
+    /// `loc` in the pane of the split tab that is not in use. The pane in use stays the one it was, as from the file list.
+    fn open_in_other_pane(&mut self, loc: Location, _window: &mut Window, cx: &mut Context<Self>) {
+        self.narrow_sidebar_open = false;
+        // (a pinned folder of a network share has no path before the share is connected, issue 6358)
+        #[cfg(target_os = "linux")]
+        if self.open_pinned_address(&loc, Some(FolderEvent::OpenInOtherPane), _window, cx) {
+            return;
+        }
+        if let Some(other) = self.other_pane(self.active_tab()) {
+            other.update(cx, |v, cx| v.open_place(loc, cx));
+        }
+        cx.notify();
     }
 
     /// [`click_opens_tab`] for this window as it is now.
@@ -8860,13 +8894,19 @@ impl Workspace {
                     crate::open_main_window_in_front_at(Some(Location::Path(p)), Some(WindowBounds::Windowed(b)), cx);
                 });
             })),
+        ];
+        // (in dual pane, as in the menu of a folder in the list)
+        if self.in_dual_pane() {
+            items.push(Item::action(t!("Diğer panelde aç"), MenuIcon::Lucide(L::Columns2), with(|ws, p, w, cx| ws.open_in_other_pane(Location::Path(p), w, cx))));
+        }
+        items.extend([
             Item::Separator,
             if is_pinned {
                 Item::action(t!("Kenar çubuğundan kaldır"), MenuIcon::Lucide(L::PinOff), with(|ws, p, _, cx| ws.set_pinned(p, false, cx)))
             } else {
                 Item::action(t!("Kenar çubuğuna sabitle"), MenuIcon::Lucide(L::Pin), with(|ws, p, _, cx| ws.set_pinned(p, true, cx)))
             },
-        ];
+        ]);
         // (a folder of a group has the same name of its own without being pinned, issue 4628)
         let grouped = {
             let s = cx.global::<crate::settings::Settings>();
@@ -11347,14 +11387,17 @@ impl Workspace {
                         .child(Icon::new(L::Eject).size(icon::SM).text_color(p.text_tertiary)),
                 )
             })
-            // Ctrl: in a new tab, as in Explorer, the folder tree and the bookmarks bar (issue 5400); a plain click too with the setting
+            // Ctrl: in a new tab, as in Explorer, the folder tree and the bookmarks bar (issue 5400), or in the other pane with the
+            // setting for it; a plain click too in a new tab with the setting
             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                 let on = cx.global::<crate::settings::Settings>().sidebar_in_new_tab;
-                if !ev.modifiers().control && !this.click_opens_tab(on, &target, cx) {
+                let ctrl = ev.modifiers().control;
+                if !ctrl && !this.click_opens_tab(on, &target, cx) {
                     this.navigate(target.clone(), window, cx);
                 } else if ev.click_count() < 2 {
                     // (not for the second click of a double click: the first one's tab is enough)
-                    this.open_place_tab(target.clone(), ev.modifiers().shift, window, cx);
+                    let open = if ctrl { Self::open_place_beside } else { Self::open_place_tab };
+                    open(this, target.clone(), ev.modifiers().shift, window, cx);
                 }
             }))
             .when(recycle_icon_watch, |d| {
@@ -18565,6 +18608,18 @@ mod picker_single_pane_tests {
         assert!(super::click_opens_tab(true, false, &here, &Location::Home, false));
         for page in [Location::Settings, Location::RecycleBin, Location::Downloads, Location::WhatsNew] {
             assert!(!super::click_opens_tab(true, false, &here, &page, false));
+        }
+    }
+
+    #[test]
+    fn ctrl_click_in_the_sidebar_goes_across_only_with_the_setting_and_two_panes() {
+        let folder = Location::Path(PathBuf::from(r"D:\Work"));
+        assert!(super::ctrl_click_goes_across(true, true, &folder));
+        assert!(super::ctrl_click_goes_across(true, true, &Location::Home));
+        assert!(!super::ctrl_click_goes_across(false, true, &folder), "the setting is off: a new tab");
+        assert!(!super::ctrl_click_goes_across(true, false, &folder), "one pane: a new tab");
+        for page in [Location::Settings, Location::RecycleBin, Location::Downloads, Location::WhatsNew] {
+            assert!(!super::ctrl_click_goes_across(true, true, &page), "a page the window has once");
         }
     }
 

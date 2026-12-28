@@ -152,8 +152,10 @@ const FIRST_FRAME_ROWS: usize = 40;
 pub enum TreeEvent {
     /// A click, Enter: show this folder in the active pane. The focus stays in the tree.
     Navigate(PathBuf),
-    /// Ctrl+click, middle click, a click with `sidebar_in_new_tab` on: open it in a new tab (Shift held: the other way round from the setting, this once).
+    /// Middle click, a click with `sidebar_in_new_tab` on: open it in a new tab (Shift held: the other way round from the setting, this once).
     OpenTab(PathBuf, bool),
+    /// Ctrl+click: open it in a new tab, or in the other pane with `ctrl_double_other_pane` on.
+    OpenBeside(PathBuf),
     /// Right click: the same menu a sidebar folder gets (Shift held: Windows' own menu, as on the sidebar's rows).
     Menu(PathBuf),
     /// The menu key, Shift+F10: the sidebar's folder menu next to the row (the point), never Windows' classic menu.
@@ -738,7 +740,7 @@ impl SidebarTree {
         let Some(path) = self.model.path_of(id).map(Path::to_path_buf) else { return };
         if ev.modifiers().control {
             self.model.set_cursor(id);
-            cx.emit(TreeEvent::OpenTab(path, false));
+            cx.emit(TreeEvent::OpenBeside(path));
         } else if cx.global::<crate::settings::Settings>().sidebar_in_new_tab && !self.in_dialog && !self.model.is_marked(&path) {
             // (as on the sidebar's other rows: the folder in front gets no second tab, and a double click one tab)
             self.model.set_cursor(id);
@@ -1704,6 +1706,7 @@ impl Workspace {
                 self.search.update(cx, |s, cx| s.set_value("", window, cx));
             }
             TreeEvent::OpenTab(path, shift) => self.open_tab_as_set(Location::Path(path.clone()), *shift, window, cx),
+            TreeEvent::OpenBeside(path) => self.open_place_beside(Location::Path(path.clone()), false, window, cx),
             TreeEvent::Menu(path) => self.sidebar_menu(path.clone(), window, cx),
             // from the keyboard: not the physical Shift key's classic menu, and next to the row, not at the mouse
             TreeEvent::KeyMenu(path, at) => self.sidebar_menu_at(path.clone(), false, *at, window, cx),

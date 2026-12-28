@@ -7066,7 +7066,7 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         p,
         L::Columns2,
         t!("Çift bölmede Ctrl+çift tıklamayla klasörü diğer bölmede aç"),
-        Some(t!("Klasör diğer bölmede açılır, bu bölme olduğu yerde kalır. Tek bölmede yukarıdaki ayar geçerlidir.")),
+        Some(t!("Klasör diğer bölmede açılır, bu bölme olduğu yerde kalır; kenar çubuğunda tek bir Ctrl+tıklama yeter. Tek bölmede yukarıdaki ayar geçerlidir, kenar çubuğu da yeni sekme açar.")),
         sw("ctrl-dbl-pane", p, s.ctrl_double_other_pane, |s, v| s.ctrl_double_other_pane = v),
     ));
     // (This PC opens Home, which lists the drives too; on by default since 1.3.1, the switch brings This PC back)

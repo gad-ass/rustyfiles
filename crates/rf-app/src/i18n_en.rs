@@ -1683,7 +1683,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Ctrl+çift tıklamayla klasörü yeni sekmede aç", "Ctrl+double-click a folder to open it in a new tab"),
     ("Bir klasöre Ctrl ile çift tıklamak onu yeni sekmede açar; dosyalar normal şekilde açılır. Kapalıyken Ctrl+çift tıklama Explorer’daki gibi davranır.", "Ctrl+double-clicking a folder opens it in a new tab; files open normally. Off: Ctrl+double-click behaves like in Explorer."),
     ("Çift bölmede Ctrl+çift tıklamayla klasörü diğer bölmede aç", "In dual pane, Ctrl+double-click a folder to open it in the other pane"),
-    ("Klasör diğer bölmede açılır, bu bölme olduğu yerde kalır. Tek bölmede yukarıdaki ayar geçerlidir.", "The folder opens in the other pane, and this one stays where it is. With a single pane the setting above applies."),
+    ("Klasör diğer bölmede açılır, bu bölme olduğu yerde kalır; kenar çubuğunda tek bir Ctrl+tıklama yeter. Tek bölmede yukarıdaki ayar geçerlidir, kenar çubuğu da yeni sekme açar.", "The folder opens in the other pane, and this one stays where it is; in the sidebar one Ctrl+click is enough. With a single pane the setting above applies, and the sidebar opens a new tab."),
     ("Listenin başında üst klasör (..) satırı", "Parent folder (..) row at the top of the list"),
     ("Ayrıntılar ve Izgara görünümünde. Çift tıklamak ya da üzerindeyken Enter üst klasöre çıkar; seçilmez, sayılmaz, sürüklenmez.", "In the Details and Grid views. A double-click, or Enter while it has the keyboard, goes up a folder; it is never selected, counted or dragged."),
     ("Satırın boş yerinden sürükleyince seçim kutusu çizilsin", "A drag from a row's empty part draws a selection box"),
