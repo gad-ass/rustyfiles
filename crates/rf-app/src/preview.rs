@@ -1410,6 +1410,8 @@ impl Preview {
         }
         let view = self.exr.as_ref()?.1.clone().filter(|_| !self.film_covers_layers(cx))?;
         self.hide_host();
+        // (it was counted from the thumbnail: wrong for another layer or channel, and standing still under a film)
+        self.histogram = None;
         Some(div().size_full().overflow_hidden().rounded(theme::RADIUS).child(view).into_any_element())
     }
 
