@@ -554,9 +554,9 @@ impl ImageView {
         v
     }
 
-    /// The height of the strip under the picture.
+    /// The height of the strip under the picture. (The preview pane draws its own, under this view.)
     fn below(&self) -> f32 {
-        if self.player.is_some() { crate::sequence::bar::HEIGHT } else { 0. }
+        if self.player.is_some() && self.pane.is_none() { crate::sequence::bar::HEIGHT } else { 0. }
     }
 
     fn look_for_sequence(&mut self, found: Rc<Cell<bool>>, cx: &mut Context<Self>) {
@@ -583,11 +583,29 @@ impl ImageView {
 
     fn sequence_found(&mut self, line: Timeline, cx: &mut Context<Self>) {
         let Some(name) = self.path.file_name().and_then(|n| n.to_str()) else { return };
-        self.stamp = line.slot_of_name(name).and_then(|s| line.file_at(s)).map(|f| f.stamp);
         let settings = cx.global::<LookSettings>();
         let options = Options { fps: settings.look_sequence_fps, end: settings.look_sequence_end, every_frame: settings.look_sequence_every_frame };
         let shape = Shape { max_side: self.dims.map_or(1920., |(w, h)| w.max(h)).min(1920.) as u32, turned: self.turned, inverted: self.inverted };
         let player = cx.new(|cx| Player::new(line, name, shape, reader::look_budget(), options, cx));
+        cx.subscribe(&player, |_, _, event, cx| {
+            if let PlayerEvent::Options(o) = event {
+                let o = *o;
+                crate::look::config::update(cx, |s| {
+                    (s.look_sequence_fps, s.look_sequence_end, s.look_sequence_every_frame) = (o.fps, o.end, o.every_frame);
+                });
+            }
+        })
+        .detach();
+        self.follow(player, cx);
+        self.film_found(cx);
+        cx.notify();
+    }
+
+    /// Shows the player's pictures from now on, and loads the frame it stops at.
+    fn follow(&mut self, player: Entity<Player>, cx: &mut Context<Self>) {
+        let line = player.read(cx).line();
+        let name = self.path.file_name().and_then(|n| n.to_str());
+        self.stamp = name.and_then(|n| line.slot_of_name(n)).and_then(|s| line.file_at(s)).map(|f| f.stamp);
         cx.observe(&player, |v, player, cx| {
             let p = player.read(cx);
             // (opened at a frame that does not read, the film would play at the size of its icon)
@@ -607,19 +625,13 @@ impl ImageView {
             cx.notify();
         })
         .detach();
-        cx.subscribe(&player, |v, _, event, cx| match event {
-            PlayerEvent::Settled => v.load_whole_frame(cx),
-            PlayerEvent::Options(o) => {
-                let o = *o;
-                crate::look::config::update(cx, |s| {
-                    (s.look_sequence_fps, s.look_sequence_end, s.look_sequence_every_frame) = (o.fps, o.end, o.every_frame);
-                });
+        cx.subscribe(&player, |v, _, event, cx| {
+            if matches!(event, PlayerEvent::Settled) {
+                v.load_whole_frame(cx);
             }
         })
         .detach();
         self.player = Some(player);
-        self.film_found(cx);
-        cx.notify();
     }
 
     /// Loads the frame the player stands on the way any picture is loaded: at its own size, for zooming, copying and saving.
@@ -632,9 +644,9 @@ impl ImageView {
             self.make_layer_thumbs(cx);
             return self.run_pending_actions(cx);
         }
-        let (file, pass) = (path.clone(), self.film_pass.clone());
+        let (file, pass, side) = (path.clone(), self.film_pass.clone(), self.max_side());
         let of = pass.clone();
-        let load = cx.background_spawn(async move { frame::open(&file, of.as_ref()).and_then(|f| f.whole(MAX_SIDE)).map(ready_frame) });
+        let load = cx.background_spawn(async move { frame::open(&file, of.as_ref()).and_then(|f| f.whole(side)).map(ready_frame) });
         self.whole_frame = Some(cx.spawn(async move |this, cx| {
             let loaded = match load.await {
                 Ok(d) => Ok(Self::turn_like_view(&this, d, cx).await),
@@ -1226,7 +1238,7 @@ impl Render for ImageView {
         let root = root.when(matches!(self.state, State::Loading) && self.thumb.is_none() && self.frames.is_empty(), |d| {
             d.child(div().absolute().inset_0().flex().items_center().justify_center().text_color(fg).opacity(0.6).child(t!("Yükleniyor…")))
         });
-        let strip = self.player.clone().map(|p| crate::sequence::bar::bar(&p, light, area.0, cx));
+        let strip = self.player.clone().filter(|_| self.pane.is_none()).map(|p| crate::sequence::bar::bar(&p, light, area.0, cx));
         if self.layers.is_none() {
             return v_flex().size_full().bg(bg).child(root).children(strip).into_any_element();
         }

@@ -9,6 +9,7 @@ use gpui::*;
 use rf_core::Entry;
 
 use super::Preview;
+use crate::look::viewers::image::ImageView;
 use crate::sequence::player::{Options, Player, PlayerEvent};
 use crate::sequence::{bar, reader};
 
@@ -78,15 +79,15 @@ impl Preview {
     /// The pane was closed: its film's pictures leave the memory. (Not when a menu or a dialog covers the pane: the film goes on
     /// where it was once that closes.) Opened again, the pane looks for the film as for a file selected anew.
     pub(crate) fn let_film_go(&mut self) {
-        // (nothing looks for a film while a view of layers is on show)
+        // (the view of the layers has the film too, and nothing looks for one while it is on show)
         (self.film, self.exr) = (None, None);
     }
 
-    /// The film's picture takes the place of the layers of the EXR file on show (`Preview::own_layers`), which are that one file's.
-    pub(super) fn film_covers_layers(&self, cx: &App) -> bool {
-        let Some(film) = &self.film else { return false };
-        let Some(player) = film.player.as_ref().map(|p| p.read(cx)) else { return false };
-        player.shot().is_some() && covers(player.moving(), player.path().as_deref(), &film.path)
+    /// A film whose files have layers is drawn by their view (`Preview::own_layers`), which also tells the player how large.
+    pub(super) fn play_layers_in(&self, view: &Entity<ImageView>, cx: &mut Context<Self>) {
+        if let Some(player) = self.film.as_ref().and_then(|f| f.player.clone()) {
+            view.update(cx, |v, cx| v.play_in_pane(&player, cx));
+        }
     }
 
     /// The player's picture for the file on show, once it has been played or stepped through.
@@ -106,26 +107,4 @@ impl Preview {
 
 fn shape(side: u32) -> reader::Shape {
     reader::Shape { max_side: side, turned: 0, inverted: false }
-}
-
-/// The film runs, or it was left at another frame than the file on show (`None`: at a missing one).
-fn covers(moving: bool, stands_at: Option<&Path>, on_show: &Path) -> bool {
-    moving || stands_at != Some(on_show)
-}
-
-#[cfg(test)]
-mod tests {
-    use std::path::Path;
-
-    use super::covers;
-
-    /// The strip counted the frames of an EXR film with layers, and the picture over it stayed the first one's.
-    #[test]
-    fn a_film_covers_the_layers_until_it_stands_at_their_frame() {
-        let (on_show, other) = (Path::new(r"C:\shot\a.1001.exr"), Path::new(r"C:\shot\a.1008.exr"));
-        assert!(covers(true, Some(other), on_show) && covers(true, Some(on_show), on_show), "it runs");
-        assert!(covers(false, Some(other), on_show), "left at another frame");
-        assert!(covers(false, None, on_show), "left at a missing frame");
-        assert!(!covers(false, Some(on_show), on_show), "the layers are of this very frame");
-    }
 }

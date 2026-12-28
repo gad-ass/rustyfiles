@@ -7,6 +7,7 @@ use rf_win::look::frame::{self, Pass};
 use super::ImageView;
 use super::layers::Layers;
 use crate::look::config::LookSettings;
+use crate::sequence::player::Player;
 use crate::sequence::reader::Shot;
 use crate::settings::LookSequenceOpen;
 
@@ -32,6 +33,23 @@ impl ImageView {
         } else {
             self.play_pass(None, cx);
         }
+    }
+
+    /// In the preview pane, which has found the film, plays it and draws its strip: its pictures stand here, over the bar of the layers.
+    pub(crate) fn play_in_pane(&mut self, player: &Entity<Player>, cx: &mut Context<Self>) {
+        if self.player.as_ref() == Some(player) {
+            return;
+        }
+        self.follow(player.clone(), cx);
+        let p = player.read(cx);
+        // (it may run already, or stand at another frame)
+        let elsewhere = !p.moving() && p.path().as_ref() != Some(&self.path);
+        if self.layer_place() > 0 || self.layer().is_some_and(|l| l.needs_range()) {
+            self.choose_pass(cx);
+        } else if elsewhere {
+            self.load_whole_frame(cx);
+        }
+        cx.notify();
     }
 
     /// The film goes on with the layer on show.

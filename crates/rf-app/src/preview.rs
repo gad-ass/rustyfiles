@@ -1313,7 +1313,7 @@ impl Preview {
     }
 
     /// An EXR file with more than one layer, with the bar of its layers under it as in DirectLook. None for every other file, and until the
-    /// layers are known: the picture then stands there as any other. None too while a film's picture is the one to show.
+    /// layers are known: the picture then stands there as any other.
     fn own_layers(&mut self, real: Option<&PathBuf>, e: &Entry, bg: Hsla, cx: &mut Context<Self>) -> Option<AnyElement> {
         let real = real.filter(|_| !e.is_dir() && !e.is_cloud_placeholder() && e.ext.eq_ignore_ascii_case("exr"))?;
         if self.exr.as_ref().is_none_or(|(p, ..)| p != real) {
@@ -1333,8 +1333,9 @@ impl Preview {
             });
             self.exr = Some((real.clone(), None, task));
         }
-        let view = self.exr.as_ref()?.1.clone().filter(|_| !self.film_covers_layers(cx))?;
+        let view = self.exr.as_ref()?.1.clone()?;
         self.hide_host();
+        self.play_layers_in(&view, cx);
         Some(div().size_full().overflow_hidden().rounded(theme::RADIUS).child(view).into_any_element())
     }
 
