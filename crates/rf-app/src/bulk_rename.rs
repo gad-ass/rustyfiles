@@ -421,7 +421,7 @@ fn rows_and_circles(pairs: &[(String, String)]) -> (Vec<rename::Step>, Vec<(Stri
             chain.push(k);
             at = owner.get(&pairs[k].1.to_lowercase()).copied();
         }
-        if at == Some(i) {
+        if at == Some(i) || !chain.is_empty() {
             circles.extend(chain.into_iter().map(|k| pairs[k].clone()));
         } else {
             rows.extend(chain.into_iter().rev().map(|k| rename::Step { from: pairs[k].0.clone(), to: pairs[k].1.clone() }));
