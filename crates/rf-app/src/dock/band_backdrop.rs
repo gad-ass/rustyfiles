@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use futures::StreamExt;
 use gpui::*;
 use rf_win::dock::band_backdrop::{
-    self, Spec, Style, blur_under_weights, merge_bar_frame, morph_rect, pill_wipe_effects, to_local_shape, unified_frame,
+    self, Spec, Style, blur_under_weights, landing, merge_bar_frame, morph_rect, pill_wipe_effects, to_local_shape, unified_frame,
 };
 use rf_win::dock::layout::{DockEdge, Rect};
 use rf_win::glass::{GlassEffects, Sweep};
@@ -27,7 +27,7 @@ use rf_win::glass::{GlassEffects, Sweep};
 use super::host::{self, MonId};
 use crate::settings::DockBarChange;
 
-const MERGE_MS: u64 = 520;
+const MERGE_MS: u64 = 800;
 const ARM_TIMEOUT_MS: u64 = 220;
 const DISARM_TIMEOUT_MS: u64 = 120;
 const DISARM_SOLID_TICKS: u8 = 3;
@@ -58,6 +58,8 @@ pub(super) struct MonInput {
     pub use_glass: bool,
     pub edge: DockEdge,
     pub band: Rect,
+    /// How far (device px) the full middle glass stands out of `band`.
+    pub reach: i32,
     pub left_glass: Option<Rect>,
     pub middle_glass: Option<Rect>,
     pub right_glass: Option<Rect>,
@@ -164,7 +166,7 @@ impl Change {
         let soft = long * CHANGE_SOFT;
         let t = self.way(now);
         // off at once, and a long soft landing
-        let gone = (1.0 - (-10.0 * t).exp2()) / (1.0 - (-10.0f32).exp2());
+        let gone = landing(t);
         // from `at` outwards, to the end that is further away
         let out = |at: f32| {
             let front = (at.max(long - at) + soft) * gone;
@@ -314,6 +316,25 @@ fn me(cx: &mut App) -> Option<&mut BackdropHost> {
     if cx.has_global::<BackdropHost>() { Some(cx.global_mut::<BackdropHost>()) } else { None }
 }
 
+/// 0 to 1: how far the bar of this dock is out (0 too where there is none).
+pub(super) fn way_of_the_bar(mon: MonId, cx: &App) -> f32 {
+    cx.try_global::<BackdropHost>().and_then(|h| h.mons.iter().find(|m| m.mon == mon)).map_or(0.0, |m| m.progress)
+}
+
+/// The bar of this dock is coming or going, or is about to: the settings and the windows ask for another bar than the one that is there.
+pub(super) fn on_its_way(mon: MonId, cx: &App) -> bool {
+    if !crate::settings::animations() {
+        return false;
+    }
+    let bar = cx.try_global::<BackdropHost>().and_then(|h| h.mons.iter().find(|m| m.mon == mon));
+    let there = bar.is_some_and(MonAnim::is_active);
+    match host::backdrop_inputs(cx).and_then(|all| all.into_iter().find(|i| i.mon == mon)) {
+        Some(i) if i.unified || i.fullscreen || i.tucked => false,
+        Some(i) if i.wanted => !bar.is_some_and(|m| m.progress >= 0.999),
+        _ => there && !bar.is_some_and(|m| m.last.unified),
+    }
+}
+
 fn backdrop_duration(_style: Style, animations_on: bool) -> u64 {
     if animations_on { MERGE_MS } else { 0 }
 }
@@ -417,8 +438,10 @@ fn stand_whole_after_fullscreen(entry: &mut MonAnim, want: f32, read_pending: bo
     }
 }
 
-fn step_linear(progress: &mut f32, from: f32, target: f32, started: Instant, dur_ms: u64, now: Instant) {
+/// The bar's way at `now`, with the motion of a change of the look ([`landing`]).
+fn step(progress: &mut f32, from: f32, target: f32, started: Instant, dur_ms: u64, now: Instant) {
     if (*progress - target).abs() <= 0.001 {
+        *progress = target;
         return;
     }
     if dur_ms == 0 {
@@ -426,7 +449,7 @@ fn step_linear(progress: &mut f32, from: f32, target: f32, started: Instant, dur
         return;
     }
     let frac = (now.saturating_duration_since(started).as_secs_f32() * 1000.0 / dur_ms as f32).clamp(0.0, 1.0);
-    *progress = from + (target - from) * frac;
+    *progress = from + (target - from) * landing(frac);
     if frac >= 1.0 {
         *progress = target;
     }
@@ -546,6 +569,7 @@ fn stop_live(cx: &mut App) {
     if cx.has_global::<BackdropHost>() {
         drop(cx.remove_global::<BackdropHost>());
     }
+    super::thin::bar_moved(cx);
     // the bar's snow goes with it: with the host gone `refresh` returns early and would never close the strip
     super::snow_strip::stop(cx);
     host::on_message_loop(cx, || {
@@ -566,6 +590,13 @@ pub(super) fn refresh(cx: &mut App) {
     let animations_on = crate::settings::animations();
     let how = cx.try_global::<crate::settings::Settings>().map_or_else(DockBarChange::default, |s| s.dock_bar_change);
     let now = Instant::now();
+    // (a bar whose setting is off has no inputs, and the island it goes back into still grows)
+    let middles: Vec<(MonId, Rect)> = if inputs.is_some() {
+        Vec::new()
+    } else {
+        let ids: Vec<MonId> = cx.try_global::<BackdropHost>().map(|h| h.mons.iter().map(|m| m.mon).collect()).unwrap_or_default();
+        ids.into_iter().filter_map(|id| Some((id, host::middle_glass_now(id, cx)?))).collect()
+    };
 
     let step = 'step: {
         let Some(h) = me(cx) else { return };
@@ -578,6 +609,9 @@ pub(super) fn refresh(cx: &mut App) {
                 h.stopping = true;
                 for entry in &mut h.mons {
                     entry.pending_style = None;
+                    if let Some((_, glass)) = middles.iter().find(|(id, _)| *id == entry.mon) {
+                        entry.last.middle_glass = Some(*glass);
+                    }
                     advance_mon(entry, None, 0.0, animations_on, now, &mut tone_refresh);
                 }
             }
@@ -714,7 +748,8 @@ pub(super) fn refresh(cx: &mut App) {
                     let (bar_ltrb, radius_px, rim_edges) = if inp.unified {
                         unified_frame(start_rect, win_rect, inp.radius_px, m.progress)
                     } else {
-                        merge_bar_frame(start_rect, win_rect, inp.radius_px, inp.edge, m.progress)
+                        // (the island's whole glass: its window has room for it, `Spec::reach`)
+                        merge_bar_frame(start_raw, win_rect, inp.radius_px, inp.edge, m.progress)
                     };
                     let shape = to_local_shape(bar_ltrb, win_rect);
                     let active_wipe = m.arming_since.is_none() && m.disarming.is_none() && m.progress > 0.001;
@@ -751,6 +786,7 @@ pub(super) fn refresh(cx: &mut App) {
                         turn: 0,
                         sweep: None,
                         rect: win_rect,
+                        reach: inp.reach,
                         edge: inp.edge,
                         style: m.style,
                         dark: inp.dark,
@@ -797,6 +833,7 @@ pub(super) fn refresh(cx: &mut App) {
                         turn: 0,
                         sweep: None,
                         rect: win_rect,
+                        reach: 0,
                         edge: inp.edge,
                         style: m.style,
                         dark: inp.dark,
@@ -821,6 +858,7 @@ pub(super) fn refresh(cx: &mut App) {
                         turn: 0,
                         sweep: None,
                         rect: win_rect,
+                        reach: 0,
                         edge: inp.edge,
                         style: m.style,
                         dark: inp.dark,
@@ -896,6 +934,7 @@ pub(super) fn refresh(cx: &mut App) {
         host::poll_tones_now(cx);
     }
 
+    super::thin::bar_moved(cx);
     sync_animator(need_anim, cx);
 }
 
@@ -945,7 +984,7 @@ fn advance_mon(entry: &mut MonAnim, live_inp: Option<MonInput>, want: f32, anima
         };
         entry.disarming = if done { None } else { Some(d) };
     } else {
-        step_linear(&mut entry.progress, entry.from, entry.target, entry.started, entry.dur_ms, now);
+        step(&mut entry.progress, entry.from, entry.target, entry.started, entry.dur_ms, now);
         if prev_progress > 0.001 && entry.progress <= 0.001 && entry.target <= 0.001 {
             if entry.style == Style::MergeBar && entry.last.behind_hwnd != 0 {
                 entry.disarming = Some(DisarmState {
@@ -1068,6 +1107,7 @@ mod tests {
             use_glass: true,
             edge: DockEdge::Bottom,
             band,
+            reach: 0,
             left_glass: None,
             middle_glass: Some(Rect::new(900, 1388, 1660, 1436)),
             right_glass: None,

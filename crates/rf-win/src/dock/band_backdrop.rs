@@ -89,7 +89,10 @@ pub struct Spec {
     pub dark: bool,
     /// Whether HyperGlass should be used for [`Style::MergeBar`] and [`Style::Blur`] (false when "Solid background" is on).
     pub use_glass: bool,
-    /// Local shape `[x, y, w, h]` inside `rect` (device px).
+    /// How far (device px) the bar's window goes past `rect`, away from the screen's edge: the room for the middle island's full glass,
+    /// which the bar grows out of and goes back into. Outside that motion the window is cut to `rect`.
+    pub reach: i32,
+    /// Local shape `[x, y, w, h]` inside `rect` (device px); it may stand out of it by `reach`.
     pub shape: [f32; 4],
     /// Corner radius in device px.
     pub radius_px: f32,
@@ -118,17 +121,6 @@ pub fn wanted(reserve: bool, fullscreen: bool, tucked: bool, maximized: bool, al
 /// maximised window is, and hides only with the dock (a full-screen program, auto hide).
 pub fn wanted_unified(fullscreen: bool, tucked: bool) -> bool {
     !fullscreen && !tucked
-}
-
-/// Smooth S-curve cubic ease-in-out (`0.0..=1.0` -> `0.0..=1.0`).
-#[inline]
-pub fn ease_in_out_cubic(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    if t < 0.5 {
-        4.0 * t * t * t
-    } else {
-        1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
-    }
 }
 
 /// Waits for one hardware DWM display VBlank (`DwmFlush`) so animations run locked to the monitor's exact refresh rate (60/120/144/240 Hz)
@@ -365,11 +357,11 @@ pub fn blur_under_weights(
 }
 
 /// Pure morph geometry for one frame of [`Style::MergeBar`]:
-/// returns `(screen_rect_as_f32 [left, top, right, bottom], corner_radius_px)` interpolated smoothly with an S-curve from `start`
-/// (middle island's glass) to `end` (the full-width bar).
+/// returns `(screen_rect_as_f32 [left, top, right, bottom], corner_radius_px)` between `start` (middle island's glass) and `end` (the
+/// full-width bar). `t` is the way done, already eased ([`landing`]).
 pub fn morph_rect(start: Rect, end: Rect, start_radius: f32, end_radius: f32, t: f32) -> ([f32; 4], f32) {
-    let e = ease_in_out_cubic(t);
-    let lerp = |a: f32, b: f32| a + (b - a) * e;
+    let t = t.clamp(0.0, 1.0);
+    let lerp = |a: f32, b: f32| a + (b - a) * t;
     let l = lerp(start.left as f32, end.left as f32);
     let top = lerp(start.top as f32, end.top as f32);
     let r = lerp(start.right as f32, end.right as f32);
@@ -384,10 +376,23 @@ fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
     u * u * (3.0 - 2.0 * u)
 }
 
-/// Pure full-band liquid stretch frame for [`Style::MergeBar`]:
+/// The bar's motion: off at once and a long soft landing. `t` is the time and the answer the way done, both 0 to 1.
+pub fn landing(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    (1.0 - (-10.0 * t).exp2()) / (1.0 - (-10.0f32).exp2())
+}
+
+/// How tall the middle island may be while the bar is at `t` of its way (0 the middle island, 1 the whole bar): 1 the full dock, 0 the thin one. The island grows with the bar
+/// coming in to it and gets low with the bar going out, so the icons and the glass under them are one height all the way. On a time of
+/// their own the icons were large first, over a bar still thin, and the glass jumped to their height at the end.
+pub fn room_for_the_island(t: f32) -> f32 {
+    1.0 - t.clamp(0.0, 1.0)
+}
+
+/// Pure full-band liquid stretch frame for [`Style::MergeBar`] (`t`: the way done, already eased, see [`landing`]):
 /// starts at the middle island's exact rounded, bordered glass (`start`, `start_radius`, `rim_edges = [1; 4]`), stretches smoothly
-/// outward until the rounded ends exit past the screen edges (`band`), expands vertically to the exact top and bottom pixels of
-/// `band` (zero gaps), and smoothly dissolves all 4 borders and corner radius to `0.0` at `t = 1.0`.
+/// outward until the rounded ends exit past the screen edges (`band`), expands to the exact top and bottom pixels
+/// of `band` (zero gaps; `start` is the island as it is now, and the bar is never lower than the icons on it), and smoothly dissolves all 4 borders and corner radius to `0.0` at `t = 1.0`.
 pub fn merge_bar_frame(start: Rect, band: Rect, start_radius: f32, edge: DockEdge, t: f32) -> ([f32; 4], f32, [f32; 4]) {
     let t = t.clamp(0.0, 1.0);
     let r0 = start_radius.max(0.0);
@@ -397,8 +402,7 @@ pub fn merge_bar_frame(start: Rect, band: Rect, start_radius: f32, edge: DockEdg
     if t >= 1.0 {
         return ([band.left as f32, band.top as f32, band.right as f32, band.bottom as f32], 0.0, [0.0; 4]);
     }
-    let e = ease_in_out_cubic(t);
-    let v_e = ease_in_out_cubic(((t - 0.12) / 0.80).clamp(0.0, 1.0));
+    let e = t;
     let lerp = |a: f32, b: f32, u: f32| a + (b - a) * u;
     let overshoot = r0.max(24.0) * 1.4;
     let exit_span = (overshoot + r0.max(1.0)).max(1.0);
@@ -410,8 +414,8 @@ pub fn merge_bar_frame(start: Rect, band: Rect, start_radius: f32, edge: DockEdg
             let raw_r = lerp(start.right as f32, band.right as f32 + overshoot, e);
             let l = raw_l.clamp(band.left as f32, band.right as f32);
             let r = raw_r.clamp(band.left as f32, band.right as f32);
-            let top = lerp(start.top as f32, band.top as f32, v_e).clamp(band.top as f32, band.bottom as f32);
-            let bottom = lerp(start.bottom as f32, band.bottom as f32, v_e).clamp(band.top as f32, band.bottom as f32);
+            let top = lerp(start.top as f32, band.top as f32, e).min(start.top as f32);
+            let bottom = lerp(start.bottom as f32, band.bottom as f32, e).max(start.bottom as f32);
 
             let l_rem = ((raw_l - (band.left as f32 - overshoot)) / exit_span).clamp(0.0, 1.0);
             let r_rem = (((band.right as f32 + overshoot) - raw_r) / exit_span).clamp(0.0, 1.0);
@@ -424,8 +428,8 @@ pub fn merge_bar_frame(start: Rect, band: Rect, start_radius: f32, edge: DockEdg
             let raw_b = lerp(start.bottom as f32, band.bottom as f32 + overshoot, e);
             let top = raw_t.clamp(band.top as f32, band.bottom as f32);
             let bottom = raw_b.clamp(band.top as f32, band.bottom as f32);
-            let l = lerp(start.left as f32, band.left as f32, v_e).clamp(band.left as f32, band.right as f32);
-            let r = lerp(start.right as f32, band.right as f32, v_e).clamp(band.left as f32, band.right as f32);
+            let l = lerp(start.left as f32, band.left as f32, e).min(start.left as f32);
+            let r = lerp(start.right as f32, band.right as f32, e).max(start.right as f32);
 
             let t_rem = ((raw_t - (band.top as f32 - overshoot)) / exit_span).clamp(0.0, 1.0);
             let b_rem = (((band.bottom as f32 + overshoot) - raw_b) / exit_span).clamp(0.0, 1.0);
@@ -445,10 +449,10 @@ pub fn unified_frame(start: Rect, pill: Rect, radius: f32, t: f32) -> ([f32; 4],
     (ltrb, rad, [1.0; 4])
 }
 
-/// Converts a screen-space `[left, top, right, bottom]` rectangle into window-local `[x, y, w, h]` relative to `win`.
+/// Converts a screen-space `[left, top, right, bottom]` rectangle into `[x, y, w, h]` relative to `win`.
 pub fn to_local_shape(screen_ltrb: [f32; 4], win: Rect) -> [f32; 4] {
-    let x = (screen_ltrb[0] - win.left as f32).max(0.0);
-    let y = (screen_ltrb[1] - win.top as f32).max(0.0);
+    let x = screen_ltrb[0] - win.left as f32;
+    let y = screen_ltrb[1] - win.top as f32;
     let w = (screen_ltrb[2] - screen_ltrb[0]).max(0.0);
     let h = (screen_ltrb[3] - screen_ltrb[1]).max(0.0);
     [x, y, w, h]
@@ -503,6 +507,49 @@ pub fn render_solid_pixels(width: usize, height: usize, edge: DockEdge, dark: bo
     render_solid_pixels_themed(width, height, edge, dark, None)
 }
 
+impl Spec {
+    /// The bar's window: `rect`, and `reach` more on the side of the desktop.
+    fn window(&self) -> Rect {
+        let (r, by) = (self.rect, self.reach.max(0));
+        match self.edge {
+            DockEdge::Bottom => Rect::new(r.left, r.top - by, r.right, r.bottom),
+            DockEdge::Top => Rect::new(r.left, r.top, r.right, r.bottom + by),
+            DockEdge::Right => Rect::new(r.left - by, r.top, r.right, r.bottom),
+            DockEdge::Left => Rect::new(r.left, r.top, r.right + by, r.bottom),
+        }
+    }
+
+    /// `shape` in the window's own px.
+    fn shape_in_window(&self) -> [f32; 4] {
+        let win = self.window();
+        let [x, y, w, h] = self.shape;
+        [x + (self.rect.left - win.left) as f32, y + (self.rect.top - win.top) as f32, w, h]
+    }
+
+    /// The shape stands out of the bar's own strip: the middle island's full glass is on its way.
+    fn stands_out(&self) -> bool {
+        let [x, y, w, h] = self.shape;
+        x < -0.5 || y < -0.5 || x + w > self.rect.width() as f32 + 0.5 || y + h > self.rect.height() as f32 + 0.5
+    }
+}
+
+/// Cuts the glass bar's window to its own strip, or takes the cut away while the glass stands out of it: the desktop's part of the
+/// window must not take the pointer. The window keeps its size, because a new size and the picture for it do not come in one frame.
+fn cut_to_the_strip(h: HWND, spec: Spec) {
+    unsafe {
+        if spec.stands_out() {
+            let _ = SetWindowRgn(h, None, false);
+            return;
+        }
+        let win = spec.window();
+        let r = spec.rect;
+        let hrgn = CreateRectRgn(r.left - win.left, r.top - win.top, r.right - win.left, r.bottom - win.top);
+        if !hrgn.is_invalid() && SetWindowRgn(h, Some(hrgn), false) == 0 {
+            let _ = DeleteObject(HGDIOBJ(hrgn.0));
+        }
+    }
+}
+
 /// Moves a monitor's backdrop windows to `(left, top)` preserving their exact size (used during autohide slides).
 pub fn move_monitor_pos(mon: u32, left: i32, top: i32) {
     // (two of them only where the dock slides away in the middle of a change of the look)
@@ -511,10 +558,11 @@ pub fn move_monitor_pos(mon: u32, left: i32, top: i32) {
         let next = Rect::from_xywh(left, top, w.spec.rect.width(), w.spec.rect.height());
         if w.spec.rect != next {
             w.spec.rect = next;
-            moved.push(w.hwnd);
+            let at = w.spec.window();
+            moved.push((w.hwnd, at.left, at.top));
         }
     }
-    for hwnd in moved {
+    for (hwnd, left, top) in moved {
         unsafe {
             let _ = SetWindowPos(hwnd_of(hwnd), None, left, top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
         }
@@ -693,7 +741,7 @@ fn glass_options_for(spec: Spec) -> GlassOptions {
         dark: spec.dark,
         radius_px: Some(spec.radius_px.max(0.0)),
         cut_corners: true,
-        shape: Some(spec.shape),
+        shape: Some(spec.shape_in_window()),
         shadow: None,
         notch_ear: None,
     }
@@ -817,7 +865,7 @@ fn slipped(bar: isize, island: isize) -> bool {
 
 fn update_existing(existing: Win, spec: Spec) {
     let h = hwnd_of(existing.hwnd);
-    let rect_changed = existing.spec.rect != spec.rect;
+    let rect_changed = existing.spec.window() != spec.window();
     let z_changed = existing.spec.behind_hwnd != spec.behind_hwnd
         || (spec.behind_hwnd != 0 && island::is_above(existing.hwnd, spec.behind_hwnd))
         || slipped(existing.hwnd, spec.behind_hwnd);
@@ -834,8 +882,12 @@ fn update_existing(existing: Win, spec: Spec) {
                     flags |= SWP_NOZORDER;
                 }
                 unsafe {
-                    let _ = SetWindowPos(h, after, spec.rect.left, spec.rect.top, spec.rect.width(), spec.rect.height(), flags);
+                    let r = spec.window();
+                    let _ = SetWindowPos(h, after, r.left, r.top, r.width(), r.height(), flags);
                 }
+            }
+            if existing.spec.stands_out() != spec.stands_out() || existing.spec.reach != spec.reach || rect_changed {
+                cut_to_the_strip(h, spec);
             }
             let opts_changed = existing.spec.dark != spec.dark
                 || existing.spec.style != spec.style
@@ -923,12 +975,15 @@ fn configure_dwm(h: HWND) {
 fn create_glass(spec: Spec) -> Option<Win> {
     static CLASS_ONCE: Once = Once::new();
     let hinst = register_class(&CLASS_ONCE, CLASS_GLASS)?;
-    let r = spec.rect;
+    let r = spec.window();
     unsafe {
         // No WS_EX_TRANSPARENT so right-clicking the merged glass bar opens the Dock menu instead of desktop menu
         let ex = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
         let h = CreateWindowExW(ex, CLASS_GLASS, w!(""), WS_POPUP, r.left, r.top, r.width(), r.height(), None, None, Some(hinst.into()), None).ok()?;
         configure_dwm(h);
+        if spec.reach > 0 {
+            cut_to_the_strip(h, spec);
+        }
         let hwnd = h.0 as isize;
         let after = insert_after(spec.behind_hwnd);
         let _ = SetWindowPos(h, Some(after), r.left, r.top, r.width(), r.height(), SWP_NOACTIVATE | SWP_NOOWNERZORDER);
@@ -946,7 +1001,7 @@ fn create_glass(spec: Spec) -> Option<Win> {
 fn create_layered(spec: Spec) -> Option<Win> {
     static CLASS_ONCE: Once = Once::new();
     let hinst = register_class(&CLASS_ONCE, CLASS_LAYERED)?;
-    let r = spec.rect;
+    let r = spec.window();
     unsafe {
         let ex = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
         let h = CreateWindowExW(ex, CLASS_LAYERED, w!(""), WS_POPUP, r.left, r.top, r.width(), r.height(), None, None, Some(hinst.into()), None).ok()?;
@@ -971,14 +1026,15 @@ fn apply_shape_region(h: HWND, spec: Spec) {
         && spec.shape[2] >= w - 0.5
         && spec.shape[3] >= ht - 0.5;
     unsafe {
-        if full {
+        if full && spec.reach <= 0 {
             let _ = SetWindowRgn(h, None, false);
             return;
         }
-        let x0 = spec.shape[0].round() as i32;
-        let y0 = spec.shape[1].round() as i32;
-        let x1 = (spec.shape[0] + spec.shape[2]).round() as i32;
-        let y1 = (spec.shape[1] + spec.shape[3]).round() as i32;
+        let shape = spec.shape_in_window();
+        let x0 = shape[0].round() as i32;
+        let y0 = shape[1].round() as i32;
+        let x1 = (shape[0] + shape[2]).round() as i32;
+        let y1 = (shape[1] + shape[3]).round() as i32;
         let d = (spec.radius_px.max(0.0) * 2.0).round() as i32;
         let hrgn = if d > 1 {
             CreateRoundRectRgn(x0, y0, x1 + 1, y1 + 1, d, d)
@@ -1008,10 +1064,27 @@ fn update_layered_alpha(h: HWND, alpha: f32) {
     }
 }
 
+/// The plain bar's picture for its whole window: past the bar's own strip it goes on in the colour it has there, inside its line.
+fn solid_pixels_with_reach(spec: Spec) -> Vec<u32> {
+    let (bw, bh) = (spec.rect.width().max(1), spec.rect.height().max(1));
+    let strip = render_solid_pixels_themed(bw as usize, bh as usize, spec.edge, spec.dark, spec.solid_theme);
+    if spec.reach <= 0 {
+        return strip;
+    }
+    let win = spec.window();
+    let (ox, oy) = (spec.rect.left - win.left, spec.rect.top - win.top);
+    let inside = |v: i32, n: i32| if v < 0 { 1.min(n - 1) } else if v >= n { (n - 2).max(0) } else { v };
+    (0..win.height())
+        .flat_map(|y| (0..win.width()).map(move |x| (x, y)))
+        .map(|(x, y)| strip[(inside(y - oy, bh) * bw + inside(x - ox, bw)) as usize])
+        .collect()
+}
+
 fn paint_layered_full(h: HWND, spec: Spec) {
-    let w = spec.rect.width().max(1) as usize;
-    let ht = spec.rect.height().max(1) as usize;
-    let mut pixels = render_solid_pixels_themed(w, ht, spec.edge, spec.dark, spec.solid_theme);
+    let win = spec.window();
+    let w = win.width().max(1) as usize;
+    let ht = win.height().max(1) as usize;
+    let mut pixels = solid_pixels_with_reach(spec);
     if let Some(s) = spec.sweep {
         fade_along(&mut pixels, w, s);
     }
@@ -1040,7 +1113,7 @@ fn paint_layered_full(h: HWND, spec: Spec) {
             if !bits.is_null() {
                 std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits.cast::<u32>(), pixels.len());
                 let old = SelectObject(mem_dc, HGDIOBJ(hbmp.0));
-                let pt_dst = POINT { x: spec.rect.left, y: spec.rect.top };
+                let pt_dst = POINT { x: win.left, y: win.top };
                 let size = SIZE { cx: w as i32, cy: ht as i32 };
                 let pt_src = POINT { x: 0, y: 0 };
                 let blend = BLENDFUNCTION {
@@ -1127,6 +1200,7 @@ mod tests {
             turn: 0,
             sweep: None,
             rect,
+            reach: 0,
             edge: DockEdge::Bottom,
             style: Style::Solid,
             dark: true,
@@ -1352,6 +1426,60 @@ mod tests {
         assert_eq!(rr1, [2480.0, 0.0, 2560.0, 1440.0]);
         assert_eq!(rrad1, 0.0);
         assert_eq!(rrim1, [0.0; 4]);
+    }
+
+    #[test]
+    fn the_bar_is_never_lower_than_the_island_on_it() {
+        let band = Rect::new(0, 1380, 2560, 1440);
+        let mut last = f32::MIN;
+        for i in 0..=100 {
+            let t = i as f32 / 100.0;
+            // the island is as tall as the bar leaves it room: from 72 px at the island's end to 44 px on the whole bar
+            let top = 1392 - (28.0 * room_for_the_island(t)).round() as i32;
+            let (r, ..) = merge_bar_frame(Rect::new(900, top, 1660, 1436), band, 14.0, DockEdge::Bottom, t);
+            assert!(r[1] <= top as f32 && r[3] >= 1436.0, "at {t}: {r:?} over {top}");
+            // one way only, and without a step
+            assert!(r[1] >= last - 0.5 && (i == 0 || r[1] - last < 1.5), "at {t}: {last} then {}", r[1]);
+            last = r[1];
+        }
+        assert_eq!((last, room_for_the_island(0.0), room_for_the_island(1.0)), (1380.0, 1.0, 0.0));
+        assert_eq!((landing(0.0), landing(1.0)), (0.0, 1.0));
+        assert!(landing(0.5) > 0.9);
+    }
+
+    #[test]
+    fn the_bars_window_has_room_for_the_full_glass() {
+        let mut s = Spec {
+            mon: 0,
+            turn: 0,
+            sweep: None,
+            rect: Rect::new(0, 100, 50, 140),
+            reach: 8,
+            edge: DockEdge::Bottom,
+            style: Style::Solid,
+            dark: true,
+            use_glass: false,
+            shape: [0.0, 0.0, 50.0, 40.0],
+            radius_px: 0.0,
+            rim_edges: [0.0; 4],
+            alpha: 1.0,
+            solid_theme: Some((0x112233, 0x445566)),
+            behind_hwnd: 0,
+        };
+        assert_eq!(s.window(), Rect::new(0, 92, 50, 140));
+        assert_eq!(s.shape_in_window(), [0.0, 8.0, 50.0, 40.0]);
+        assert!(!s.stands_out());
+        s.shape = [10.0, -6.0, 20.0, 42.0];
+        assert!(s.stands_out());
+        assert_eq!(s.shape_in_window()[1], 2.0);
+        // the strip's own picture is the one it always had, and past it there is no second line
+        let strip = render_solid_pixels_themed(50, 40, s.edge, s.dark, s.solid_theme);
+        let all = solid_pixels_with_reach(s);
+        assert_eq!(all[8 * 50..], strip[..]);
+        assert!(all[..8 * 50].iter().all(|p| *p == strip[50]));
+        s.edge = DockEdge::Left;
+        assert_eq!((s.window(), s.shape_in_window()), (Rect::new(0, 100, 58, 140), s.shape));
+        assert_eq!(solid_pixels_with_reach(s).len(), 58 * 40);
     }
 
     #[test]
