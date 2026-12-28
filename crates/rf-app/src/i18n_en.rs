@@ -3799,6 +3799,7 @@ pub const EN: &[(&str, &str)] = &[
         "Windows bu arşivdeki sembolik bağlantıları yeniden oluşturamıyor; atlanan bağlantı: {n}.",
         "Windows cannot recreate the symbolic links in this archive; links skipped: {n}.",
     ),
+    ("yeni arşive alınamayan bağlantı: {n}", "links not in the new archive: {n}"),
     ("Desteklenmeyen arşiv türü: {path}", "Unsupported archive type: {path}"),
     ("Tar arşivinde çok fazla girdi var", "The tar archive has too many entries"),
     ("Sıkıştırılmış dosya okunamadı", "Could not read the compressed file"),
