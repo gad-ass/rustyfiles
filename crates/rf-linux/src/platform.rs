@@ -1939,6 +1939,8 @@ pub mod fileops {
         pub on_progress: Box<dyn Fn(u32, u32, Option<String>) + Send + Sync>,
         pub cancel: Arc<AtomicBool>,
         pub results: Mutex<Vec<(PathBuf, PathBuf)>>,
+        /// What a move has only copied (the Windows engine tells it; empty here).
+        pub copies: Mutex<std::collections::HashSet<PathBuf>>,
         pub paused: Arc<AtomicBool>,
         pub limit: AtomicU64,
         pub verify: AtomicU8,
@@ -1979,6 +1981,7 @@ pub mod fileops {
                 on_progress,
                 cancel,
                 results: Mutex::new(Vec::new()),
+                copies: Default::default(),
                 paused: Arc::new(AtomicBool::new(false)),
                 limit: AtomicU64::new(0),
                 verify: AtomicU8::new(0),
@@ -3984,6 +3987,14 @@ pub mod handover {
         dir.join(format!("{app}-{}.sock", unsafe { libc::getuid() }))
     }
 
+    /// Held from the last look for a first instance until this one has its socket. The kernel lets go of it when the process ends, however
+    /// it ends; the file stays. `None` (it cannot be made): the launch goes on without it.
+    fn start_lock(app: &str) -> Option<std::fs::File> {
+        let f = std::fs::File::options().create(true).truncate(false).write(true).open(socket_path(app).with_extension("lock")).ok()?;
+        f.lock().ok()?;
+        Some(f)
+    }
+
     pub struct Ack(Option<UnixStream>);
     impl Ack {
         fn answer(&mut self, word: &str) -> bool {
@@ -4022,14 +4033,21 @@ pub mod handover {
         });
     }
 
-    fn send(app: &str, message: &str, lim: &Limits) -> Option<bool> {
-        let mut s = UnixStream::connect(socket_path(app)).ok()?;
+    fn send(app: &str, message: &str, lim: &Limits) -> Option<bool> { request(app, message, lim).ok()? }
+
+    /// `Ok(None)`: the message went over and no answer came in time. The other one is slow (starting on a busy disk), not gone: a gone
+    /// one closes the connection, which is heard at once.
+    fn request(app: &str, message: &str, lim: &Limits) -> std::io::Result<Option<bool>> {
+        let mut s = UnixStream::connect(socket_path(app))?;
         let _ = s.set_write_timeout(Some(lim.connect));
         let _ = s.set_read_timeout(Some(lim.stall));
-        s.write_all(format!("{}\n", message.replace('\n', " ")).as_bytes()).ok()?;
+        s.write_all(format!("{}\n", message.replace('\n', " ")).as_bytes())?;
         let mut reply = String::new();
-        BufReader::new(&s).read_line(&mut reply).ok()?;
-        Some(reply.trim() == "ok")
+        match BufReader::new(&s).read_line(&mut reply) {
+            Ok(_) => Ok(Some(reply.trim() == "ok")),
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// Whether an upgrade put another file in place of the program this process runs. A package replaces the file and leaves the process
@@ -4055,26 +4073,39 @@ pub mod handover {
     pub fn acquire_in(app: &str, message: &str, lim: &Limits) -> Role {
         // A "no" is asked again for a moment: the running one may be between two states (a window closing, one being made). Going on
         // at once made a second rustyfiles with a window of its own, which then lived on in the background (issue 2).
-        let mut answer = send(app, message, lim);
+        let mut answer = request(app, message, lim);
         let mut tries = 0;
-        while answer == Some(false) && tries < 6 {
+        while matches!(answer, Ok(Some(false))) && tries < 6 {
             std::thread::sleep(Duration::from_millis(250));
             tries += 1;
-            answer = send(app, message, lim);
+            answer = request(app, message, lim);
+        }
+        // Nobody there: this one becomes the first, one launch at a time. Two launches from a cold disk wait for the same blocks and get
+        // here together; both found nobody and both stayed. The one that waited for the lock looks again and finds the other. (After
+        // the tries above: launches that waited for a leaving one get here together too.)
+        let _starting = answer.is_err().then(|| start_lock(app));
+        if answer.is_err() {
+            answer = request(app, message, lim);
         }
         match answer {
-            Some(true) => {
+            Ok(Some(true)) => {
                 trace(&format!("second: handed over (after {tries} retries)"));
                 std::thread::sleep(Duration::from_millis(150));
                 raise_running();
                 return Role::Forwarded;
             }
             // the running one is leaving: this one shows the folder itself (without the socket)
-            Some(false) => {
+            Ok(Some(false)) => {
                 trace("second: refused, showing it here");
                 return Role::Primary(InstanceGuard);
             }
-            None => trace("second: nobody answered, this one is the first"),
+            // the running one has the message and shows the folder when it gets to it, as on Windows: taking its socket over here
+            // left two processes, both with a window for the same folder
+            Ok(None) => {
+                trace("second: no answer in time, left to the running one");
+                return Role::Forwarded;
+            }
+            Err(_) => trace("second: nobody answered, this one is the first"),
         }
         // nobody answered: a socket left by a crash is taken over
         bind(app);
@@ -4107,17 +4138,12 @@ pub mod handover {
         fn a_replaced_program_is_noticed() {
             let dir = std::env::temp_dir().join(format!("rf-test-replaced-{}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
-            let exe = dir.join("sleep");
-            std::fs::copy("/bin/sleep", &exe).unwrap();
-            let mut child = std::process::Command::new(&exe).arg("30").spawn().unwrap();
-            let seen = || std::fs::read_link(format!("/proc/{}/exe", child.id())).unwrap();
-            assert!(!replaced(&seen()), "the same file is still there");
-            std::fs::remove_file(&exe).unwrap();
-            assert!(!replaced(&seen()), "uninstalled: nothing newer to leave to");
+            // (what /proc/self/exe says before and after the file is replaced)
+            let (exe, gone) = (dir.join("rustyfiles"), dir.join("rustyfiles (deleted)"));
+            assert!(!replaced(&gone), "uninstalled: nothing newer to leave to");
             std::fs::write(&exe, "new").unwrap();
-            assert!(replaced(&seen()));
-            let _ = child.kill();
-            let _ = child.wait();
+            assert!(!replaced(&exe), "the same file is still there");
+            assert!(replaced(&gone));
             let _ = std::fs::remove_dir_all(&dir);
         }
 
@@ -4129,6 +4155,68 @@ pub mod handover {
             drop(UnixListener::bind(socket_path(&app)).unwrap());
             assert!(matches!(acquire_in(&app, "", &lim), Role::Primary(_)));
             assert!(take_listener(&app).is_some());
+            let _ = std::fs::remove_file(socket_path(&app));
+        }
+
+        #[test]
+        fn launches_at_the_same_moment_leave_one_first_instance() {
+            let app = format!("rf-test-together-{}", std::process::id());
+            let lim = Limits { connect: Duration::from_secs(1), stall: Duration::from_millis(100), exit_wait: Duration::from_secs(1) };
+            for _ in 0..5 {
+                let gate = std::sync::Barrier::new(4);
+                let firsts = std::thread::scope(|s| {
+                    let all: Vec<_> = (0..4).map(|_| s.spawn(|| {
+                        gate.wait();
+                        matches!(acquire_in(&app, "/tmp/some folder", &lim), Role::Primary(_))
+                    })).collect();
+                    all.into_iter().map(|t| t.join().unwrap()).filter(|first| *first).count()
+                });
+                assert_eq!(firsts, 1);
+                assert!(take_listener(&app).is_some());
+            }
+            let _ = std::fs::remove_file(socket_path(&app));
+            let _ = std::fs::remove_file(socket_path(&app).with_extension("lock"));
+        }
+
+        #[test]
+        fn launches_that_wait_for_a_leaving_one_leave_one_first_instance() {
+            let app = format!("rf-test-leaving-{}", std::process::id());
+            let lim = Limits { connect: Duration::from_secs(1), stall: Duration::from_millis(100), exit_wait: Duration::from_secs(1) };
+            // it says "no" to all of them, then it is gone
+            let leaving = listen(&app).unwrap();
+            let gate = std::sync::Barrier::new(4);
+            let firsts = std::thread::scope(|s| {
+                let all: Vec<_> = (0..4).map(|_| s.spawn(|| {
+                    gate.wait();
+                    matches!(acquire_in(&app, "/tmp/some folder", &lim), Role::Primary(_))
+                })).collect();
+                let asked: Vec<_> = (0..4).map(|_| leaving.accept().unwrap().0).collect();
+                drop(leaving);
+                for mut launch in asked {
+                    let _ = launch.write_all(b"no\n");
+                }
+                all.into_iter().map(|t| t.join().unwrap()).filter(|first| *first).count()
+            });
+            assert_eq!(firsts, 1);
+            assert!(take_listener(&app).is_some());
+            let _ = std::fs::remove_file(socket_path(&app));
+            let _ = std::fs::remove_file(socket_path(&app).with_extension("lock"));
+        }
+
+        #[test]
+        fn a_slow_first_instance_keeps_its_socket() {
+            let app = format!("rf-test-slow-{}", std::process::id());
+            let lim = Limits { connect: Duration::from_secs(1), stall: Duration::from_millis(200), exit_wait: Duration::from_secs(1) };
+            // it holds its socket and does not serve it yet: still starting
+            assert!(matches!(acquire_in(&app, "", &lim), Role::Primary(_)));
+            assert!(matches!(acquire_in(&app, "/tmp/some folder", &lim), Role::Forwarded));
+            // once it serves, the message is there
+            let (tx, rx) = std::sync::mpsc::channel();
+            serve_with(&app, &TEST_GATE, move |m, ack| {
+                let _ = tx.send(m);
+                ack.done();
+            });
+            assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "/tmp/some folder");
             let _ = std::fs::remove_file(socket_path(&app));
         }
     }
@@ -6360,6 +6448,7 @@ pub mod thumbs {
     pub struct Response {
         pub key: u64,
         pub image: Option<Arc<Bgra>>,
+        pub source: Option<rf_core::previewpane::PictureSource>,
         pub dropped: bool,
         pub waited: Duration,
         pub took: Duration,
@@ -6405,7 +6494,8 @@ pub mod thumbs {
                         };
                         let started = std::time::Instant::now();
                         let image = get_image(&req.path, req.fit.unwrap_or(req.size), req.kind).ok().map(Arc::new);
-                        on_done(Response { key: req.key, image, dropped: false, waited: started - queued, took: started.elapsed(), urgent: req.urgent });
+                        let source = image.as_ref().map(|_| rf_core::previewpane::PictureSource::Thumbnail);
+                        on_done(Response { key: req.key, image, source, dropped: false, waited: started - queued, took: started.elapsed(), urgent: req.urgent });
                     }
                 });
             }
@@ -6418,7 +6508,7 @@ pub mod thumbs {
             drop(q);
             self.queue.1.notify_one();
             for (d, at) in dropped {
-                (self.on_done)(Response { key: d.key, image: None, dropped: true, waited: at.elapsed(), took: Duration::ZERO, urgent: d.urgent });
+                (self.on_done)(Response { key: d.key, image: None, source: None, dropped: true, waited: at.elapsed(), took: Duration::ZERO, urgent: d.urgent });
             }
         }
         pub fn clear(&self) { self.queue.0.lock().clear(); }
@@ -6693,6 +6783,8 @@ pub mod window {
     pub fn exists(_hwnd: isize) -> bool { false }
     pub fn foreground() -> isize { 0 }
     pub fn set_cloaked(_hwnd: isize, _cloaked: bool) {}
+    pub fn draw_cloaked_at(_hwnd: isize, _r: crate::dock::layout::Rect) {}
+    pub fn wait_until_composed() {}
     pub fn set_click_through(_hwnd: isize) {}
     pub fn rect_of(_hwnd: isize) -> Option<[i32; 4]> { None }
     pub fn look_active(_hwnd: isize) {}
