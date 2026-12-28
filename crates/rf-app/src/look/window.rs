@@ -247,6 +247,9 @@ impl LookWindow {
         let mut subs = vec![cx.observe_window_activation(window, |this: &mut Self, window, cx| {
             if window.is_window_active() {
                 this.was_active = true;
+                // (as the main window does, issue 6684: with a Ctrl taken for held Esc came as Ctrl+Esc and closed nothing, and a
+                // viewer's letter keys did nothing either)
+                rf_win::keys::let_go_of_stale_modifiers();
                 // tıklanınca ya da öne gelince tuşlar (Esc, Boşluk, F11…) bu pencereye gelsin
                 window.focus(&this.focus, cx);
                 return;
