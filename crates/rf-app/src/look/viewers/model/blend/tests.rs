@@ -415,6 +415,12 @@ fn blend_names_only_the_modifiers_that_change_the_shape() {
     let file = blend(made.file(502)).unwrap();
     let found = modifiers(&object(&file));
     assert_eq!(found.left_out, ["Subdivision Surface","Geometry Nodes"]);
+    let mut scene = one(How::Storage);
+    assert!(!open(scene.file(502)).unwrap().scant);
+    scene.blocks.retain(|b| b.3 != 100);
+    scene.blocks.extend(made.blocks);
+    let scene = open(scene.file(502)).unwrap();
+    assert!(scene.scant && scene.missing.iter().eq([&More::Nodes]));
     assert_eq!(found.angle, Some(1.));
 }
 

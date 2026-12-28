@@ -201,7 +201,7 @@ impl Viewer for ModelViewer {
                                 v.finish(work, cx);
                             }
                         }
-                        Ok(Asset::Scene(blend::Scene { mesh, left_out, broken, missing, eye })) => {
+                        Ok(Asset::Scene(blend::Scene { mesh, left_out, broken, missing, scant, eye })) => {
                             v.status = format!("{} {}", mesh.triangles.len(), t!("üçgen"));
                             if !missing.is_empty() {
                                 let list: Vec<&str> = missing.into_iter().map(name_of).collect();
@@ -217,6 +217,7 @@ impl Viewer for ModelViewer {
                             v.thing = Some(Thing::Mesh(mesh.clone()));
                             // (somebody chose this view, and the picture that the file has of itself is often the same one)
                             v.eye = eye;
+                            (v.scant, v.instead) = (scant, scant);
                             v.look_through(eye.is_some());
                             v.draw(cx);
                             let work = cx.background_spawn(async move { mesh.finish(&quality).then_some(Thing::Mesh(mesh)) });
@@ -315,6 +316,11 @@ struct Model {
     image: Option<Arc<RenderImage>>,
     /// The picture that the file has of itself, shown until there is one of the model.
     saved: Option<Arc<RenderImage>>,
+    /// Whether the file has one is known.
+    asked: bool,
+    /// There is hardly a model without what is missing, and so that picture is shown instead of it for now.
+    scant: bool,
+    instead: bool,
     /// It is time to show that one.
     waited: bool,
     /// It has only just come, so the model waits.
@@ -329,13 +335,15 @@ impl Model {
         let work = cx.background_spawn(async move { saved(&path).ok().and_then(render_image_owned) });
         let wait = cx.background_executor().timer(SOON);
         cx.spawn(async move |this, cx| {
-            let Some(picture) = work.await else { return };
+            let picture = work.await;
             let ready = this.update(cx, |v, cx| {
-                v.saved = Some(picture);
+                v.asked = true;
+                v.saved = picture;
                 v.say_why();
                 cx.notify();
+                v.saved.is_some()
             });
-            if ready.is_err() { return; }
+            if !ready.unwrap_or(false) { return; }
             wait.await;
             let _ = this.update(cx, |v, cx| {
                 v.waited = true;
@@ -347,6 +355,9 @@ impl Model {
             let _ = this.update(cx, |v, cx| { v.held = false; cx.notify(); });
         }).detach();
     }
+
+    /// The picture that the file has of itself is shown, or awaited, although there is a model.
+    fn shows_saved(&self) -> bool { self.instead && (self.saved.is_some() || !self.asked) }
 
     /// Through the scene's camera, or from outside with all of the model in the picture.
     fn look_through(&mut self, through: bool) {
@@ -463,11 +474,12 @@ impl Render for Model {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut scene = div().id("geometry").w_full().flex_1().min_h_0().flex().items_center().justify_center()
             .on_mouse_down(MouseButton::Left, cx.listener(|v, e: &MouseDownEvent, _, cx| {
+                if v.shows_saved() { return; }
                 if e.click_count == 2 { v.first_view(); v.draw(cx); }
                 v.drag = Some(e.position);
             }))
             .on_mouse_move(cx.listener(|v, e: &MouseMoveEvent, _, cx| {
-                if e.pressed_button != Some(MouseButton::Left) { v.drag = None; return; }
+                if e.pressed_button != Some(MouseButton::Left) || v.shows_saved() { v.drag = None; return; }
                 if let Some(p) = v.drag.replace(e.position) {
                     v.camera.yaw += f32::from(e.position.x-p.x)*0.012;
                     v.camera.pitch += f32::from(e.position.y-p.y)*0.012;
@@ -475,6 +487,7 @@ impl Render for Model {
                 }
             }))
             .on_scroll(cx.listener(|v, e: &ScrollEvent, _, cx| {
+                if v.shows_saved() { return; }
                 let n = match e.delta { ScrollDelta::Pixels(p) => f32::from(p.y)/100., ScrollDelta::Lines(p) => p.y/3. };
                 v.camera.zoom = (v.camera.zoom * 1.15f32.powf(n)).clamp(0.1,8.);
                 v.draw(cx);
@@ -488,19 +501,30 @@ impl Render for Model {
             let _ = me.update(cx, |v, cx| if size.0 > 0 && size.1 > 0 && v.size != size { v.size = size; v.draw(cx); });
         }, |_, _, _, _| {}).absolute().size_full());
         let saved = self.saved.as_ref().filter(|_| self.waited || self.failed.is_some());
-        if let Some(image) = saved.filter(|_| self.held).or(self.image.as_ref()).or(saved) {
+        if self.shows_saved() {
+            // (it is small, and larger than this it would only be a blur)
+            const LARGER: f32 = 3.;
+            scene = scene.children(self.saved.as_ref().map(|image| {
+                let size = image.size(0);
+                img(image.clone()).size_full().max_w(px(size.width.0 as f32*LARGER)).max_h(px(size.height.0 as f32*LARGER)).object_fit(ObjectFit::Contain)
+            }));
+        } else if let Some(image) = saved.filter(|_| self.held).or(self.image.as_ref()).or(saved) {
             scene = scene.child(img(image.clone()).size_full().object_fit(ObjectFit::Contain));
         } else if self.thing.is_none() { scene = scene.child(self.status.clone()); }
         let mut bar = h_flex().w_full().px_4().py_2().gap_3().bg(rgb(0x202833)).text_xs()
             // (in a narrow window the texts are cut short, and never the buttons)
-            .child(div().min_w_0().truncate().child(self.status.clone()));
+            .child(div().min_w_0().truncate().child(if self.shows_saved() { t!("Kaydedilmiş önizleme").to_string() } else { self.status.clone() }));
         if let Some(missing) = self.missing.clone() {
             bar = bar.child(div().id("missing").flex_none().child(t!("Sahnenin bir kısmı gösterilmiyor")).tooltip(move |_, cx| rf_ui::tooltip::text(missing.clone(), cx)));
         }
+        let switch = (self.scant && self.saved.is_some()).then(|| div().id("saved").flex_none().cursor_pointer().text_color(rgb(0xe3eaf2))
+            .child(if self.instead { t!("Modeli göster") } else { t!("Kaydedilmiş önizleme") })
+            .on_click(cx.listener(|v, _, _, cx| { v.instead = !v.instead; cx.notify(); })));
         if self.incomplete { bar = bar.child(t!("Çok yoğun: modelin bir kısmı çizilmedi")); }
-        if let Some(thing) = &self.thing {
+        if let Some(thing) = self.thing.as_ref().filter(|_| !self.shows_saved()) {
             let mesh = matches!(thing,Thing::Mesh(_));
             bar = bar.child(div().flex_1().min_w_0().truncate().text_color(rgb(0xb6c8dc)).child(t!("Döndürmek için sürükleyin • Yakınlaştırmak için kaydırın")))
+                .children(switch)
                 .children(self.eye.map(|_| h_flex().id("camera").flex_none().gap_1().cursor_pointer()
                     .text_color(if self.as_filmed() { rgb(0x85d6ff) } else { rgb(0xe3eaf2) })
                     .child(Icon::new(L::Camera).size(px(16.))).child(t!("Kamera"))
@@ -511,7 +535,7 @@ impl Render for Model {
                     .on_click(cx.listener(|v, _, _, cx| { v.camera.wire = !v.camera.wire; v.draw(cx); }))))
                 .child(div().id("reset").flex_none().cursor_pointer().child(Icon::new(L::RotateCcw).size(px(16.)))
                     .on_click(cx.listener(|v, _, _, cx| { v.first_view(); v.draw(cx); })));
-        }
+        } else { bar = bar.child(div().flex_1()).children(switch); }
         v_flex().size_full().bg(rgb(0x131a24)).text_color(white()).child(scene).child(bar)
     }
 }

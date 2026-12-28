@@ -17,6 +17,8 @@ use shape::Shape;
 
 /// How many parents, and how many groups in groups.
 const DEEP: usize = 64;
+/// A scene with Geometry Nodes that has fewer triangles of its own shows little without them: a bare hill, and not the meadow on it.
+const SCANT: usize = 10_000;
 
 /// What the preview shows, and what it has to say about it.
 pub struct Scene {
@@ -27,6 +29,8 @@ pub struct Scene {
     pub broken: bool,
     /// What else there is to see in the scene.
     pub missing: BTreeSet<More>,
+    /// Nodes make nearly all that there is to see in the scene, and the mesh is what they started from.
+    pub scant: bool,
     /// What the scene's camera sees.
     pub eye: Option<Eye>,
 }
@@ -114,7 +118,8 @@ fn read(path: &Path, blend: &Blend, room: Room, closed: &Arc<AtomicBool>, most: 
     left_out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     let (centre, extent) = mesh.frame()?;
     let eye = camera(blend).and_then(|lens| Eye::of(&lens, centre, extent, &mesh));
-    Ok(Scene { mesh, left_out: left_out.into_iter().map(|(n,_)| n).collect(), broken, missing, eye })
+    let scant = missing.contains(&More::Nodes) && mesh.triangles.len() < SCANT;
+    Ok(Scene { mesh, scant, left_out: left_out.into_iter().map(|(n,_)| n).collect(), broken, missing, eye })
 }
 
 /// Blender has z up.

@@ -245,6 +245,7 @@ pub const EN: &[(&str, &str)] = &[
     ("başka dosyalardaki nesneler", "objects from other files"),
     ("Burada gösterilebilecek bir şey yok", "Nothing here that can be shown"),
     ("Kaydedilmiş önizleme", "Saved preview"),
+    ("Modeli göster", "Show the model"),
     ("Kaydedilmiş önizleme, model okunuyor…", "Saved preview, reading the model…"),
     ("Değiştiricilerden önce: {list}", "Before its modifiers: {list}"),
     ("Model önizleme için çok büyük", "The model is too large to preview"),
