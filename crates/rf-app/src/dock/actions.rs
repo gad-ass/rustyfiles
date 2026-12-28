@@ -233,7 +233,7 @@ pub fn click_app_reporting(app: &DockApp, foreground: isize, here: Option<super:
     perform(action, launch, here, cursor, true, done);
 }
 
-/// A middle click on an app: another instance. `here` as for [`click_app_reporting`].
+/// A middle click on an app, or Shift and a left click (issue 7126): another instance. `here` as for [`click_app_reporting`].
 pub fn middle_click_app(app: &DockApp, here: Option<super::open_here::Wish>) {
     let action = rf_win::dock::model::middle_click_action();
     let cursor = rf_win::window::cursor_pos().unwrap_or((0, 0));

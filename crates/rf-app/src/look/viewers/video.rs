@@ -572,6 +572,10 @@ impl MediaView {
                 }
                 v.rd_state = Some(st);
                 for e in events {
+                    // (a press on the picture, which is in the video's own window)
+                    if matches!(e, rd_video::WindowEvent::Click | rd_video::WindowEvent::DoubleClick) {
+                        crate::look::app::pointer_used();
+                    }
                     match e {
                         // the popup swallows the pointer, so what the viewer's own root does for the
                         // other routes (click plays, double click is fullscreen, the wheel is the
@@ -733,6 +737,10 @@ impl MediaView {
             use futures::StreamExt;
             use rf_win::preview_host::MediaEvent;
             while let Some(e) = rx.next().await {
+                // (a press on the picture, which is in the video's own window)
+                if matches!(e, MediaEvent::Playing(_) | MediaEvent::DoubleClick) {
+                    crate::look::app::pointer_used();
+                }
                 let alive = this.update(cx, |v, cx| {
                     match e {
                         // the button follows at once (the state is otherwise polled)
@@ -742,6 +750,9 @@ impl MediaView {
                             }
                         }
                         MediaEvent::DoubleClick => v.want_fullscreen = true,
+                        // (not of the file shown before this one)
+                        MediaEvent::Failed(path) if path == v.path => v.mf_failed(),
+                        MediaEvent::Failed(_) => {}
                     }
                     cx.notify();
                 });
@@ -765,11 +776,7 @@ impl MediaView {
                 v.mf_state = st;
                 // Media Foundation de açamadıysa (süre gelmedi): oynatıcı kapanır, açıklama gösterilir
                 if v.failed.is_none() && v.opened_at.elapsed() > v.mf_wait && st.is_none_or(|s| s.duration <= 0.0) {
-                    v.failed = Some(t!("Bu biçim desteklenmiyor (ne FilmCraft ne de Windows çözebildi)").to_string());
-                    v.mf = false;
-                    v.video = false;
-                    rf_win::preview_host::detach_for_hide();
-                    rf_win::sta::run_preview(|_| rf_win::preview_host::hide());
+                    v.mf_failed();
                 }
                 cx.notify();
                 v.failed.is_some()
@@ -778,6 +785,18 @@ impl MediaView {
                 break;
             }
         }));
+    }
+
+    /// Windows does not play the file either: its player goes and the window says so.
+    fn mf_failed(&mut self) {
+        if self.failed.is_some() {
+            return;
+        }
+        self.failed = Some(t!("Bu biçim desteklenmiyor (ne FilmCraft ne de Windows çözebildi)").to_string());
+        self.mf = false;
+        self.video = false;
+        rf_win::preview_host::detach_for_hide();
+        rf_win::sta::run_preview(|_| rf_win::preview_host::hide());
     }
 
     fn arm_hide(&mut self, cx: &mut Context<Self>) {
