@@ -1883,6 +1883,7 @@ pub mod cursor_blur {
     pub const ARG: &str = "--cursor-blur";
     pub const MIN_LENGTH: u8 = 10;
     pub const MAX_LENGTH: u8 = 150;
+    pub const SHAKE_SIZE: u8 = 35;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct Params {
@@ -1893,6 +1894,7 @@ pub mod cursor_blur {
         pub hide_speed: u8,
         pub blur: bool,
         pub shake: bool,
+        pub shake_size: u8,
     }
 
     impl Default for Params {
@@ -1905,6 +1907,7 @@ pub mod cursor_blur {
                 hide_speed: 30,
                 blur: true,
                 shake: false,
+                shake_size: SHAKE_SIZE,
             }
         }
     }
