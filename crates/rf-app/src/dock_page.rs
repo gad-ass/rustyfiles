@@ -118,7 +118,7 @@ pub(crate) enum Control {
     Calendar(fn(&Settings) -> &str, fn(&mut Settings, String)),
     /// A number from a short list (a dropdown): the islands' corner radius, the previews' size (issue 463).
     Pick(fn(&Settings) -> u8, fn(&mut Settings, u8), fn() -> Vec<(u8, String)>),
-    /// A wider number from a short list (a dropdown): the hover preview's close delay in ms (issue 6202).
+    /// A wider number from a short list (a dropdown): the hover preview delays in ms.
     PickU16(fn(&Settings) -> u16, fn(&mut Settings, u16), fn() -> Vec<(u16, String)>),
     /// A colour, `#RRGGBB`, or empty for the look's own: a few to click and one's own written in a window (as the accent colour).
     Color(fn(&Settings) -> &str, fn(&mut Settings, String)),
@@ -929,6 +929,26 @@ fn apps_rows() -> Vec<Entry> {
             t!("Önizleme boyutu"),
             Some(t!("Dock'taki bir uygulamanın üzerine gelince açılan pencere önizlemeleri.")),
             Control::Pick(|s| s.dock_preview_size, |s, v| s.dock_preview_size = v, preview_choices),
+        ),
+        e(
+            "dock-preview-open-ms",
+            "dock_preview_open_ms",
+            Apps,
+            dock,
+            L::Timer,
+            t!("Önizleme açılma gecikmesi"),
+            Some(t!("İmleç çalışan bir uygulamanın simgesine geldiğinde önizlemenin açılması için beklenecek süre. 0 ms seçerseniz hemen açılır.")),
+            Control::PickU16(|s| s.dock_preview_open_ms, |s, v| s.dock_preview_open_ms = v, preview_open_choices),
+        ),
+        e(
+            "dock-preview-switch-ms",
+            "dock_preview_switch_ms",
+            Apps,
+            dock,
+            L::Timer,
+            t!("Önizleme geçiş gecikmesi"),
+            Some(t!("İmleç başka bir simgeye geldiğinde açık önizlemenin değişmesi için beklenecek süre. 0 ms seçerseniz üzerinden geçtiğiniz her simgede değişir.")),
+            Control::PickU16(|s| s.dock_preview_switch_ms, |s, v| s.dock_preview_switch_ms = v, preview_switch_choices),
         ),
         e(
             "dock-preview-close-ms",
@@ -2076,11 +2096,21 @@ fn preview_choices() -> Vec<(u8, String)> {
     vec![(80, t!("Küçük").into()), (100, t!("Orta boy").into()), (130, t!("Büyük").into()), (160, t!("Çok büyük").into())]
 }
 
-/// How long the hover preview stays after the pointer leaves the icon or the preview (`Settings::dock_preview_close_ms`, issue 6202).
+fn preview_open_choices() -> Vec<(u16, String)> {
+    preview_delay_choices(&[0, 25, 50, 80, 100, 150, 200, 300, 400, 500], rf_win::dock::preview::DWELL_MS)
+}
+
+fn preview_switch_choices() -> Vec<(u16, String)> {
+    preview_delay_choices(&[0, 25, 50, 80, 100, 150, 200], rf_win::dock::preview::SWAP_MS)
+}
+
 fn preview_close_choices() -> Vec<(u16, String)> {
-    let default = rf_win::dock::preview::GRACE_MS as u16;
-    [220u16, 260, 300, 400, 500]
-        .into_iter()
+    preview_delay_choices(&[220, 260, 300, 400, 500], rf_win::dock::preview::GRACE_MS)
+}
+
+fn preview_delay_choices(values: &[u16], default: u64) -> Vec<(u16, String)> {
+    let default = default as u16;
+    values.iter().copied()
         .map(|n| (n, if n == default { format!("{n} ms ({})", t!("Varsayılan")) } else { format!("{n} ms") }))
         .collect()
 }
@@ -2793,7 +2823,7 @@ mod tests {
         assert_eq!(ids(Section::Look), ["dock_backdrop_always", "dock_maximized_backdrop", "dock_bar_app_theme", "dock_window_titles", "dock_window_title_size", "dock_backdrop_hide_maximized", "dock_corner_radius", "dock_icon_gap", "dock_labels", "dock_text_color", "dock_windows_font", "dock_active_accent", "dock_magnify", "dock_lively", "dock_animation_speed", "dock_start_grow", "dock_lock_icons", "dock_thin_when_maximized", "dock_keep_thin_on_hover", "dock_thin_when_idle", "dock_compact_when_thin", "dock_middle_low"]);
         assert_eq!(ids(Section::Glass), ["dock_opaque", "dock_opacity", "dock_adaptive_tone", "dock_icon_shadow", "dock_performance"]);
         assert_eq!(ids(Section::Start), ["dock_apps_left", "dock_left_centre_space", "dock_left_width", "dock_own_start", "dock_start_icon", "dock_start_logo_round", "dock_start_app_overview", "dock_start_recommended", "dock_start_size", "dock_power_skip_confirmation", "shell_win_key", "dock_win_search", "dock_leave_digits", "dock_search", "dock_search_hypersearch", "dock_weather_city", "dock_weather_colors"]);
-        assert_eq!(ids(Section::Apps), ["dock_hyperisland", "dock_hyperisland_lock_keys", "dock_hyperisland_hide_music_fullscreen", "dock_hover_previews", "dock_preview_size", "dock_preview_close_ms", "dock_preview_near", "dock_preview_controls", "dock_preview_middle_close", "dock_middle_click_end_task", "dock_app_menu", "dock_middle_click_close", "dock_attention_bounce", "dock_ignore_attention", "dock_app_badges", "dock_pins_left", "dock_running_divider", "dock_all_desktops", "dock_recent_apps", "dock_hide_recycle_bin", "dock_hide_downloads", "dock_show_task_manager", "dock_task_manager_program", "dock_ignored_apps", "dock_scroll_volume", "dock_scroll_volume_step"]);
+        assert_eq!(ids(Section::Apps), ["dock_hyperisland", "dock_hyperisland_lock_keys", "dock_hyperisland_hide_music_fullscreen", "dock_hover_previews", "dock_preview_size", "dock_preview_open_ms", "dock_preview_switch_ms", "dock_preview_close_ms", "dock_preview_near", "dock_preview_controls", "dock_preview_middle_close", "dock_middle_click_end_task", "dock_app_menu", "dock_middle_click_close", "dock_attention_bounce", "dock_ignore_attention", "dock_app_badges", "dock_pins_left", "dock_running_divider", "dock_all_desktops", "dock_recent_apps", "dock_hide_recycle_bin", "dock_hide_downloads", "dock_show_task_manager", "dock_task_manager_program", "dock_ignored_apps", "dock_scroll_volume", "dock_scroll_volume_step"]);
         assert_eq!(ids(Section::AltTab), ["shell_own_switcher", "dock_switcher_hover_selects", "dock_switcher_glass", "dock_switcher_leave_grave"]);
         assert_eq!(ids(Section::Keys), ["dock_leave_win_shift_s", "dock_leave_win_v"]);
         assert_eq!(ids(Section::HyperTask), ["dock_hypertask"]);
