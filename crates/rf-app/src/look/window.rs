@@ -112,6 +112,12 @@ fn opener_watch_step(front: isize, hwnd: isize, opener: isize, was_active: bool,
     OpenerWatch::KeepWatching
 }
 
+/// Whether a plain key closes the preview. Space only when it is pressed here: held down in the list to open the preview, its
+/// repeats come to this window as soon as a click in it gives it the keyboard, and the preview closed under the pointer.
+fn closes(key: &str, held: bool) -> bool {
+    key == "escape" || (key == "space" && !held)
+}
+
 /// Whether fitting the next file changes the window size enough to see. A frame or two of
 /// difference is the window settling on the size it was asked for, not a new size.
 fn size_changes(cur: (f32, f32), size: (f32, f32)) -> bool {
@@ -217,6 +223,16 @@ pub(crate) fn prepare_viewer(path: &std::path::Path, cx: &mut App) -> (Box<dyn V
     log::debug!("look: {} → {}", path.display(), viewer.name());
     let prepared = viewer.prepare(&probe, cx);
     (viewer, prepared)
+}
+
+/// Opens the shown file the way a double click in the list does (the bar's Open, Enter, a video that cannot be played here).
+pub(crate) fn open_as_usual(p: PathBuf) {
+    rf_win::sta::run(move |_| {
+        crate::open_rules_page::follow_file();
+        if let Err(e) = rf_win::openrules::open(&p) {
+            log::warn!("look open: {e:#}");
+        }
+    });
 }
 
 impl LookWindow {
@@ -575,14 +591,31 @@ impl LookWindow {
         crate::look::app::delete(self.path.clone(), permanently);
     }
 
+    /// A plain key that is not the window's own: Q closes the preview, the others are the viewer's. It comes from this window's keyboard
+    /// or from the list (`Msg::Key`).
+    pub(crate) fn viewer_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if key == "q" {
+            window.remove_window();
+        } else if self.viewer.keys(cx).contains(&key) && self.viewer.on_key(key, &Modifiers::default(), window, cx) {
+            cx.notify();
+        }
+    }
+
+    /// The keys the list is to pass on while it has the keyboard: the viewer's and Q. Only when that is switched on, and only for a
+    /// viewer with keys of its own: the letters otherwise look for a name in the list.
+    fn keys_for_list(&self, cx: &App) -> Vec<&'static str> {
+        if !cx.global::<LookSettings>().look_keys_from_list {
+            return Vec::new();
+        }
+        let mut keys = self.viewer.keys(cx);
+        if !keys.is_empty() {
+            keys.push("q");
+        }
+        keys
+    }
+
     fn open_file(&self) {
-        let p = self.path.clone();
-        rf_win::sta::run(move |_| {
-            crate::open_rules_page::follow_file();
-            if let Err(e) = rf_win::openrules::open(&p) {
-                log::warn!("look open: {e:#}");
-            }
-        });
+        open_as_usual(self.path.clone());
     }
 
     /// Windows' share sheet for the shown file, over DirectLook's window (`rf_win::share`, issue 48).
@@ -821,6 +854,10 @@ fn file_title(p: &std::path::Path) -> SharedString {
 impl Render for LookWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         super::trace::mark("pencere çizildi");
+        // (a pinned preview is not the one the list's keys go to)
+        if !self.pinned {
+            crate::look::app::tell_keys(self.keys_for_list(cx));
+        }
         crate::preview::tips_frame(window, cx);
         let p = Palette::for_window(window).on_material(super::backdrop(cx.global::<LookSettings>()), window);
         let overlay = self.overlay_titlebar;
@@ -842,13 +879,15 @@ impl Render for LookWindow {
         div()
             .id("look-root")
             // a press in the preview while Space is held: letting Space go does not close it (issue 404)
-            .capture_any_mouse_down(|_, _, _| rf_win::look::hook::pointer_in_preview())
+            .capture_any_mouse_down(|_, _, _| crate::look::app::pointer_used())
             .relative()
             .size_full()
             .track_focus(&self.focus)
             .text_color(p.text)
             .when(!overlay, |d| d.bg(p.window_bg))
             .when_some(cx.global::<LookSettings>().look_backdrop_color, |d, c| d.bg(rgb(c)))
+            // (the first child: it hears the wheel's press before everything else)
+            .children(rf_ui::wheel_pan::in_window(window, cx))
             .child(selection.clone())
             .on_mouse_move(cx.listener(|v, ev: &MouseMoveEvent, window, cx| v.pointer_moved(ev.position, window, cx)))
             .on_key_down(cx.listener(move |v, ev: &KeyDownEvent, window, cx| {
@@ -874,7 +913,7 @@ impl Render for LookWindow {
                     return;
                 }
                 match k {
-                    "escape" | "space" => window.remove_window(),
+                    _ if closes(k, ev.is_held) => window.remove_window(),
                     "enter" => {
                         v.open_file();
                         window.remove_window();
@@ -900,12 +939,14 @@ impl Render for LookWindow {
                             crate::look::app::step(matches!(k, "right" | "down"));
                         }
                     }
-                    // (the time of a 3D model that moves)
-                    "k" | "home" | "end" if v.viewer.name() == "model" => {
+                    // (the time of a 3D model that moves; its K comes as a video's, below)
+                    "home" | "end" if v.viewer.name() == "model" => {
                         if v.viewer.on_key(k, m, window, cx) {
                             cx.notify();
                         }
                     }
+                    // (held down, a key is one press: play and pause would flicker)
+                    _ if !ev.is_held => v.viewer_key(k, window, cx),
                     _ => {}
                 }
             }))
@@ -935,7 +976,15 @@ impl Render for LookWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::{BAR_AWAY_LOOKS, BarAway, OpenerWatch, opener_watch_step, should_reload, size_changes};
+    use super::{BAR_AWAY_LOOKS, BarAway, OpenerWatch, closes, opener_watch_step, should_reload, size_changes};
+
+    #[test]
+    fn a_space_still_held_from_the_list_does_not_close_the_preview() {
+        assert!(closes("space", false), "pressed in the preview");
+        assert!(!closes("space", true), "held since the list: a click in the preview brought its repeats here");
+        assert!(closes("escape", false) && closes("escape", true));
+        assert!(!closes("enter", false) && !closes("a", false));
+    }
 
     #[test]
     fn the_bar_goes_after_the_pointer_was_away_a_few_looks_in_a_row() {
