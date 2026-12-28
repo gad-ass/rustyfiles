@@ -21,7 +21,9 @@ use crate::look::config::LookSettings;
 use crate::settings::LookImageTheme;
 use crate::t;
 
+mod channels;
 mod layers;
+use channels::Channels;
 use layers::Layers;
 pub(crate) use layers::{open_layers, pane_view};
 
@@ -60,14 +62,20 @@ impl Viewer for ImageViewer {
         let raw = rf_win::look::decode::is_raw(&f.ext);
         // (how many layers there are is known before the first picture, so that it does not jump when their bar comes)
         let exr = (f.ext == "exr").then(|| rf_win::look::exr::layers(&f.path).ok()).flatten();
-        let (size, layers) = exr.map_or((None, None), |l| (Some(l.size), Layers::new(l.list)));
+        let (size, list) = exr.map_or((None, Vec::new()), |l| (Some(l.size), l.list));
+        let only = if let [only] = &list[..] { Some(only.clone()) } else { None };
+        let layers = Layers::new(list);
         let has_bar = layers.is_some();
         let dims = if raw { None } else { size.or_else(|| rf_win::look::decode::dimensions(&f.path)) };
         let path = f.path.clone();
         self.cleanup();
         let active = Rc::new(Cell::new(true));
         self.active = Some(active.clone());
-        self.view = Some(cx.new(|cx| ImageView::new(path, dims, layers, None, raw, active, cx)));
+        self.view = Some(cx.new(|cx| {
+            let mut v = ImageView::new(path, dims, layers, None, raw, active, cx);
+            v.channels.only = only;
+            v
+        }));
         let (w, h) = dims.map_or((800.0, 600.0), |(w, h)| (w as f32, h as f32));
         let title = match dims {
             // (a design file's picture is its preview, not the design's size)
@@ -126,9 +134,13 @@ impl Viewer for ImageViewer {
         match key {
             "pageup" | "pagedown" if !mods.modified() => v.update(cx, |v, cx| v.step_layer(key == "pagedown", cx)),
             "escape" if !mods.modified() => return v.update(cx, |v, cx| v.close_all_layers(cx)),
+            "r" | "g" | "b" | "a" | "z" | "d" if !mods.modified() => return v.update(cx, |v, cx| v.channel_key(key, cx)),
             _ => return false,
         }
         true
+    }
+    fn title_note(&self, cx: &App) -> Option<String> {
+        self.view.as_ref()?.read(cx).channel_on().map(|(_, name)| name)
     }
     fn cleanup(&mut self) {
         if let Some(active) = self.active.take() {
@@ -227,6 +239,7 @@ pub struct ImageView {
     show_exif: bool,
     /// The layers of an EXR file that has more than one.
     layers: Option<Layers>,
+    channels: Channels,
     /// In the preview pane: the box it stands in (measured) and the pane's colour. The wheel and the mouse are the pane's own there.
     pane: Option<((f32, f32), Hsla)>,
     raw_detail: Option<Task<()>>,
@@ -397,6 +410,7 @@ impl ImageView {
             redraw_generation: 0,
             show_exif: false,
             layers,
+            channels: Channels::default(),
             pane,
             raw_detail: None,
             pending_actions: PendingActions::default(),
@@ -404,7 +418,7 @@ impl ImageView {
         };
         // pencere kapanınca ya da başka dosyaya geçilince GPU dokuları bırakılır
         cx.on_release(|v: &mut Self, cx| {
-            for img in v.frames.drain(..).chain(v.thumb.take()) {
+            for img in v.frames.drain(..).chain(v.thumb.take()).chain(v.channels.take_picture()) {
                 cx.drop_image(img, None);
             }
             for img in v.layers.iter_mut().flat_map(Layers::take_pictures) {
@@ -524,10 +538,14 @@ impl ImageView {
                     self.animate(cx);
                 }
                 self.make_layer_thumbs(cx);
+                if self.redraw_task.is_none() {
+                    self.make_channel(cx);
+                }
             }
             Err(e) => {
                 log::warn!("look image {}: {e:#}", self.path.display());
                 self.state = State::Failed(e.to_string());
+                self.make_channel(cx);
             }
         }
         self.layer_drawn();
@@ -678,26 +696,34 @@ impl ImageView {
         let frames = self.frames.clone();
         let generation = self.redraw_generation;
         let inverted = self.inverted;
+        let channel = self.channel_on().map(|(channel, _)| channel);
         let work = cx.background_spawn(async move {
-            frames.iter().map(|f| {
+            let redrawn = frames.iter().map(|f| {
                 let mut b = turn_pixels(pixels_of(f)?, quarters);
                 if invert {
                     invert_pixels(&mut b.data);
                 }
                 render_image_owned(b)
-            }).collect::<Option<Vec<_>>>()
+            }).collect::<Option<Vec<_>>>()?;
+            // (the channel on the screen comes with it: one turned later would be drawn in the turned shape first)
+            let grey = channel.zip(redrawn.first()).and_then(|(c, f)| render_image_owned(channels::channel_of(pixels_of(f)?, c, inverted)));
+            Some((redrawn, grey))
         });
         self.redraw_task = Some(cx.spawn(async move |this, cx| {
             let redrawn = work.await;
             let _ = this.update(cx, |v, cx| {
                 if v.active.get() && v.redraw_generation == generation {
                     v.redraw_task = None;
-                    if let Some(redrawn) = redrawn {
+                    if let Some((redrawn, grey)) = redrawn {
                         for img in std::mem::replace(&mut v.frames, redrawn) {
                             cx.drop_image(img, None);
                         }
                         v.frames_inverted = inverted;
                         v.set_shown_turn(quarters);
+                        v.set_channel_picture(grey, cx);
+                        if v.channel_on().map(|(c, _)| c) != channel {
+                            v.make_channel(cx);
+                        }
                         cx.notify();
                     }
                     v.layer_drawn();
@@ -709,7 +735,11 @@ impl ImageView {
     fn png_bytes(&self) -> Option<Vec<u8>> {
         let f = self.frames.get(self.frame.min(self.frames.len().saturating_sub(1)))?;
         // (a turn or an inversion that is still being drawn is in the copy already)
-        encode_png(turn_pixels(pixels_of(f)?, turns_left(self.shown_turned, self.turned)), self.inverted != self.frames_inverted)
+        let mut b = turn_pixels(pixels_of(f)?, turns_left(self.shown_turned, self.turned));
+        if let Some((channel, _)) = self.channel_on() {
+            b = channels::channel_of(b, channel, self.frames_inverted);
+        }
+        encode_png(b, self.inverted != self.frames_inverted)
     }
 
     fn copy(&mut self, cx: &mut Context<Self>) {
@@ -793,11 +823,15 @@ impl Render for ImageView {
             self.offset = zoom::clamp_offset(self.offset, shown, area);
         }
         let (ox, oy) = self.offset;
-        let image = self.frames.get(self.frame).cloned().or_else(|| self.thumb.clone());
+        let channel = self.channel_picture();
+        let has_alpha = self.has_alpha && channel.is_none();
+        let image = channel.or_else(|| self.frames.get(self.frame).cloned()).or_else(|| self.thumb.clone());
         let label = self.label_until.filter(|t| Instant::now() < *t).and(layout).map(|(z, ..)| format!("{:.0}%", z * 100.0));
         // (while the file itself has no picture yet, that is said below)
         let slow = self.layers.as_ref().is_some_and(Layers::slow) && (self.thumb.is_some() || !self.frames.is_empty());
         let label = if slow { Some(t!("Yükleniyor…").to_owned()) } else { label };
+        // (a file with layers says it in their bar)
+        let label = label.or_else(|| self.channel_note().filter(|_| self.layers.is_none()).map(|n| n.to_string()));
 
         let mut root = div()
             .id("look-image")
@@ -849,7 +883,7 @@ impl Render for ImageView {
         }
 
         if let (Some(img_src), Some((_, _, shown))) = (image, layout) {
-            if self.has_alpha && !self.inverted {
+            if has_alpha && !self.inverted {
                 root = root.child(
                     div()
                         .absolute()

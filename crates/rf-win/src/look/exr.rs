@@ -57,6 +57,25 @@ pub struct Layer {
     picks: Vec<usize>,
 }
 
+impl Layer {
+    pub fn is_depth(&self) -> bool {
+        self.kind == Kind::Depth
+    }
+
+    /// Where the picture of this layer keeps the channel that a key (r, g, b or a) stands for, 0 for red to 3 for alpha, and its name. In a
+    /// layer of X, Y and Z the keys are the first, the second and the third. A Cryptomatte is shown in made-up colours, which have none.
+    pub fn channel(&self, key: char) -> Option<(usize, String)> {
+        if self.kind == Kind::Crypto {
+            return None;
+        }
+        let names: Vec<String> = if self.picks.len() == 1 { vec![self.channels.clone()] } else { self.channels.chars().map(String::from).collect() };
+        // (of numbers that are no light only three fit in a picture)
+        let shown = names.len().min(if self.kind == Kind::Colour { 4 } else { 3 });
+        let at = names.iter().position(|n| n.eq_ignore_ascii_case(key.encode_utf8(&mut [0; 4]))).or_else(|| "rgb".find(key))?;
+        (at < shown).then(|| (at, names[at].clone()))
+    }
+}
+
 pub struct Layers {
     pub size: (u32, u32),
     /// Never empty. The first is the one to begin with.
@@ -383,12 +402,13 @@ fn layers_of(part: usize, name: &str, mut left: Vec<(usize, String)>) -> Vec<Lay
     };
     let mut add = |name: String, channels: String, kind: Kind, picks: Vec<usize>| out.push(Layer { name, channels, kind, part, picks });
 
-    if let Some((mut picks, label)) = take(&mut left, &["r", "g", "b", "a"], 3) {
+    if let Some((mut picks, mut label)) = take(&mut left, &["r", "g", "b", "a"], 3) {
         let kind = kind_by_name(name, picks.len());
+        let own = if name.is_empty() { label.to_ascii_lowercase() } else { name.to_owned() };
         if kind == Kind::Depth {
             picks.truncate(1);
+            label.truncate(1);
         }
-        let own = if name.is_empty() { label.to_ascii_lowercase() } else { name.to_owned() };
         add(own, label, kind, picks);
     }
     let or_label = |label: &str| if name.is_empty() { label.to_ascii_lowercase() } else { name.to_owned() };
@@ -824,6 +844,33 @@ pub(super) mod tests {
             assert_eq!(super::kind_by_name(name, 4), kind, "{name}");
         }
         [one, many, passes].iter().for_each(|p| std::fs::remove_file(p).unwrap());
+    }
+
+    #[test]
+    fn the_keys_of_the_channels_fit_every_kind_of_layer() {
+        let v = || row(&[0., 1.]);
+        let file = |name: &str, channels: &[&str]| {
+            let path = save(name, IntegerBounds::from_dimensions((2, 1)), vec![part("", (2, 1), ZIP, channels.iter().map(|c| (*c, v())).collect())]);
+            let list = layers(&path).unwrap().list;
+            std::fs::remove_file(path).unwrap();
+            list
+        };
+        let list = file(
+            "keys",
+            &["R", "G", "B", "A", "N.X", "N.Y", "N.Z", "light.R", "light.G", "light.B", "move.X", "move.Y", "move.Z", "move.W", "uv.U", "uv.V", "id.mask", "crypto00.R", "crypto00.G", "crypto00.B", "crypto00.A"],
+        );
+        for (layer, keys) in [("rgba", "R0 G1 B2 A3"), ("N", "X0 Y1 Z2 -"), ("light", "R0 G1 B2 -"), ("move", "X0 Y1 Z2 -"), ("uv", "U0 V1 - -"), ("id", "mask0 - - -"), ("crypto00", "- - - -")] {
+            let l = list.iter().find(|l| l.name == layer).unwrap();
+            let got = ['r', 'g', 'b', 'a'].map(|k| l.channel(k).map_or("-".to_owned(), |(at, name)| format!("{name}{at}")));
+            assert_eq!(got.join(" "), keys, "{layer}");
+        }
+        // the depth, however it is called
+        for (n, depth) in ["Z", "Depth.Z", "ViewLayer.Depth.Z", "depth.R", "zdepth"].into_iter().enumerate() {
+            let list = file(&format!("depth-{n}"), &["R", "G", "B", depth]);
+            assert_eq!(list.iter().map(|l| l.is_depth()).collect::<Vec<_>>(), [false, true], "{depth}");
+        }
+        let list = file("depth-rgb", &["R", "G", "B", "depth.R", "depth.G", "depth.B"]);
+        assert!(list[1].is_depth() && list[1].channel('r') == Some((0, "R".to_owned())) && list[1].channel('g').is_none());
     }
 
     #[test]

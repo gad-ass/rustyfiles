@@ -708,7 +708,10 @@ impl LookWindow {
                     .overflow_hidden()
                     .gap(space::SM)
                     .when(self.busy, |d| d.child(Icon::new(L::LoaderCircle).size(icon::SM)))
-                    .child(div().flex_1().min_w_0().truncate().child(self.title.clone())),
+                    .child(div().flex_1().min_w_0().truncate().child(match self.viewer.title_note(cx) {
+                        Some(note) => SharedString::from(format!("{}  ·  {note}", self.title)),
+                        None => self.title.clone(),
+                    })),
             ))
             .child(buttons.flex_shrink_0());
         let mut bar = p.title_bar(theme::TITLEBAR_H, content);
@@ -873,6 +876,12 @@ impl Render for LookWindow {
                         }
                     }
                     "pageup" | "pagedown" => {
+                        if v.viewer.on_key(k, m, window, cx) {
+                            cx.notify();
+                        }
+                    }
+                    // (the channels of an EXR file; every other picture leaves these keys alone)
+                    "r" | "g" | "b" | "a" | "z" | "d" if v.viewer.name() == "image" => {
                         if v.viewer.on_key(k, m, window, cx) {
                             cx.notify();
                         }

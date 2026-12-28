@@ -4507,6 +4507,10 @@ pub mod look {
             pub name: String,
             pub channels: String,
         }
+        impl Layer {
+            pub fn is_depth(&self) -> bool { false }
+            pub fn channel(&self, _key: char) -> Option<(usize, String)> { None }
+        }
         pub struct Layers {
             pub size: (u32, u32),
             pub list: Vec<Layer>,

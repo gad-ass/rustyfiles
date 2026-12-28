@@ -134,6 +134,10 @@ pub trait Viewer: 'static {
     fn on_key(&mut self, _key: &str, _mods: &Modifiers, _window: &mut Window, _cx: &mut App) -> bool {
         false
     }
+    /// What stands after the file's name in the title: a part of the content that is shown alone (one channel of an EXR file).
+    fn title_note(&self, _cx: &App) -> Option<String> {
+        None
+    }
     fn cleanup(&mut self) {}
 }
 

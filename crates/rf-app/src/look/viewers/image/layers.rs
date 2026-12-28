@@ -154,6 +154,8 @@ pub(super) struct Layers {
     /// See [`short_names`].
     short: Vec<SharedString>,
     shown: usize,
+    /// The one that was on show before the depth: the key of the depth goes back to it.
+    before_depth: usize,
     /// The first one in the bar after the finished picture (see [`in_bar`]).
     first: usize,
     /// All of them are open over the picture.
@@ -183,6 +185,7 @@ impl Layers {
     pub(super) fn new(list: Vec<exr::Layer>) -> Option<Layers> {
         (list.len() > 1).then(|| Layers {
             shown: 0,
+            before_depth: 0,
             first: 0,
             all: false,
             thumbs: vec![None; list.len()],
@@ -200,6 +203,10 @@ impl Layers {
     /// The bar's height in a window (or a pane) this high.
     pub(super) fn bar_height(room: f32) -> f32 {
         Tile::new(room < LOW_BELOW, None).bar()
+    }
+
+    pub(super) fn on_show(&self) -> &exr::Layer {
+        &self.list[self.shown]
     }
 
     /// Whether another layer than the one the file opened with was asked for.
@@ -263,6 +270,9 @@ impl ImageView {
         if (i == l.shown && !matches!(self.state, State::Failed(_))) || i >= l.list.len() {
             return;
         }
+        if l.list[i].is_depth() && !l.on_show().is_depth() {
+            l.before_depth = l.shown;
+        }
         l.shown = i;
         l.cancel.store(true, Ordering::Relaxed);
         l.cancel = Arc::default();
@@ -307,9 +317,9 @@ impl ImageView {
         }));
     }
 
-    /// Ends the waiting for a layer, once nothing of it is still to come: a turn is drawn after the reading.
+    /// Ends the waiting for a layer, once nothing of it is still to come: a channel or a turn is drawn after the reading.
     pub(super) fn layer_drawn(&mut self) {
-        let busy = matches!(self.state, State::Loading) || self.redraw_task.is_some();
+        let busy = matches!(self.state, State::Loading) || self.redraw_task.is_some() || self.channels.busy();
         if let Some(l) = self.layers.as_mut().filter(|_| !busy) {
             (l.waiting, l.slow) = (None, false);
         }
@@ -321,6 +331,13 @@ impl ImageView {
             let n = l.list.len();
             self.show_layer((l.shown + if forward { 1 } else { n - 1 }) % n, cx);
         }
+    }
+
+    /// To the depth, and from it back to the layer before; false when the file has none.
+    pub(super) fn toggle_depth(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(l) = &self.layers else { return self.channels.only.as_ref().is_some_and(exr::Layer::is_depth) };
+        let to = if l.on_show().is_depth() { Some(l.before_depth) } else { l.list.iter().position(exr::Layer::is_depth) };
+        to.map(|i| self.show_layer(i, cx)).is_some()
     }
 
     /// Closes the view of all layers; false when it was not open.
@@ -368,11 +385,24 @@ impl ImageView {
         let layer = l.list.get(i)?;
         // (a layer that could not be read is not on show: the picture's place says so)
         let on = i == l.shown && !matches!(self.state, State::Failed(_));
-        let name = if in_grid { full_name(layer.name.clone().into(), tile) } else { layer_name(l.short[i].clone(), tile) };
+        // (the channel that is on, or for a moment that there is no such one)
+        let channel = if on && !in_grid { self.channel_on().map(|(_, name)| name) } else { None };
+        let name = match self.channel_note().filter(|_| on) {
+            _ if in_grid => full_name(layer.name.clone().into(), tile),
+            Some(note) => layer_name(note, tile),
+            None if channel.is_some() => layer_name(l.short[i].clone(), tile).flex_1().min_w_0(),
+            None => layer_name(l.short[i].clone(), tile),
+        };
+        let name = h_flex()
+            .w_full()
+            .rounded(px(3.))
+            .when(on, |d| d.bg(accent.0).text_color(accent.1))
+            .child(name)
+            .children(channel.map(|c| div().flex_shrink_0().px_1().rounded(px(3.)).bg(accent.1).text_color(accent.0).text_xs().font_weight(FontWeight::BOLD).mr(px(2.)).child(c)));
         let mut tip = format!("{}  ·  {}", layer.name, layer.channels);
         if self.pane.is_none() {
             // (in the pane these keys are the list's)
-            tip = format!("{tip}\n{}", t!("Page Up / Page Down: önceki / sonraki katman"));
+            tip = format!("{tip}\n{}\n{}", t!("Page Up / Page Down: önceki / sonraki katman"), t!("R, G, B, A: tek kanal; Z: derinlik; aynı tuşla geri"));
         }
         Some(
             v_flex()
@@ -400,7 +430,7 @@ impl ImageView {
                             img(t).flex_shrink_0().w(px(w)).h(px(h))
                         })),
                 )
-                .child(name.when(on, |d| d.bg(accent.0).text_color(accent.1)))
+                .child(name)
                 .tooltip(move |_, cx| rf_ui::tooltip::text(&tip, cx))
                 .on_click(cx.listener(move |v, _, _, cx| v.show_layer(i, cx))),
         )

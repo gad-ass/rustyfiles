@@ -913,6 +913,8 @@ pub const EN: &[(&str, &str)] = &[
     ("daha fazla", "more"),
     ("Tüm katmanlar", "All layers"),
     ("Page Up / Page Down: önceki / sonraki katman", "Page Up / Page Down: previous / next layer"),
+    ("R, G, B, A: tek kanal; Z: derinlik; aynı tuşla geri", "R, G, B, A: one channel; Z: depth; the same key goes back"),
+    ("yok", "none"),
     ("Diğerleri", "Others"),
     ("Maskeler", "Masks"),
     ("Veri", "Data"),
