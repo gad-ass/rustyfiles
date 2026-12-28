@@ -79,6 +79,9 @@ pub fn op_failure_text(err: &anyhow::Error) -> String {
         };
     }
     if let Some(a) = err.downcast_ref::<rf_win::fastcopy::SourceAway>() {
+        if a.other {
+            return crate::t!("{drive} is another drive now, so this was not carried on. Connect the one that was there before, then try again. Until then, files already at the destination may be incomplete.").replace("{drive}", a.at.to_string_lossy().trim_end_matches('\\'));
+        }
         return crate::t!("{path} yerinde olmadığı için devam edilemedi. Sürücüyü takın ya da klasörü geri getirip yeniden deneyin. O zamana kadar hedefteki dosyalar eksik olabilir.").replace("{path}", &a.at.display().to_string());
     }
     if let Some(g) = err.downcast_ref::<rf_win::fastcopy::ItemsGone>() {
@@ -166,8 +169,10 @@ mod tests {
     #[test]
     fn a_resumed_copy_names_what_is_missing() {
         use rf_win::fastcopy::{ItemsGone, SourceAway};
-        let away: anyhow::Error = SourceAway { at: "E:\\".into() }.into();
+        let away: anyhow::Error = SourceAway { at: "E:\\".into(), other: false }.into();
         assert!(op_failure_text(&away).starts_with("E:\\ "));
+        let other: anyhow::Error = SourceAway { at: "E:\\".into(), other: true }.into();
+        assert!(op_failure_text(&other).contains("E: ") && !op_failure_text(&other).contains("{drive}"));
         let items = (1..=7).map(|n| std::path::PathBuf::from(format!("E:\\DCIM\\{n}.jpg"))).collect();
         let gone: anyhow::Error = ItemsGone { kind: rf_win::fileops::Transfer::Copy, items, maybe_cut: vec!["D:\\Photos\\cut.jpg".into()] }.into();
         let text = op_failure_text(&gone);

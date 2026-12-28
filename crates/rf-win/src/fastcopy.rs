@@ -983,6 +983,9 @@ fn run_jobs_with_mkdir(
     let (failed_dir_paths, blocked) = make_dirs(&p.dirs, mkdir);
     let mut failed_dirs = prune_failed_dirs(&mut p, &failed_dir_paths, &mut journal);
     failed_dirs.append(&mut p.apart);
+    if let Some((jr, _)) = journal.as_ref().filter(|_| !p.dirs.is_empty()) {
+        jr.begin();
+    }
     let jobs = std::mem::take(&mut p.jobs);
     let tag = journal.as_ref().and_then(|(jr, _)| jr.path.file_stem()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| std::process::id().to_string());
     let run = Run {
@@ -1373,6 +1376,12 @@ impl Jr {
     fn sync(&self) {
         let _ = self.w.lock().unwrap().0.sync();
     }
+    /// The first file is about to be copied: making many folders can take a while, and the journal's date tells when it was at work
+    /// ([`Written`]).
+    fn begin(&self) {
+        let _ = self.w.lock().unwrap().0.record(&["T"]);
+        self.sync();
+    }
     /// The job ended (done, failed or cancelled by the user): nothing to resume.
     fn close(self) {
         let Jr { w, path } = self;
@@ -1414,6 +1423,9 @@ fn journal_start(kind: Transfer, rename: bool, verify: Verify, sources: &[PathBu
         for j in &p.jobs {
             w.record(&["J", if j.op == Op::Copy { "c" } else { "r" }, b(j.replace), &j.size.to_string(), &ps(&j.src), &ps(&j.dst)])?;
         }
+        for (role, root, serial) in drives(sources, dest) {
+            w.record(&["V", role, &ps(&root), &serial.to_string()])?;
+        }
         w.record(&["P"])?;
         w.sync()
     })();
@@ -1424,6 +1436,37 @@ fn journal_start(kind: Transfer, rename: bool, verify: Verify, sources: &[PathBu
         return None;
     }
     Some(Jr { w: Mutex::new((w, Instant::now())), path })
+}
+
+/// The drives of a job with their serial numbers, once each: the one it writes to ("d") and those it reads from ("s"). Not a network
+/// drive, whose server may give it another number.
+fn drives(sources: &[PathBuf], dest: &Path) -> Vec<(&'static str, PathBuf, u32)> {
+    let mut roots: Vec<(&'static str, PathBuf)> = Vec::new();
+    for (role, p) in std::iter::once(("d", dest)).chain(sources.iter().map(|s| ("s", s.as_path()))) {
+        let root = PathBuf::from(format!("{}\\", volume_key(p)));
+        if !roots.iter().any(|(_, r)| *r == root) {
+            roots.push((role, root));
+        }
+    }
+    roots.retain(|(_, r)| !crate::drives::is_network_path(r));
+    roots.into_iter().filter_map(|(role, r)| volume_serial(&r).filter(|n| *n != 0).map(|n| (role, r, n))).collect()
+}
+
+/// Whether the drives of an interrupted job are the ones it was started with (a journal from before they were noted says nothing).
+///
+/// WHY: the job goes by paths, and camera cards name their files alike. With another card under the letter of the first, its photos
+/// were copied in between the first one's, and with another stick at the destination the rest went there and the job was over.
+fn same_drives(records: &[Vec<String>]) -> Result<(), SourceAway> {
+    for r in records.iter().filter(|r| r[0] == "V" && r.len() == 4) {
+        let at = PathBuf::from(&r[2]);
+        match volume_serial(&at) {
+            Some(now) if now.to_string() != r[3] => return Err(SourceAway { at, other: true }),
+            // (a source that is away is looked into item by item: a move may have taken everything already)
+            None if r[1] == "d" && !there(&at) => return Err(SourceAway { at, other: false }),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// A job that was cut off (the app closed or crashed while it ran).
@@ -1494,12 +1537,14 @@ pub fn discard(journal: &Path) {
     let _ = std::fs::remove_file(journal);
 }
 
-/// An interrupted job whose source is not there now (a camera card or a stick that is not plugged in, a share that is away). Nothing
-/// was changed and the job is kept, so that it can be carried on once the source is back.
+/// An interrupted job whose source is not there now (a camera card or a stick that is not plugged in, a share that is away), or one of
+/// whose drives is away or another one. Nothing was changed and the job is kept, so that it can be carried on once it is back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceAway {
     /// The outermost folder (or the drive) that is missing.
     pub at: PathBuf,
+    /// Another drive has the letter of the one that is missing.
+    pub other: bool,
 }
 
 impl std::fmt::Display for SourceAway {
@@ -1599,24 +1644,76 @@ fn items_gone(info: &Interrupted, p: &mut Plan, jobs: &[Job], finished: &HashSet
     let away = out.items.iter().find(|i| gone_sources.contains(i.as_path()) && !i.parent().is_some_and(there)).cloned();
     if let Some(away) = away.or(first.filter(|_| !any_there)) {
         let at = away.ancestors().take_while(|a| !a.as_os_str().is_empty() && !there(a)).last().unwrap_or(&away).to_path_buf();
-        return Err(SourceAway { at });
+        return Err(SourceAway { at, other: false });
     }
     Ok(out)
+}
+
+/// When an interrupted job wrote its files: from its start, which its journal's name tells, to the last record in it. A file is
+/// begun right after the record of the one before it, so what the cut left half done was made in this time too.
+struct Written {
+    from: SystemTime,
+    to: SystemTime,
+}
+
+impl Written {
+    fn of(journal: &Path, dest: &Path) -> Option<Written> {
+        // (a server's clock can be off by more; here the last records may have been lost with the program, a quarter of a second's worth)
+        let slack = Duration::from_secs(if crate::drives::is_network_path(dest) { 120 } else { 10 });
+        let started: u64 = journal.file_stem()?.to_str()?.split('-').nth(1)?.parse().ok()?;
+        let to = std::fs::metadata(journal).and_then(|m| m.modified()).ok()?;
+        Some(Written { from: SystemTime::UNIX_EPOCH + Duration::from_millis(started) - slack, to: to + slack })
+    }
+
+    /// The question about what is at `j`'s destination when this job did not put it there: a file made there by hand before the job
+    /// was carried on, or one on another stick that has the same letter now. It was taken for a partial copy and written over.
+    /// `None`: nothing there, a partial copy of this job, or the file the user already chose to replace, as it was then.
+    fn stranger(&self, kind: Transfer, j: &Job) -> Option<Conflict> {
+        let dst = std::fs::symlink_metadata(exact(&j.dst)).ok()?;
+        let src = std::fs::symlink_metadata(exact(&j.src)).ok()?;
+        if src.is_dir() && dst.is_dir() {
+            // (a folder that is only renamed: Windows refuses to put one over another, and the shell's engine merges the two)
+            return None;
+        }
+        let ours = if j.replace {
+            // (written beside it, under a temporary name: the file itself still has the date it was asked about with)
+            dst.modified().is_ok_and(|t| t <= self.to)
+        } else {
+            dst.created().is_ok_and(|t| self.from <= t && t <= self.to)
+        };
+        // (a finished copy whose record was lost, with dates of the source's)
+        if ours || (src.is_file() && same_meta(kind, &j.src, &j.dst)) {
+            return None;
+        }
+        Some(Conflict {
+            src: j.src.clone(),
+            dst: j.dst.clone(),
+            src_dir: src.is_dir(),
+            dst_dir: dst.is_dir(),
+            src_size: if src.is_dir() { 0 } else { src.len() },
+            dst_size: if dst.is_dir() { 0 } else { dst.len() },
+            src_time: src.modified().ok(),
+            dst_time: dst.modified().ok(),
+        })
+    }
 }
 
 /// Carries an interrupted job on with its original plan: no conflict is asked again. A file is
 /// skipped only when the journal says it finished (and its copy is checked in `finish` for every
 /// file, skipped or not). Anything else at a destination is a partial copy from the cut, and is
-/// replaced (through a temporary name, as always). Moves delete sources only after the check.
+/// replaced (through a temporary name, as always), or a file that came there since, which is asked
+/// about ([`Written::stranger`]). Moves delete sources only after the check.
 /// A source that is away ends in [`SourceAway`] with the journal kept, items removed from it in [`ItemsGone`].
 pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
-    let Some(l) = load(journal) else {
+    let Some(mut l) = load(journal) else {
         discard(journal);
         return Ok(true);
     };
     let tag = journal.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let mut p = Plan::default();
     let mut finished: HashSet<usize> = HashSet::new();
+    // answered with "skip" when the job was carried on before
+    let mut skipped: HashSet<usize> = HashSet::new();
     let mut jobs: Vec<Job> = Vec::new();
     for r in &l.records {
         match (r[0].as_str(), r.len()) {
@@ -1641,14 +1738,59 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
                     finished.insert(i);
                 }
             }
+            ("X", 2) => {
+                if let Ok(i) = r[1].parse() {
+                    skipped.insert(i);
+                }
+            }
             _ => {}
         }
     }
     // before anything is changed: a job whose source is away stays exactly as it is
-    let gone = items_gone(&l.info, &mut p, &jobs, &finished)?;
+    same_drives(&l.records)?;
+    let gone = items_gone(&l.info, &mut p, &jobs, &(&finished | &skipped))?;
+    let written = Written::of(journal, &l.info.dest);
+    let (at, strangers): (Vec<usize>, Vec<Conflict>) =
+        jobs.iter().enumerate().filter(|(i, _)| !finished.contains(i) && !skipped.contains(i)).filter_map(|(i, j)| Some((i, written.as_ref()?.stranger(l.info.kind, j)?))).unzip();
+    let answers = match &tracker.ask {
+        _ if strangers.is_empty() => Some(Vec::new()),
+        Some(ask) => ask(&strangers),
+        None => Some(vec![Resolve::KeepBoth; strangers.len()]),
+    };
+    // (cancelled at the question: the job stays as it is, to be carried on later)
+    let Some(answers) = answers else { return Ok(false) };
+    p.taken = jobs.iter().map(|j| key(&j.dst)).collect();
+    // The answers go into the journal: cut off once more, the job goes on with them. Its last record is newer then, and a file that was
+    // asked about now would count as the job's own.
+    let mut plan_records: Vec<&mut Vec<String>> = l.records.iter_mut().filter(|r| r[0] == "J" && r.len() == 6).collect();
+    for ((i, c), answer) in at.into_iter().zip(&strangers).zip(answers) {
+        let j = &mut jobs[i];
+        match answer {
+            Resolve::Skip => {
+                skipped.insert(i);
+            }
+            Resolve::Replace if !c.mismatched() => j.replace = true,
+            other => {
+                let wanted = match other {
+                    Resolve::As(name) if plain_name(&name) => c.dst.with_file_name(name),
+                    _ => c.dst.clone(),
+                };
+                j.dst = if p.taken.contains(&key(&wanted)) || there(&wanted) { p.free_name(&wanted, c.src_dir) } else { wanted };
+                j.replace = false;
+                p.taken.insert(key(&j.dst));
+            }
+        }
+        plan_records[i][2] = if j.replace { "1" } else { "0" }.to_string();
+        plan_records[i][5] = ps(&j.dst);
+    }
+    l.records.retain(|r| r[0] != "X");
+    l.records.extend(skipped.iter().map(|i| vec!["X".to_string(), i.to_string()]));
     let mut already = Vec::new();
     let mut index = Vec::new();
     for (i, mut j) in jobs.into_iter().enumerate() {
+        if skipped.contains(&i) {
+            continue;
+        }
         let src_there = std::fs::symlink_metadata(exact(&j.src)).is_ok();
         let dst_there = std::fs::symlink_metadata(exact(&j.dst)).is_ok();
         match j.op {
@@ -2254,7 +2396,7 @@ mod tests {
                 }
                 let e = resume(&journal, Arc::new(tracker())).expect_err("nothing was copied");
                 let at = if another { src.join("2.jpg") } else { card.clone() };
-                assert_eq!(e.downcast_ref::<SourceAway>(), Some(&SourceAway { at }), "{kind:?}: {e:#}");
+                assert_eq!(e.downcast_ref::<SourceAway>(), Some(&SourceAway { at, other: false }), "{kind:?}: {e:#}");
                 assert!(journal.exists(), "{kind:?}: the job is kept");
                 assert_eq!(std::fs::read(to.join("2.jpg")).unwrap()[2048..], [0; 2048], "nothing is touched");
                 if another {
@@ -2270,6 +2412,116 @@ mod tests {
             assert!(!journal.exists());
             let _ = std::fs::remove_dir_all(&base);
         }
+    }
+
+    #[test]
+    fn a_job_is_not_carried_on_with_another_drive() {
+        let b = base("resume-other-drive");
+        let (_, to, journal) = cut_job(&b, Transfer::Copy);
+        let records = crate::journal::read(&journal).unwrap();
+        let v = records.iter().position(|r| r[0] == "V").expect("the drive is noted");
+        let free = ('A'..='Z').rev().map(|c| format!("{c}:\\")).find(|r| !there(Path::new(r))).expect("a free letter");
+        let here = records[v][2].clone();
+        // another number under the letter, as source and as destination, and no destination drive at all
+        for (role, root, serial, other) in [("s", &here, "1", true), ("d", &here, "1", true), ("d", &free, "1", false)] {
+            let mut swapped = records.clone();
+            swapped[v] = ["V", role, root.as_str(), serial].map(str::to_string).to_vec();
+            drop(crate::journal::rewrite(&journal, &swapped).unwrap());
+            let e = resume(&journal, Arc::new(tracker())).expect_err("another drive");
+            assert_eq!(e.downcast_ref::<SourceAway>(), Some(&SourceAway { at: root.into(), other }), "{e:#}");
+            assert!(journal.exists(), "the job is kept");
+            assert_eq!(std::fs::read(to.join("2.jpg")).unwrap()[2048..], [0; 2048], "nothing is touched");
+            assert!(!to.join("3.jpg").exists());
+        }
+        drop(crate::journal::rewrite(&journal, &records).unwrap());
+        assert!(resume(&journal, Arc::new(tracker())).unwrap());
+        assert!(to.join("3.jpg").exists() && !journal.exists());
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    /// Between the cut and "Continue" (the question can be put off for days) a file came to the destination by another way: it was
+    /// taken for a partial copy and written over.
+    #[test]
+    fn a_resumed_job_asks_about_a_file_that_came_since() {
+        let answers = [(Resolve::Skip, true, None), (Resolve::KeepBoth, true, Some("3 (2).jpg")), (Resolve::Replace, false, Some("3.jpg"))];
+        for (kind, (answer, own, copy)) in [Transfer::Move, Transfer::Copy].into_iter().flat_map(|k| answers.clone().map(|a| (k, a))) {
+            let b = base("resume-stranger");
+            let (src, to, journal) = cut_job(&b, kind);
+            std::fs::write(to.join("3.jpg"), b"edited by hand").unwrap();
+            // (made a minute after the cut)
+            let later = SystemTime::now() + Duration::from_secs(60);
+            let times = std::fs::FileTimes::new().set_modified(later);
+            let times = std::os::windows::fs::FileTimesExt::set_created(times, later);
+            std::fs::File::options().write(true).open(to.join("3.jpg")).unwrap().set_times(times).unwrap();
+
+            // cancelled at the question: nothing changed, and the job is still there
+            let mut t = tracker();
+            t.ask = Some(Box::new(|_| None));
+            assert!(!resume(&journal, Arc::new(t)).unwrap());
+            assert!(journal.exists() && src.join("1.jpg").exists());
+
+            let asked = Arc::new(Mutex::new(Vec::new()));
+            let (list, reply) = (asked.clone(), answer.clone());
+            // (the journal as it is while the job runs, for a second cut)
+            let (running, saved, once) = (journal.clone(), b.join("saved"), std::sync::Once::new());
+            let keep = saved.clone();
+            let mut t = Tracker::new(Box::new(move |_, _, _| once.call_once(|| drop(std::fs::copy(&running, &keep)))), Default::default());
+            t.ask = Some(Box::new(move |c| {
+                list.lock().unwrap().extend(c.iter().map(|c| c.dst.clone()));
+                Some(vec![reply.clone(); c.len()])
+            }));
+            resume(&journal, Arc::new(t)).unwrap();
+            let check = || {
+                assert_eq!(std::fs::read(to.join("2.jpg")).unwrap(), [2; 4096]);
+                assert_eq!(std::fs::read(to.join("3.jpg")).unwrap() == b"edited by hand", own, "{answer:?}");
+                if let Some(name) = copy {
+                    assert_eq!(std::fs::read(to.join(name)).unwrap(), [3; 4096], "{answer:?}");
+                }
+                assert_eq!(std::fs::read_dir(&to).unwrap().count(), if answer == Resolve::KeepBoth { 4 } else { 3 }, "{answer:?}");
+                assert!(!journal.exists());
+            };
+            // only about that one: 2.jpg is this job's own partial copy
+            assert_eq!(*asked.lock().unwrap(), [to.join("3.jpg")]);
+            check();
+            // a file that was not moved keeps its original
+            assert_eq!(src.join("3.jpg").exists(), kind == Transfer::Copy || copy.is_none(), "{answer:?}");
+
+            // cut off again a day later, when the file made by hand is older than the last record: the answer holds
+            if kind == Transfer::Copy {
+                std::fs::rename(&saved, &journal).unwrap();
+                std::fs::File::options().write(true).open(&journal).unwrap().set_modified(later + Duration::from_secs(24 * 3600)).unwrap();
+                let mut t = tracker();
+                t.ask = Some(Box::new(|_| panic!("answered already")));
+                resume(&journal, Arc::new(t)).unwrap();
+                check();
+            }
+            let _ = std::fs::remove_dir_all(&b);
+        }
+    }
+
+    /// A folder that was to be moved by a rename, and one of its name made at the destination since: neither loses anything.
+    #[test]
+    fn a_resumed_rename_never_puts_a_folder_over_another() {
+        let b = base("resume-folder");
+        let (src, dst) = (b.join("card").join("DCIM"), b.join("Photos"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(src.join("1.jpg"), b"from the card").unwrap();
+        set_journal_dir(std::env::temp_dir().join("rf-journals-test"));
+        let p = plan(std::slice::from_ref(&src), &dst, true, &Names::new());
+        let jr = journal_start(Transfer::Move, true, Verify::Off, std::slice::from_ref(&src), &dst, &p).expect("journal");
+        jr.sync();
+        let journal = jr.path.clone();
+        drop(jr);
+        let to = dst.join("DCIM");
+        std::fs::create_dir(&to).unwrap();
+        std::fs::write(to.join("1.jpg"), b"made by hand").unwrap();
+        // (with the shell its engine merges the two and asks about 1.jpg; without it the user is told that an item is left)
+        let r = crate::engine_guard::with_no_shell(|| resume(&journal, Arc::new(tracker())));
+        assert!(r.is_err_and(|e| e.is::<crate::engine_guard::PartlyDone>()));
+        assert_eq!(std::fs::read(src.join("1.jpg")).unwrap(), b"from the card");
+        assert_eq!(std::fs::read(to.join("1.jpg")).unwrap(), b"made by hand");
+        let _ = std::fs::remove_dir_all(&b);
     }
 
     /// Files removed from the source since the cut are named, the rest is copied, and the job is over: it would ask at every start
