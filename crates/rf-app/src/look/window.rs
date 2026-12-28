@@ -745,7 +745,7 @@ impl LookWindow {
                     .overflow_hidden()
                     .gap(space::SM)
                     .when(self.busy, |d| d.child(Icon::new(L::LoaderCircle).size(icon::SM)))
-                    .child(div().flex_1().min_w_0().truncate().child(match self.viewer.title_note(cx) {
+                    .child(crate::rtl::cut_name(div().flex_1().min_w_0().truncate(), match self.viewer.title_note(cx) {
                         Some(note) => SharedString::from(format!("{}  ·  {note}", self.title)),
                         None => self.title.clone(),
                     })),
