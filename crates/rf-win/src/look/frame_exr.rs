@@ -12,7 +12,7 @@ use ::exr::meta::{BlockDescription, MetaData};
 use ::exr::prelude::{SampleType, f16};
 
 use super::rows::{No, Shrink, Small};
-use crate::look::decode::srgb_byte;
+use crate::look::decode::{alpha_byte, cover, srgb_byte};
 use crate::look::exr::{self, Kind};
 
 /// All there is to know about a half float, by its bits: there are only 65,536 of them.
@@ -29,11 +29,6 @@ static HALVES: LazyLock<Halves> = LazyLock::new(|| {
     let alpha = light.iter().map(|v| alpha_byte(*v)).collect();
     Halves { light, screen, alpha }
 });
-
-fn alpha_byte(a: f32) -> u8 {
-    // (not `round`: without SSE4.1 that is a call for every pixel)
-    (a.clamp(0., 1.) * 255. + 0.5f32.next_down()) as u8
-}
 
 /// A channel's samples in one row, as they lie in the unpacked strip.
 #[derive(Clone, Copy)]
@@ -76,15 +71,19 @@ fn row(to: &mut [[u8; 4]], colours: [Samples; 3], alpha: Option<Samples>) -> boo
     if to.iter().fold(255, |least, p| least & p[3]) == 255 {
         return true;
     }
-    // The colours in the file are multiplied by the alpha, the ones on the screen are not.
+    // The colours in the file are multiplied by the alpha, the ones on the screen are not. (Where nothing is, nothing has to be done, and
+    // in most rows with an alpha that is nearly everywhere.)
+    let mut opaque = true;
     for (x, p) in to.iter_mut().enumerate() {
-        let a = alpha.light(x);
-        if a > 0. && a < 1. {
-            let k = 1. / a;
-            (p[0], p[1], p[2]) = (srgb_byte(colours[2].light(x) * k), srgb_byte(colours[1].light(x) * k), srgb_byte(colours[0].light(x) * k));
+        if *p != [0; 4] && !(alpha.light(x) >= 1.) {
+            let [r, g, b] = colours.map(|c| c.light(x));
+            let a = cover([r, g, b, alpha.light(x)]);
+            let k = if a > 0. { 1. / a } else { 1. };
+            *p = [srgb_byte(b * k), srgb_byte(g * k), srgb_byte(r * k), alpha_byte(a)];
         }
+        opaque &= p[3] == 255;
     }
-    false
+    opaque
 }
 
 /// Which part of a file the picture is in, and where in a row its channels are.
@@ -258,6 +257,12 @@ mod tests {
                     same_as_standing(&format!("{compression:?} {names} {kind}"), &bytes);
                 }
             }
+        }
+        // a glow: colour where the alpha is nothing, or less than the colour
+        for alpha in [vec![0.; SIZE.0 * SIZE.1], noise(9, 0.3)] {
+            let mut glow = channels("RGB", half);
+            glow.push(("A", half(alpha)));
+            same_as_standing("a glow", &file("glow", whole, vec![part("", SIZE, ZIP, glow)]));
         }
         // other layers and other channels between the ones that are shown
         let mut many = channels("RGBA", half);

@@ -154,7 +154,7 @@ pub(super) fn srgb_byte(v: f32) -> u8 {
 /// The byte of an alpha from 0 to 1, the same as `(a * 255.).round()` gives.
 ///
 /// WHY not `round`: in the C runtime we build in it is a slow call, and a 4K picture has 8 million alphas.
-fn alpha_byte(a: f32) -> u8 {
+pub(super) fn alpha_byte(a: f32) -> u8 {
     // (half itself would take the number just below a half up)
     const HALF: f32 = 0.5f32.next_down();
     (a.clamp(0., 1.) * 255. + HALF) as u8
