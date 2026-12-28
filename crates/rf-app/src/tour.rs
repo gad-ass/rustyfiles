@@ -20,10 +20,12 @@ pub struct Practice {
     pub name: &'static str,
     /// Its files: name under it (at most one folder deep), and what stands in it.
     pub files: &'static [(&'static str, &'static str)],
+    /// What stands in the files the user is asked to save in it, under a name of their own.
+    pub saved: Option<&'static str>,
 }
 
 impl Practice {
-    fn root(&self) -> Option<PathBuf> {
+    pub fn root(&self) -> Option<PathBuf> {
         Some(settings::app_dir()?.join(self.name))
     }
 
@@ -44,14 +46,23 @@ impl Practice {
         Ok(())
     }
 
-    /// Takes away what [`Practice::make`] made and nothing else: a file the user put there or wrote in stays, and its folder with it.
+    /// Takes away what [`Practice::make`] made, what was saved for practice ([`Practice::saved`]), and nothing else: a file the user put
+    /// there or wrote in stays, and its folder with it.
     pub fn remove(&self, root: &Path) {
+        // (the length first: a large file of that name is not read)
+        let same = |path: &Path, text: &str| std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == text.len() as u64) && std::fs::read(path).is_ok_and(|b| b == text.as_bytes());
         for (name, text) in self.files {
             let path = root.join(name);
-            // (the length first: a large file of that name is not read)
-            let same = std::fs::metadata(&path).is_ok_and(|m| m.len() == text.len() as u64) && std::fs::read(&path).is_ok_and(|b| b == text.as_bytes());
-            if same {
+            if same(&path, text) {
                 let _ = std::fs::remove_file(path);
+            }
+        }
+        if let Some(text) = self.saved {
+            let folders = self.files.iter().filter_map(|(name, _)| Some(root.join(name.split_once('/')?.0)));
+            for entry in std::iter::once(root.to_path_buf()).chain(folders).filter_map(|f| std::fs::read_dir(f).ok()).flatten().flatten() {
+                if same(&entry.path(), text) {
+                    let _ = std::fs::remove_file(entry.path());
+                }
             }
         }
         for (name, _) in self.files {
@@ -70,6 +81,12 @@ pub trait Lesson: Sized + 'static {
     fn flag() -> &'static AtomicBool;
     fn begin(root: PathBuf) -> Self;
     fn root(&self) -> &Path;
+    /// It has just begun or ended ([`runs`]).
+    fn turned(_: &mut App) {}
+    /// What has to end before its files go, waited for on another thread.
+    fn finish(&mut self) -> Option<Box<dyn FnOnce() + Send>> {
+        None
+    }
 }
 
 struct Tour<L> {
@@ -147,6 +164,7 @@ pub fn start<L: Lesson>(workspace: WeakEntity<Workspace>, window: AnyWindowHandl
             let Some(ws) = workspace.upgrade() else { return };
             L::flag().store(true, Ordering::Relaxed);
             cx.set_global(Running(Some(Tour { workspace, window: window.window_handle(), seen: false, lesson: L::begin(root.clone()) })));
+            L::turned(cx);
             ws.update(cx, |ws, cx| ws.open_tab(rf_core::Location::Path(root), window, cx));
         });
     })
@@ -172,9 +190,15 @@ fn stop<L: Lesson>(cx: &mut App) -> Option<Tour<L>> {
 /// The tour that ran, and the work of taking its files away.
 fn take<L: Lesson>(cx: &mut App) -> Option<(Tour<L>, Task<()>)> {
     L::flag().store(false, Ordering::Relaxed);
-    let tour = cx.default_global::<Running<L>>().0.take()?;
-    let root = tour.lesson.root().to_path_buf();
-    let gone = cx.background_spawn(async move { L::PRACTICE.remove(&root) });
+    let mut tour = cx.default_global::<Running<L>>().0.take()?;
+    L::turned(cx);
+    let (root, finish) = (tour.lesson.root().to_path_buf(), tour.lesson.finish());
+    let gone = cx.background_spawn(async move {
+        if let Some(finish) = finish {
+            finish();
+        }
+        L::PRACTICE.remove(&root);
+    });
     Some((tour, gone))
 }
 
@@ -230,8 +254,9 @@ pub fn button(id: &'static str, label: &'static str, main: bool, p: &Palette, ru
         .into_any_element()
 }
 
-/// The card: how far one is (step `at` of `of`), what to do, and the buttons.
-pub fn card(id: &'static str, (at, of): (usize, usize), sign: IconName, title: &'static str, line: String, buttons: Vec<AnyElement>, p: &Palette) -> AnyElement {
+/// The card: how far one is (step `at` of `of`), what to do, `more` under it, and the buttons.
+#[allow(clippy::too_many_arguments)]
+pub fn card(id: &'static str, (at, of): (usize, usize), sign: IconName, title: String, line: String, more: Option<AnyElement>, buttons: Vec<AnyElement>, p: &Palette) -> AnyElement {
     let dots = (0..of).map(|i| div().h(px(4.)).flex_1().rounded_full().bg(if i <= at { p.accent } else { p.border }));
     v_flex()
         .id(id)
@@ -252,6 +277,7 @@ pub fn card(id: &'static str, (at, of): (usize, usize), sign: IconName, title: &
         .child(h_flex().w_full().gap_1().children(dots))
         .child(h_flex().gap_2().items_center().child(Icon::new(sign).size(icon::MD).text_color(p.accent)).child(div().font_weight(FontWeight::SEMIBOLD).child(title)))
         .child(div().text_sm().whitespace_normal().text_color(p.text_secondary).child(line))
+        .children(more)
         .child(h_flex().gap_1().justify_end().children(buttons))
         .into_any_element()
 }

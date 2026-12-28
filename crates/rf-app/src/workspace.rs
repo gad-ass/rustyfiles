@@ -5322,22 +5322,30 @@ impl Workspace {
         }
     }
 
-    /// Begins the tour of QuickSearch (`quick_tour`) in the window used last.
-    pub(crate) fn start_tour(cx: &mut App) {
+    /// Begins a tour (`tour`) in the window used last.
+    pub(crate) fn start_tour<L: crate::tour::Lesson>(cx: &mut App) {
         if let Some((window, ws)) = cx.try_global::<LastActiveWorkspace>().and_then(|g| g.0.clone()) {
-            crate::tour::start::<crate::quick_tour::Progress>(ws, window, cx);
+            crate::tour::start::<L>(ws, window, cx);
         }
     }
 
     fn tour_card(&self, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !crate::quick_tour::runs() {
+        #[cfg(windows)]
+        let dialogs = crate::dialog_tour::runs();
+        #[cfg(not(windows))]
+        let dialogs = false;
+        if !crate::quick_tour::runs() && !dialogs {
             return None;
         }
         let folder = |t: &Entity<FolderView>| t.read(cx).location().path().map(Path::to_path_buf);
         // (both panes: the one without the keyboard may show it)
         let tabs = self.tabs.iter().flat_map(|t| std::iter::once(&t.left).chain(t.right.as_ref())).filter_map(folder).collect::<Vec<_>>();
         let front = folder(self.active_tab());
-        crate::quick_tour::card(cx.entity_id(), front.as_deref(), &tabs, p, cx)
+        // (both are asked: each also sees here that its tab was closed)
+        let card = crate::quick_tour::card(cx.entity_id(), front.as_deref(), &tabs, p, cx);
+        #[cfg(windows)]
+        let card = crate::dialog_tour::card(cx.entity_id(), front.as_deref(), &tabs, p, cx).or(card);
+        card
     }
 
     /// Brings the tab forward that shows `root` or a folder in it.
