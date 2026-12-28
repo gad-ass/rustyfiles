@@ -118,6 +118,8 @@ pub enum ToApp {
     OpenSettings,
     /// An arrow key in DirectLook: the list's selection moves to the next (true) or the previous item, and DirectLook shows that.
     Step(bool),
+    /// The preview was pressed with the pointer: letting go of the Space that opened it does not close it (issue 404).
+    Used,
     /// Delete in DirectLook (Shift+Delete: `true`, for good): the shown file is deleted from the list it was opened from, the way
     /// Delete deletes it there (the same question, the Recycle Bin), and DirectLook goes on to the next file (`Msg::AfterDelete`).
     Delete(PathBuf, bool),
@@ -130,6 +132,7 @@ impl ToApp {
             ToApp::OpenSettings => format!("{TO_APP_PREFIX}settings"),
             ToApp::Step(true) => format!("{TO_APP_PREFIX}next"),
             ToApp::Step(false) => format!("{TO_APP_PREFIX}prev"),
+            ToApp::Used => format!("{TO_APP_PREFIX}used"),
             ToApp::Delete(p, false) => format!("{TO_APP_PREFIX}delete|{}", p.display()),
             ToApp::Delete(p, true) => format!("{TO_APP_PREFIX}delete-permanently|{}", p.display()),
         }
@@ -151,6 +154,7 @@ impl ToApp {
             "settings" => Some(ToApp::OpenSettings),
             "next" => Some(ToApp::Step(true)),
             "prev" => Some(ToApp::Step(false)),
+            "used" => Some(ToApp::Used),
             _ => None,
         }
     }
@@ -255,7 +259,7 @@ mod tests {
     #[test]
     fn messages_to_rustyfiles() {
         let p = PathBuf::from(r"C:\a b\ş|x.jpg");
-        for m in [ToApp::LookClosed, ToApp::OpenSettings, ToApp::Step(true), ToApp::Step(false), ToApp::Delete(p.clone(), false), ToApp::Delete(p, true)] {
+        for m in [ToApp::LookClosed, ToApp::OpenSettings, ToApp::Step(true), ToApp::Step(false), ToApp::Used, ToApp::Delete(p.clone(), false), ToApp::Delete(p, true)] {
             assert_eq!(ToApp::decode(&m.encode()), Some(m.clone()));
         }
         assert_eq!(ToApp::decode(r"C:\Windows"), None);

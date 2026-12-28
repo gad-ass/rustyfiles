@@ -1254,6 +1254,11 @@ impl Render for LeftIsland {
                                 }
                                 // (the app comes forward: its preview goes, as on the middle island)
                                 super::hover_preview::clicked(cx);
+                                // (Shift: another instance, as on the middle island, issue 7126)
+                                if ev.modifiers().shift {
+                                    super::actions::middle_click_app(&for_click, super::open_here::wish(me.mon, &for_click, cx));
+                                    return;
+                                }
                                 let mut app = for_click.clone();
                                 if let Some(mid) = super::host::middle_island_on(me.mon, cx) {
                                     mid.read(cx).target_for_click(&mut app, cx);

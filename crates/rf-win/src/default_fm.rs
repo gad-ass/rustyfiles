@@ -22,10 +22,47 @@ fn set_shell_class_verb(base: &Key, exe: &str, clsid: &str, shell_name: &str) ->
     set_command(base, &format!(r"{clsid}\shell\open\command"), &format!("\"{exe}\" \"{shell_name}\""))
 }
 
+/// Whether another program's command for folders asks to stand first in their menu (`Position` = `Top`).
+///
+/// WHY it matters here: NordVPN's "Send with NordVPN Meshnet" does, and with an "open" of ours beside it in `Directory` a double click
+/// on a folder started NordVPN instead (issues 7171, 7190 and 7363). It stopped when either of the two was taken away.
+fn another_stands_first(classes_root: &str) -> bool {
+    let path = format!(r"{classes_root}\Directory\shell");
+    [CURRENT_USER, windows_registry::LOCAL_MACHINE].into_iter().any(|hive| {
+        let Ok(shell) = hive.open(&path) else { return false };
+        let Ok(verbs) = shell.keys() else { return false };
+        verbs.into_iter().any(|verb| {
+            !verb.eq_ignore_ascii_case("open")
+                && shell.open(&verb).and_then(|k| k.get_string("Position")).is_ok_and(|p| p.trim().eq_ignore_ascii_case("top"))
+        })
+    })
+}
+
+/// Takes the "open" of [`add_directory_open`] away again, when it is still the one we wrote. True when it did.
+fn remove_directory_open(shell: &Key, classes_root: &str) -> bool {
+    let Ok(backup) = CURRENT_USER.options().read().write().open(backup_key(classes_root)) else { return false };
+    let Ok(saved) = backup.get_string("AutoDirectory") else { return false };
+    if verb_command(classes_root, r"Directory\shell\open").as_deref() != Some(saved.as_str()) || shell.remove_tree("open").is_err() {
+        return false;
+    }
+    if shell.get_string("").is_ok_and(|v| v.eq_ignore_ascii_case("open")) {
+        let before = backup.get_string("ShellDefault").unwrap_or_default();
+        let _ = if before.is_empty() { shell.remove_value("") } else { shell.set_string("", &before) };
+    }
+    for name in ["AutoDirectory", "ShellDefault", "OpenCommand", "Saved"] {
+        let _ = backup.remove_value(name);
+    }
+    true
+}
+
 /// Packaged Codex can open a folder directly but fails to reveal a file with only Folder registered
 /// (issue 5543). Fill an unused Directory verb without taking over another program's choice.
+/// Not where another program's command stands first: see [`another_stands_first`]. Folders open through `Folder` there, as before.
 fn add_directory_open(base: &Key, classes_root: &str, command: &str) -> anyhow::Result<bool> {
     let shell = base.create(r"Directory\shell")?;
+    if another_stands_first(classes_root) {
+        return Ok(remove_directory_open(&shell, classes_root));
+    }
     let default = shell.get_string("").unwrap_or_default();
     if !default.is_empty() && !default.eq_ignore_ascii_case("open") {
         return Ok(false);
@@ -483,6 +520,32 @@ mod tests {
         shell.create(r"open\command").unwrap().set_string("", "other.exe %1").unwrap();
         disable(&root).unwrap();
         assert_eq!(shell.open(r"open\command").unwrap().get_string("").unwrap(), "other.exe %1");
+        let _ = CURRENT_USER.remove_tree(software_root(&root));
+    }
+
+    /// Issues 7171, 7190 and 7363: NordVPN's command stands at the top of a folder's menu, and our "open" beside it made a double
+    /// click start NordVPN.
+    #[test]
+    fn no_directory_open_beside_a_command_that_stands_first() {
+        let root = format!(r"Software\rustyfiles-test-top-{}\Classes", std::process::id());
+        let base = CURRENT_USER.create(&root).unwrap();
+        let shell = base.create(r"Directory\shell").unwrap();
+        let exe = r"C:\x\rustyfiles.exe";
+        // registered by 1.3.5 first, the other program's command after it: ours goes at the next start
+        enable(exe, &root).unwrap();
+        assert!(shell.open("open").is_ok());
+        let nord = shell.create("NordVPN-file-share").unwrap();
+        nord.set_string("Position", "Top").unwrap();
+        assert!(add_archives(exe, &root));
+        assert!(shell.open("open").is_err() && shell.get_string("").is_err(), "the entry and its default are gone");
+        assert!(is_enabled(&root) && shell.open("NordVPN-file-share").is_ok());
+        assert!(!add_archives(exe, &root), "and it does not come back");
+        // the other command gone again: folders are registered as for everyone
+        shell.remove_tree("NordVPN-file-share").unwrap();
+        assert!(add_archives(exe, &root));
+        assert!(shell.open("open").is_ok());
+        disable(&root).unwrap();
+        assert!(shell.open("open").is_err() && shell.get_string("").is_err());
         let _ = CURRENT_USER.remove_tree(software_root(&root));
     }
 
