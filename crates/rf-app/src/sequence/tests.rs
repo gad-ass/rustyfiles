@@ -8,7 +8,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use rf_win::look::frame::{Fault, Picture};
+use rf_win::look::frame::{Fault, Pass, Picture};
 use rf_win::thumbs::Bgra;
 
 use crate::settings::SequenceEnd;
@@ -61,6 +61,8 @@ struct Inside {
     free: Mutex<Option<u64>>,
     /// The files may be read before anybody asked for them.
     unasked: bool,
+    /// Frames that do not have the other layers.
+    plain: Vec<i64>,
     /// Frames given up in the middle.
     given_up: AtomicUsize,
     reads: Mutex<Vec<i64>>,
@@ -87,6 +89,7 @@ impl Pretend {
             disk_most: AtomicUsize::new(0),
             free: Mutex::default(),
             unasked: true,
+            plain: vec![],
             given_up: AtomicUsize::new(0),
             reads: Mutex::default(),
             now: AtomicUsize::new(0),
@@ -132,7 +135,7 @@ impl Source for Pretend {
         Ok(self.0.files.lock().iter().map(|(n, (_, v))| (format!("a.{n:04}.png"), Stamp { len: self.0.len + *v, modified: None })).collect())
     }
 
-    fn read(&self, name: &str, shape: Shape, unwanted: &AtomicBool, admit: &dyn Fn(u64) -> bool) -> Option<Result<Shot, Fault>> {
+    fn read(&self, name: &str, shape: Shape, pass: Option<&Pass>, unwanted: &AtomicBool, admit: &dyn Fn(u64) -> bool) -> Option<Result<Shot, Fault>> {
         let number = number_of(name);
         self.0.reads.lock().push(number);
         let now = self.0.disk_now.fetch_add(1, Ordering::SeqCst) + 1;
@@ -143,6 +146,9 @@ impl Source for Pretend {
         }
         self.0.disk_now.fetch_sub(1, Ordering::SeqCst);
         let what = if *self.0.gone.lock() { Err(Fault::Missing) } else { self.0.files.lock().get(&number).map_or(Err(Fault::Missing), |f| f.0) };
+        // (another layer has the picture's grey and as much more as its name says)
+        let more: u8 = pass.map_or(0, |p| p.layer.parse().unwrap());
+        let what = if more > 0 && self.0.plain.contains(&number) { Err(Fault::NoLayer) } else { what.map(|grey| grey + more) };
         if what.is_ok() && !admit(self.0.cost_for.get(&number).copied().unwrap_or(self.0.cost)) {
             return None;
         }
@@ -313,7 +319,8 @@ fn big_pictures_are_not_decoded_all_at_once() {
 fn large_files_are_not_begun_all_at_once_before_the_first_has_been_read() {
     let mut s = Pretend::new(1..=40, Duration::ZERO, 12);
     let inside = Arc::get_mut(&mut s.0).unwrap();
-    (inside.len, inside.disk) = (30 << 20, Duration::from_millis(150));
+    // (what a frame takes is its file and more: see `Opened::cost`)
+    (inside.len, inside.cost, inside.disk) = (30 << 20, 31 << 20, Duration::from_millis(150));
     let r = s.open(PLENTY);
     r.place(Mode::Ahead, 0, 0);
     until("some frames are ready", || r.settled(0, 6) == 6);
@@ -487,6 +494,172 @@ fn a_changed_size_or_turn_makes_the_pictures_again() {
     until("all are ready", || r.settled(0, 5) == 5);
     r.set_shape(Shape { inverted: true, ..SHAPE });
     until("inverted", || grey(&r, 1) == Some(254));
+}
+
+/// The layer whose pictures are lighter by so much; 0 is the finished picture.
+fn layer(more: u8) -> Option<Pass> {
+    (more > 0).then(|| Pass { layer: more.to_string(), range: None })
+}
+
+const ROLLING: Mode = play(24., true);
+
+#[test]
+fn another_layer_takes_over_when_the_film_can_go_on_with_it() {
+    let s = Pretend::new(1..=60, Duration::from_millis(60), 4);
+    let r = s.open(PLENTY);
+    r.place(PLAY, 0, 0);
+    until("all are ready", || r.settled(0, 60) == 60);
+    r.set_pass(layer(100));
+    assert_eq!((r.settled(0, 60), r.in_memory()), (0, vec![]), "nothing of the new layer yet");
+    let (mut changed, begun) = (None, Instant::now());
+    for step in 0..60usize {
+        r.place(ROLLING, step, 0);
+        let number = step as i64 + 1;
+        match (grey(&r, number), changed) {
+            (Some(g), None) if g == number as u8 => {}
+            (Some(g), None) if g == number as u8 + 100 => {
+                changed = Some(step);
+                // (there were eight when it changed, and the playhead has gone on since)
+                assert!(r.settled(step, 8) >= 6, "{} frames in hand", r.settled(step, 8));
+            }
+            (g, None) => panic!("frame {number}: {g:?}, neither of the two"),
+            (g, Some(_)) => assert!(g.is_none_or(|g| g == number as u8 + 100), "frame {number}: {g:?}, the old one once more"),
+        }
+        std::thread::sleep((Duration::from_secs_f64((step + 1) as f64 / 24.)).saturating_sub(begun.elapsed()));
+    }
+    assert!(changed.is_some_and(|step| (2..=40).contains(&step)), "{changed:?}");
+    until("the old pictures are gone", || r.memory().0 == r.in_memory().iter().map(|(_, n)| n).sum::<usize>() * 64 * 64 * 4);
+}
+
+#[test]
+fn a_layer_chosen_while_the_film_stands_is_shown_as_soon_as_it_is_there() {
+    let s = Pretend::new(1..=60, Duration::from_millis(40), 4);
+    let r = s.open(PLENTY);
+    r.place(Mode::Near, 10, 0);
+    until("the frame", || grey(&r, 11) == Some(11));
+    r.set_pass(layer(100));
+    let begun = Instant::now();
+    until("the other layer", || match grey(&r, 11) {
+        Some(111) => true,
+        Some(11) => false,
+        g => panic!("{g:?}: the picture before stays until then"),
+    });
+    assert!(begun.elapsed() < Duration::from_secs(1), "{:?}", begun.elapsed());
+}
+
+#[test]
+fn back_to_the_layer_on_the_screen_reads_nothing_again() {
+    let mut inside = Arc::into_inner(Pretend::new(1..=20, Duration::ZERO, 4).0).unwrap();
+    inside.held = Mutex::default();
+    let s = Pretend(Arc::new(inside));
+    let r = s.open(PLENTY);
+    r.place(ROLLING, 0, 0);
+    until("all are ready", || r.settled(0, 20) == 20);
+    // the disk gives nothing more
+    s.0.held.lock().extend(1..=20);
+    r.set_pass(layer(100));
+    r.set_pass(layer(200));
+    r.place(ROLLING, 1, 0);
+    assert_eq!(grey(&r, 2), Some(2), "two chosen one after the other: the film goes on");
+    r.set_pass(None);
+    assert_eq!((r.settled(0, 20), r.memory().0), (20, 20 * 64 * 64 * 4));
+}
+
+#[test]
+fn both_layers_together_stay_inside_the_memory() {
+    // room for twelve pictures of a film of 60
+    let one = 64 * 64 * 4;
+    let s = Pretend::new(1..=60, Duration::from_millis(2), 2);
+    let r = s.open(12 * one);
+    r.place(play(240., true), 0, 0);
+    until("the memory is full", || r.memory().0 >= 10 * one);
+    r.set_pass(layer(100));
+    let mut new = false;
+    for step in 0..600usize {
+        r.place(play(240., true), step % 60, (step / 60) as u64);
+        assert!(r.memory().0 <= 14 * one, "{} pictures", r.memory().0 / one);
+        new |= grey(&r, (step % 60) as i64 + 1).is_some_and(|g| g > 100);
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    assert!(new, "the new layer had no room to come");
+}
+
+#[test]
+fn another_layer_comes_where_there_is_room_for_one_picture_only() {
+    let one = 64 * 64 * 4;
+    for room in 1..=3 {
+        // while it stands
+        let s = Pretend::new(1..=60, Duration::from_millis(2), 4);
+        let r = s.open(room * one);
+        r.place(Mode::Near, 10, 0);
+        until("the frame", || grey(&r, 11) == Some(11));
+        r.set_pass(layer(100));
+        until("the other layer while it stands", || grey(&r, 11) == Some(111));
+        // and while it runs
+        let s = Pretend::new(1..=60, Duration::from_millis(2), 4);
+        let r = s.open(room * one);
+        let begun = Instant::now();
+        let go_on = || {
+            let step = (begun.elapsed().as_secs_f64() * 24.) as usize;
+            r.place(ROLLING, step % 60, (step / 60) as u64);
+            grey(&r, (step % 60) as i64 + 1)
+        };
+        until("the film runs", || go_on().is_some());
+        r.set_pass(layer(100));
+        let chosen = Instant::now();
+        until("the other layer while it runs", || go_on().is_some_and(|g| g > 100));
+        assert!(chosen.elapsed() < Duration::from_secs(4), "room for {room}: {:?}", chosen.elapsed());
+        assert!(r.memory().0 <= room * one, "room for {room}");
+    }
+}
+
+#[test]
+fn the_pictures_of_a_channel_take_a_small_part_of_the_memory() {
+    let of_4k = 3840 * 2160 * 4;
+    let most = |megabytes: usize| super::channel::most(megabytes << 20, of_4k);
+    assert_eq!([64, 512, 1024, 4096].map(most), [2, 2, 4, 16]);
+}
+
+#[test]
+fn a_layer_that_is_read_too_slowly_is_shown_all_the_same() {
+    // half a second for a frame and one at a time: there are never eight in a row
+    let s = Pretend::new(1..=12, Duration::from_millis(500), 1);
+    let r = s.open(PLENTY);
+    r.set_pass(layer(100));
+    r.place(PLAY, 0, 0);
+    until("some are ready", || r.in_memory().iter().map(|(_, n)| n).sum::<usize>() == 12);
+    r.set_pass(layer(50));
+    let begun = Instant::now();
+    until("the other layer", || {
+        let step = (begun.elapsed().as_secs_f64() * 24.) as usize;
+        r.place(ROLLING, step % 12, (step / 12) as u64);
+        grey(&r, (step % 12) as i64 + 1).is_some_and(|g| g < 100)
+    });
+    let took = begun.elapsed().as_secs_f32();
+    assert!((1.9..4.).contains(&took), "{took}");
+}
+
+#[test]
+fn a_frame_without_the_layer_says_so_and_the_film_goes_on() {
+    let mut inside = Arc::into_inner(Pretend::new(1..=20, Duration::ZERO, 4).0).unwrap();
+    inside.plain = vec![3, 4];
+    let s = Pretend(Arc::new(inside));
+    let r = s.open(PLENTY);
+    r.place(PLAY, 0, 0);
+    until("all are ready", || r.settled(0, 20) == 20);
+    r.set_pass(layer(100));
+    until("all are settled", || r.settled(0, 20) == 20);
+    r.place(ROLLING, 0, 0);
+    assert_eq!((fault(&r, 3), fault(&r, 4), grey(&r, 5)), (Some(Fault::NoLayer), Some(Fault::NoLayer), Some(105)));
+    r.set_pass(None);
+    // (the film runs on: a frame that is due already is not read any more, only the ones after it)
+    let mut step = 0;
+    until("the finished picture has them", || {
+        step += 1;
+        r.place(ROLLING, step % 20, (step / 20) as u64);
+        grey(&r, 3) == Some(3) && grey(&r, 4) == Some(4)
+    });
+    assert!(r.faulty().is_empty());
 }
 
 #[test]

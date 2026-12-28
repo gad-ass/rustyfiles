@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use gpui::RenderImage;
 use parking_lot::{Condvar, Mutex};
-use rf_win::look::frame::{self, Fault};
+use rf_win::look::frame::{self, Fault, Pass};
 
 use super::route::Route;
 use super::timeline::{self, Slot, Stamp, Timeline};
@@ -61,6 +61,10 @@ pub(super) fn allowed(limit: usize, free: Option<u64>) -> usize {
     limit.min(half.max(LEAST))
 }
 
+/// Another layer takes the place of the one before when enough of it is ready to go on evenly. Where the files are read too slowly for that,
+/// it does with the first of its frames that is ready when it is due, once this has passed: the user should see what was chosen.
+const LONGEST_CHANGE: Duration = Duration::from_secs(2);
+
 /// How a picture is made for the screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Shape {
@@ -78,7 +82,11 @@ pub struct Shot {
     pub size: (u32, u32),
     pub see_through: bool,
     pub shape: Shape,
-    bytes: usize,
+    /// The layer it is of; `None`: the finished picture.
+    pub pass: Option<Arc<Pass>>,
+    /// It is one channel of it, in shades of grey (see `channel`).
+    pub channel: Option<usize>,
+    pub(super) bytes: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -114,9 +122,10 @@ pub enum Found {
 /// Where the frames come from; the tests have a source of their own, with slow and failing files.
 pub trait Source: Send + Sync + 'static {
     fn list(&self) -> std::io::Result<Vec<(String, Stamp)>>;
-    /// The frame's picture. `admit` is asked with the bytes it will take, waits for its turn, and is false when nobody wants the
-    /// picture any more: then the answer is `None`. `unwanted` turns true as soon as that is known.
-    fn read(&self, name: &str, shape: Shape, unwanted: &AtomicBool, admit: &dyn Fn(u64) -> bool) -> Option<Result<Shot, Fault>>;
+    /// The frame's picture, of the layer `pass` when it is not the finished one. `admit` is asked with the bytes it will take, waits for
+    /// its turn, and is false when nobody wants the picture any more: then the answer is `None`. `unwanted` turns true as soon as that
+    /// is known.
+    fn read(&self, name: &str, shape: Shape, pass: Option<&Pass>, unwanted: &AtomicBool, admit: &dyn Fn(u64) -> bool) -> Option<Result<Shot, Fault>>;
     /// Whether the file may be read before anybody asked for it.
     fn reads_unasked(&self, name: &str) -> bool;
     /// Calls `changed` when something happens in the folder, for as long as the answer lives.
@@ -138,8 +147,8 @@ impl Source for Folder {
         timeline::list(&self.dir)
     }
 
-    fn read(&self, name: &str, shape: Shape, unwanted: &AtomicBool, admit: &dyn Fn(u64) -> bool) -> Option<Result<Shot, Fault>> {
-        let opened = match frame::open(&self.dir.join(name), None) {
+    fn read(&self, name: &str, shape: Shape, pass: Option<&Pass>, unwanted: &AtomicBool, admit: &dyn Fn(u64) -> bool) -> Option<Result<Shot, Fault>> {
+        let opened = match frame::open(&self.dir.join(name), pass) {
             Ok(o) => o,
             Err(f) => return Some(Err(f)),
         };
@@ -190,7 +199,15 @@ pub fn shot(p: frame::Picture, shape: Shape) -> Option<Shot> {
     let bytes = pixels.data.len();
     let buffer = image::RgbaImage::from_raw(pixels.width, pixels.height, pixels.data)?;
     let image = Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]));
-    Some(Shot { image, size: (p.width, p.height), see_through: p.see_through, shape, bytes })
+    Some(Shot { image, size: (p.width, p.height), see_through: p.see_through, shape, pass: None, channel: None, bytes })
+}
+
+impl Shot {
+    /// One channel of it (0 to 3: red, green, blue, alpha) in shades of grey.
+    pub fn one_channel(&self, channel: usize) -> Option<Shot> {
+        let grey = crate::look::viewers::image::one_channel(&self.image, channel, self.shape.inverted)?;
+        Some(Shot { image: grey, see_through: false, pass: self.pass.clone(), channel: Some(channel), bytes: self.bytes, ..*self })
+    }
 }
 
 struct Busy {
@@ -210,11 +227,31 @@ enum Stage {
     Admitted,
 }
 
+/// The pictures of the layer that was on show when another one was chosen. The film goes on with them until it can go on with the new
+/// ones; the two never come in turn.
+struct Before {
+    pass: Option<Arc<Pass>>,
+    ready: HashMap<i64, Arc<Shot>>,
+    bytes: usize,
+    since: Instant,
+}
+
+/// What a thread does next: the frame to read, the lap it is for, and the pictures to be let go to make room for it.
+struct Next {
+    slot: usize,
+    lap: u64,
+    go: Vec<i64>,
+    go_before: Vec<i64>,
+}
+
 struct State {
     line: Arc<Timeline>,
     /// The folder cannot be listed.
     gone: bool,
     shape: Shape,
+    /// The layer the frames are read of; `None`: the finished picture.
+    pass: Option<Arc<Pass>>,
+    before: Option<Before>,
     mode: Mode,
     /// The slot that is due, and how many times the end has been passed.
     head: usize,
@@ -287,7 +324,68 @@ impl State {
             return true;
         }
         let theirs = (waiting + before(Stage::Reading)).saturating_mul((self.takes as u64).max(bytes));
-        (self.ready_bytes as u64 + self.in_flight + bytes).saturating_add(theirs) <= self.budget as u64
+        (self.held() as u64 + self.in_flight + bytes).saturating_add(theirs) <= self.budget as u64
+    }
+
+    /// The memory of all the pictures that wait ready.
+    fn held(&self) -> usize {
+        self.ready_bytes + self.before.as_ref().map_or(0, |b| b.bytes)
+    }
+
+    /// Whether there is nothing to wait for at a slot: its picture is ready, or there will be none.
+    fn is_settled(&self, slot: usize) -> bool {
+        match self.line.slots.get(slot) {
+            None | Some(Slot::Hole(_)) => true,
+            Some(&Slot::Frame(i)) => {
+                let number = self.line.files[i].number;
+                self.ready.contains_key(&number) || self.faults.contains_key(&number)
+            }
+        }
+    }
+
+    /// Whether the film can go on with the layer that was chosen instead of the one before.
+    fn may_change(&self, before: &Before) -> bool {
+        let n = self.line.len();
+        if n == 0 {
+            return true;
+        }
+        let Mode::Play { fps, rolling: true, route, every_frame } = self.mode else { return self.is_settled(self.head) };
+        // (a film that waits for every frame needs the next one, any other the one that is due)
+        let first = usize::from(every_frame);
+        let slot = |d: usize| route.after(self.head, d as u64, n).map(|p| p.slot);
+        let room = self.budget.checked_div(self.shot_bytes).unwrap_or(usize::MAX).max(1);
+        let enough = self.head_start(fps).min(n).min(room);
+        if (first..first + enough).all(|d| slot(d).is_none_or(|s| self.is_settled(s))) {
+            return true;
+        }
+        let soon = if every_frame { 1 } else { (fps / 2.).ceil().max(1.) as usize };
+        let goes_on = (first..first + soon).filter_map(slot).filter_map(|s| self.line.number_at(s)).any(|number| before.ready.contains_key(&number));
+        (!goes_on || before.since.elapsed() > LONGEST_CHANGE) && slot(first).is_some_and(|s| self.is_settled(s))
+    }
+
+    /// Lets the layer before go when the chosen one can take its place.
+    #[must_use]
+    fn change_over(&mut self) -> Old {
+        match self.before.take() {
+            Some(before) if !self.may_change(&before) => {
+                self.before = Some(before);
+                vec![]
+            }
+            before => before.map_or_else(Vec::new, |b| b.ready.into_values().collect()),
+        }
+    }
+
+    /// How many frames should be ready before the clock starts: with fewer, the film would run out of them before the ones begun
+    /// then are ready.
+    fn head_start(&self, fps: f32) -> usize {
+        self.lasting(fps).clamp(super::player::HEAD_START, AHEAD)
+    }
+
+    /// Frame numbers in the order they will be wanted, the last one last.
+    fn in_turn(&self, ready: &HashMap<i64, Arc<Shot>>) -> Vec<(usize, i64)> {
+        let mut out: Vec<(usize, i64)> = ready.keys().map(|&number| (self.distance(self.line.slot_of(number)), number)).collect();
+        out.sort_unstable();
+        out
     }
 
     /// How many frames of the film pass until one that is begun now is ready.
@@ -332,8 +430,8 @@ impl State {
         }
     }
 
-    /// The next frame to read, the lap it is for, and what has to be let go to make room for it.
-    fn next(&self) -> Option<(usize, u64, Vec<i64>)> {
+    /// The next frame to read.
+    fn next(&self) -> Option<Next> {
         let n = self.line.len();
         // (the frame is chosen when the disk is free for it, not before: until then another one may matter more)
         if n == 0 || self.gone || self.busy.len() >= self.at_once || self.from_disk >= self.from_disk_at_once {
@@ -369,27 +467,37 @@ impl State {
             }
         };
         // room: what is ready, what is being made, and this one (a single one is always let through, however large its file)
-        // (a frame takes its file at the least: that is known before the first one has been read)
+        // (before the first one has been read, its file's size is all that is known; of a file with many layers only a part is read)
         let file = self.line.file_at(slot).map_or(0, |f| usize::try_from(f.stamp.len).unwrap_or(usize::MAX));
-        let one = self.takes.max(self.shot_bytes).max(file);
+        let one = if self.takes == 0 { file } else { self.takes }.max(self.shot_bytes);
         let work = if self.busy.is_empty() { self.shot_bytes } else { one.saturating_mul(self.busy.len() + 1) };
-        let mut over = self.ready_bytes.saturating_add(work).saturating_sub(self.budget);
-        if over == 0 {
-            return Some((slot, lap, vec![]));
+        let mut over = self.held().saturating_add(work).saturating_sub(self.budget);
+        let (mut go, mut go_before) = (vec![], vec![]);
+        // WHY: where there is not even room for two pictures, the one on show of the layer before would keep the first of the new one out
+        // for ever. (It is let go here only; it stays on the screen until another one comes.)
+        let alone = self.busy.is_empty() && self.ready.is_empty();
+        // the layer that will soon not be shown any more makes room first
+        if let Some(before) = self.before.as_ref().filter(|_| over > 0) {
+            let mut far = self.in_turn(&before.ready);
+            while over > 0 && let Some((_, number)) = far.pop().filter(|(distance, _)| alone || *distance > self.distance(slot)) {
+                over = over.saturating_sub(before.ready[&number].bytes);
+                go_before.push(number);
+            }
+        }
+        if over == 0 || alone {
+            return Some(Next { slot, lap, go, go_before });
         }
         // (a film that fits as a whole loses nothing for the sake of the work: what was let go would be read again every lap)
         if self.distance(slot) > reach || self.line.files.len() * self.shot_bytes <= self.budget {
             return None;
         }
-        let mut far: Vec<(usize, i64)> = self.ready.keys().map(|&number| (self.distance(self.line.slot_of(number)), number)).collect();
-        far.sort_unstable();
-        let mut go = vec![];
+        let mut far = self.in_turn(&self.ready);
         while over > 0 {
             let (_, number) = far.pop().filter(|(distance, _)| *distance > self.distance(slot))?;
             over = over.saturating_sub(self.ready[&number].bytes);
             go.push(number);
         }
-        Some((slot, lap, go))
+        Some(Next { slot, lap, go, go_before })
     }
 
     #[must_use]
@@ -399,13 +507,24 @@ impl State {
         Some(shot)
     }
 
+    #[must_use]
+    fn let_go_before(&mut self, number: i64) -> Option<Arc<Shot>> {
+        let before = self.before.as_mut()?;
+        let shot = before.ready.remove(&number)?;
+        before.bytes -= shot.bytes;
+        Some(shot)
+    }
+
     /// Another program may need the memory now: what is needed last is let go.
     fn fit_into(&mut self, free: Option<u64>) -> Old {
-        self.budget = allowed(self.limit, free.map(|f| f + self.ready_bytes as u64 + self.in_flight));
-        let mut far: Vec<(usize, i64)> = self.ready.keys().map(|&number| (self.distance(self.line.slot_of(number)), number)).collect();
-        far.sort_unstable();
+        self.budget = allowed(self.limit, free.map(|f| f + self.held() as u64 + self.in_flight));
         let mut old = vec![];
-        while self.ready_bytes > self.budget && self.ready.len() > 1 {
+        let mut far = self.before.as_ref().map_or_else(Vec::new, |b| self.in_turn(&b.ready));
+        while self.held() > self.budget && let Some((_, number)) = far.pop() {
+            old.extend(self.let_go_before(number));
+        }
+        let mut far = self.in_turn(&self.ready);
+        while self.held() > self.budget && self.ready.len() > 1 {
             let Some((_, number)) = far.pop() else { break };
             old.extend(self.let_go(number));
         }
@@ -420,17 +539,48 @@ impl State {
         self.busy.remove(&number);
     }
 
-    #[must_use]
-    fn forget_all(&mut self) -> Old {
+    /// Nothing of what is being read is wanted any more, and what was wrong with a file may not be wrong now.
+    fn begin_again(&mut self) {
         for busy in self.busy.values() {
             busy.cancel.store(true, Ordering::Relaxed);
         }
         self.busy.clear();
-        self.ready_bytes = 0;
         self.faults.clear();
-        (self.shot_bytes, self.takes) = (0, 0);
         self.read_on = 0.;
-        self.ready.drain().map(|(_, shot)| shot).collect()
+    }
+
+    #[must_use]
+    fn forget_all(&mut self) -> Old {
+        self.begin_again();
+        self.ready_bytes = 0;
+        (self.shot_bytes, self.takes) = (0, 0);
+        self.before.take().into_iter().flat_map(|b| b.ready).chain(self.ready.drain()).map(|(_, shot)| shot).collect()
+    }
+
+    /// Reads another layer from now on. What there is of the one before stays until the new one can take its place.
+    #[must_use]
+    fn change_pass(&mut self, pass: Option<Arc<Pass>>) -> Old {
+        self.begin_again();
+        let was = std::mem::replace(&mut self.pass, pass);
+        let (ready, bytes) = (std::mem::take(&mut self.ready), std::mem::take(&mut self.ready_bytes));
+        let since = Instant::now();
+        match &mut self.before {
+            // back to the one that is still on the screen: nothing of it has to be read again
+            Some(before) if before.pass == self.pass => {
+                (self.ready, self.ready_bytes) = (std::mem::take(&mut before.ready), before.bytes);
+                self.before = None;
+                ready.into_values().collect()
+            }
+            // a third one, before anything of the second was shown
+            Some(before) => {
+                before.since = since;
+                ready.into_values().collect()
+            }
+            None => {
+                self.before = (!ready.is_empty()).then_some(Before { pass: was, ready, bytes, since });
+                vec![]
+            }
+        }
     }
 
     /// Takes over a new listing. Only what changed is forgotten.
@@ -444,6 +594,7 @@ impl State {
         let mut old = vec![];
         for number in changed.into_iter().chain(came) {
             old.extend(self.let_go(number));
+            old.extend(self.let_go_before(number));
             self.cancel(number);
             self.faults.remove(&number);
         }
@@ -491,6 +642,8 @@ impl Reader {
             line: Arc::new(line),
             gone: false,
             shape,
+            pass: None,
+            before: None,
             mode: Mode::Still,
             head: 0,
             lap: 0,
@@ -548,7 +701,9 @@ impl Reader {
             }
         }
         let start = if mode != Mode::Still && !std::mem::replace(&mut s.started, true) { s.at_once } else { 0 };
+        let old = s.change_over();
         drop(s);
+        free_elsewhere(old);
         for i in 0..start {
             let shared = self.shared.clone();
             let _ = std::thread::Builder::new().name(format!("rf-frames-{i}")).spawn(move || shared.work());
@@ -577,6 +732,30 @@ impl Reader {
         self.shared.turn.notify_all();
     }
 
+    /// The layer to read (`None`: the finished picture). A running film goes on with the one before until there is enough of the new one.
+    pub fn set_pass(&self, pass: Option<Pass>) {
+        let mut s = self.shared.state.lock();
+        if s.pass.as_deref() == pass.as_ref() {
+            return;
+        }
+        let old = s.change_pass(pass.map(Arc::new));
+        drop(s);
+        free_elsewhere(old);
+        self.shared.turn.notify_all();
+    }
+
+    pub fn pass(&self) -> Option<Arc<Pass>> {
+        self.shared.state.lock().pass.clone()
+    }
+
+    /// The pictures there are of a slot, of the layer that is shown and of the one that will be.
+    pub fn shots(&self, slot: usize) -> Vec<Arc<Shot>> {
+        let s = self.shared.state.lock();
+        let Some(number) = s.line.number_at(slot) else { return vec![] };
+        let before = s.before.as_ref().and_then(|b| b.ready.get(&number));
+        before.into_iter().chain(s.ready.get(&number)).cloned().collect()
+    }
+
     /// Whether the film would run as evenly in pictures of this size: all of them fit into the memory, or a second of them does beside
     /// the ones in work and the frames have been read fast enough so far (a larger picture takes up to a half longer to make).
     pub fn could_play_in(&self, size: (f32, f32), fps: f32) -> bool {
@@ -599,6 +778,10 @@ impl Reader {
         let Some(number) = s.line.number_at(slot) else { return Found::Waiting };
         if matches!(s.line.slots[slot], Slot::Hole(_)) {
             return Found::Faulty(Fault::Missing);
+        }
+        // (what is wrong with the frames of the new layer is said when it is shown)
+        if let Some(before) = &s.before {
+            return before.ready.get(&number).map_or(Found::Waiting, |shot| Found::Ready(shot.clone()));
         }
         if let Some(shot) = s.ready.get(&number) {
             return Found::Ready(shot.clone());
@@ -626,15 +809,7 @@ impl Reader {
         let n = s.line.len();
         let most = most.min(n);
         let route = if let Mode::Play { route, .. } = s.mode { route } else { Route::default() };
-        (0..most)
-            .take_while(|d| match route.after(slot, *d as u64, n).map_or(Slot::Hole(0), |p| s.line.slots[p.slot]) {
-                Slot::Hole(_) => true,
-                Slot::Frame(i) => {
-                    let number = s.line.files[i].number;
-                    s.ready.contains_key(&number) || s.faults.contains_key(&number)
-                }
-            })
-            .count()
+        (0..most).take_while(|d| route.after(slot, *d as u64, n).is_none_or(|p| s.is_settled(p.slot))).count()
     }
 
     /// The runs of slots whose pictures wait ready, for the bar: first and how many.
@@ -655,17 +830,15 @@ impl Reader {
     /// The memory held by ready pictures, and what is allowed.
     pub fn memory(&self) -> (usize, usize) {
         let s = self.shared.state.lock();
-        (s.ready_bytes, s.budget)
+        (s.held(), s.budget)
     }
 
     pub fn reads(&self) -> u64 {
         self.shared.state.lock().reads
     }
 
-    /// How many frames should be ready before the clock starts: with fewer, the film would run out of them before the ones begun
-    /// then are ready.
     pub fn head_start(&self, fps: f32) -> usize {
-        self.shared.state.lock().lasting(fps).clamp(super::player::HEAD_START, AHEAD)
+        self.shared.state.lock().head_start(fps)
     }
 
     /// How many frames can wait ready at once, as far as is known by now.
@@ -684,15 +857,16 @@ impl Shared {
             if s.stop {
                 return;
             }
-            let Some((slot, lap, drop_first)) = s.next() else {
+            let Some(Next { slot, lap, go, go_before }) = s.next() else {
                 self.turn.wait(&mut s);
                 continue;
             };
             let Some(file) = s.line.file_at(slot).cloned() else { continue };
-            let old: Old = drop_first.into_iter().filter_map(|number| s.let_go(number)).collect();
+            let mut old: Old = go.into_iter().filter_map(|number| s.let_go(number)).collect();
+            old.extend(go_before.into_iter().filter_map(|number| s.let_go_before(number)));
             let unasked = s.mode == Mode::Ahead;
             s.tokens += 1;
-            let (token, cancel, shape) = (s.tokens, Arc::new(AtomicBool::new(false)), s.shape);
+            let (token, cancel, shape, pass) = (s.tokens, Arc::new(AtomicBool::new(false)), s.shape, s.pass.clone());
             let distance_at_start = s.distance(slot);
             s.read_from(slot);
             s.busy.insert(file.number, Busy { token, cancel: cancel.clone(), distance_at_start, stage: Stage::Reading });
@@ -743,7 +917,7 @@ impl Shared {
                 taken.set(bytes);
                 true
             };
-            let got = self.source.read(&file.name, shape, &cancel, &admit);
+            let got = self.source.read(&file.name, shape, pass.as_deref(), &cancel, &admit);
             let took = begun.elapsed().as_secs_f64();
 
             s = self.state.lock();
@@ -752,17 +926,18 @@ impl Shared {
             s.reads += 1;
             // a picture of the time before a jump, a new size or a change of the file is of no use to anybody
             let wanted = s.busy.get(&file.number).is_some_and(|b| b.token == token);
-            let mut before = None;
+            let mut old = vec![];
             if wanted {
                 s.busy.remove(&file.number);
                 match got {
-                    Some(Ok(shot)) => {
+                    Some(Ok(mut shot)) => {
+                        shot.pass = pass;
                         // (waiting for room is not work: counted as such, a film that is read fast enough would seem too slow, and
                         // frames would be left out for nothing)
                         let took = took - waited.get();
                         s.pace = if s.pace == 0. { took } else { s.pace * 0.8 + took * 0.2 };
                         s.shot_bytes = s.shot_bytes.max(shot.bytes);
-                        before = s.let_go(file.number);
+                        old.extend(s.let_go(file.number));
                         s.ready_bytes += shot.bytes;
                         s.faults.remove(&file.number);
                         s.ready.insert(file.number, Arc::new(shot));
@@ -772,12 +947,13 @@ impl Shared {
                     }
                     None => {}
                 }
+                old.extend(s.change_over());
                 let _ = self.events.unbounded_send(Event::Frame);
             }
             self.turn.notify_all();
-            if before.is_some() {
+            if !old.is_empty() {
                 drop(s);
-                drop(before);
+                free_elsewhere(old);
                 s = self.state.lock();
             }
         }

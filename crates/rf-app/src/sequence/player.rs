@@ -11,9 +11,10 @@ use futures::channel::mpsc::UnboundedReceiver;
 use gpui::{AppContext as _, Context, Entity, EventEmitter, FocusHandle, Task, Window};
 use parking_lot::Mutex;
 use rf_ui::input::InputState;
-use rf_win::look::frame::Fault;
+use rf_win::look::frame::{Fault, Pass};
 
 use super::bar::Field;
+use super::channel::Greys;
 use super::clock::{Clock, Rate};
 use super::route::Route;
 use super::reader::{Event, Folder, Found, Mode, Reader, Shape, Shot, Source};
@@ -97,13 +98,14 @@ pub enum PlayerEvent {
 }
 
 pub struct Player {
-    reader: Reader,
-    line: Arc<Timeline>,
+    pub(super) reader: Reader,
+    pub(super) line: Arc<Timeline>,
     phase: Phase,
-    slot: usize,
+    pub(super) slot: usize,
     lap: u64,
+    pub(super) greys: Greys,
     /// The frame on the screen, and the slot it belongs to.
-    shown: Option<(i64, Arc<Shot>)>,
+    pub(super) shown: Option<(i64, Arc<Shot>)>,
     options: Options,
     /// The direction the film goes in.
     back: bool,
@@ -215,6 +217,7 @@ impl Player {
             phase: Phase::Stopped,
             slot,
             lap: 0,
+            greys: Greys::default(),
             shown: None,
             options: Options { fps: if SPEED_LIMITS.contains(&options.fps) { options.fps } else { 24. }, ..options },
             back: false,
@@ -283,7 +286,7 @@ impl Player {
         self.options.fps
     }
 
-    fn route(&self) -> Route {
+    pub(super) fn route(&self) -> Route {
         Route { end: self.options.end, back: self.back }
     }
 
@@ -430,7 +433,7 @@ impl Player {
     pub fn pause(&mut self, cx: &mut Context<Self>) {
         // what is on the screen is where it stops, not a frame that was due and did not come in time
         if let Some((number, _)) = &self.shown
-            && matches!(self.reader.at(self.slot), Found::Waiting)
+            && matches!(self.found(self.slot), Found::Waiting)
         {
             self.slot = self.line.slot_of(*number);
         }
@@ -665,6 +668,25 @@ impl Player {
         self.reader.set_shape(shape);
     }
 
+    /// The layer to show from now on (`None`: the finished picture), and the channel of it. The film goes on meanwhile.
+    pub fn set_pass(&mut self, pass: Option<Pass>, channel: Option<usize>, cx: &mut Context<Self>) {
+        self.show_channel(channel, true);
+        self.reader.set_pass(pass);
+        (self.note, self.cut) = (None, None);
+        if self.halt == Some(Halt::NothingReads) {
+            self.halt = None;
+        }
+        self.frames_came(cx);
+        cx.notify();
+    }
+
+    /// The channel to show in shades of grey, by its place in the picture; `None`: the colours.
+    pub fn set_channel(&mut self, channel: Option<usize>, cx: &mut Context<Self>) {
+        self.show_channel(channel, false);
+        self.frames_came(cx);
+        cx.notify();
+    }
+
     /// Whether pictures of this size would not make the film stumble. While it stands there is nothing to stumble.
     pub fn could_play_in(&self, size: (f32, f32)) -> bool {
         self.reader.could_play_in(size, self.options.fps)
@@ -700,7 +722,7 @@ impl Player {
                         return;
                     }
                     let next = route.after(run.from, run.steps + 1, n);
-                    if next.is_some_and(|p| matches!(self.reader.at(p.slot), Found::Waiting)) {
+                    if next.is_some_and(|p| matches!(self.found(p.slot), Found::Waiting)) {
                         // (it is shown as soon as it comes, see `frames_came`)
                         return;
                     }
@@ -730,6 +752,7 @@ impl Player {
                 }
                 self.phase = Phase::Rolling(run);
                 self.reader.place(self.mode(true), self.slot, self.lap);
+                self.make_greys(cx);
                 self.show_due(&due, now, cx);
                 if now.saturating_duration_since(self.logged) >= Duration::from_secs(1) {
                     self.logged = now;
@@ -756,7 +779,7 @@ impl Player {
     /// Puts the due frame on the screen, or the newest one that is ready when that one is not. A faulty one leaves the picture as it is.
     fn show_due(&mut self, due: &[usize], now: Instant, cx: &mut Context<Self>) {
         for &slot in due {
-            match self.reader.at(slot) {
+            match self.found(slot) {
                 Found::Ready(shot) => {
                     self.show(slot, shot, cx);
                     return;
@@ -781,6 +804,7 @@ impl Player {
         if self.note.is_some_and(|(_, at)| at.elapsed() > NOTE_FOR) {
             self.note = None;
         }
+        self.greys.shown(&shot);
         if let Some((_, old)) = self.shown.replace((number, shot.clone()))
             && !Arc::ptr_eq(&old, &shot)
         {
@@ -797,12 +821,13 @@ impl Player {
         if matches!(self.phase, Phase::Stopped) {
             self.reader.place(Mode::Near, self.slot, self.lap);
         }
+        self.make_greys(cx);
         self.show_here(cx);
         cx.notify();
     }
 
     fn show_here(&mut self, cx: &mut Context<Self>) {
-        match self.reader.at(self.slot) {
+        match self.found(self.slot) {
             Found::Ready(shot) => {
                 self.note = None;
                 self.show(self.slot, shot, cx);
@@ -812,7 +837,8 @@ impl Player {
         }
     }
 
-    fn frames_came(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn frames_came(&mut self, cx: &mut Context<Self>) {
+        self.make_greys(cx);
         match self.phase {
             Phase::Stopped => {
                 if self.shown.is_some() || self.scrubbing.is_some() || self.settle.is_some() || self.note.is_some() {

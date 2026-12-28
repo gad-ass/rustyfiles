@@ -1,14 +1,13 @@
 //! One channel of an EXR picture in shades of grey: R, G, B and A, the keys of Nuke's viewer, and Z (or D) for the depth. The channel is
 //! made from the picture on the screen, so nothing is read again.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use gpui::*;
 use rf_win::look::exr;
 use rf_win::thumbs::Bgra;
 
-use super::layers::Chosen;
 use super::{ImageView, State, pixels_of, render_image_owned};
 use crate::t;
 
@@ -29,6 +28,10 @@ pub(super) struct Channels {
 }
 
 impl Channels {
+    pub(super) fn has_picture(&self) -> bool {
+        self.picture.is_some()
+    }
+
     /// Whether the picture of a channel is being made.
     pub(super) fn busy(&self) -> bool {
         self.making.is_some()
@@ -42,16 +45,14 @@ impl Channels {
 /// One channel (0 to 3: red, green, blue, alpha) as an opaque grey picture. Light is shown as the file has it, multiplied by the alpha as in
 /// a compositing program, while the picture's own colours are not. An `inverted` picture gives an inverted channel.
 pub(super) fn channel_of(mut b: Bgra, channel: usize, inverted: bool) -> Bgra {
-    let light = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
-    let screen = |v: f32| if v <= 0.0031308 { v * 12.92 } else { 1.055 * v.powf(1. / 2.4) - 0.055 };
+    let covered = covered();
     let flip = |v: u8| if inverted { 255 - v } else { v };
     for p in b.data.chunks_exact_mut(4) {
         let v = match (channel, p[3]) {
             (3, a) => a,
             (c, 255) => flip(p[2 - c]),
             (_, 0) => 0,
-            // (the nearest byte; `round` is a slow call here, see `nearest_byte` in rf-win's look/exr.rs)
-            (c, a) => (screen(light(f32::from(flip(p[2 - c])) / 255.) * f32::from(a) / 255.) * 255. + 0.5f32.next_down()) as u8,
+            (c, a) => covered[usize::from(a) << 8 | usize::from(flip(p[2 - c]))],
         };
         p[..3].fill(flip(v));
         p[3] = 255;
@@ -59,8 +60,22 @@ pub(super) fn channel_of(mut b: Bgra, channel: usize, inverted: bool) -> Bgra {
     b
 }
 
+/// The byte of a colour (the low byte of the place) that covers so much of its pixel (the high one).
+///
+/// WHY a table: worked out for every pixel it takes a good part of a second for a 4K picture, and a film needs 24 of them a second.
+fn covered() -> &'static [u8] {
+    static TABLE: OnceLock<Vec<u8>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let light = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+        let screen = |v: f32| if v <= 0.0031308 { v * 12.92 } else { 1.055 * v.powf(1. / 2.4) - 0.055 };
+        // (the nearest byte; `round` is a slow call here, see `nearest_byte` in rf-win's look/exr.rs)
+        let byte = |v: u8, a: u8| (screen(light(f32::from(v) / 255.) * f32::from(a) / 255.) * 255. + 0.5f32.next_down()) as u8;
+        (0..=255).flat_map(|a| (0..=255).map(move |v| byte(v, a))).collect()
+    })
+}
+
 impl ImageView {
-    fn layer(&self) -> Option<&exr::Layer> {
+    pub(super) fn layer(&self) -> Option<&exr::Layer> {
         self.layers.as_ref().map(|l| l.on_show()).or(self.channels.only.as_ref())
     }
 
@@ -87,12 +102,16 @@ impl ImageView {
                 let wanted = key.chars().next();
                 if wanted.and_then(|k| layer.channel(k)).is_none() {
                     self.say(format!("{}: {}", key.to_ascii_uppercase(), t!("yok")).into(), cx);
-                } else if !self.stop_film_for(Chosen::Channel(key.to_owned()), cx) {
+                } else {
                     self.channels.wanted = if self.channels.wanted == wanted { None } else { wanted };
                     // (with a bar it stands beside the layer's name)
                     if self.layers.is_none() {
                         let text = self.channel_on().map_or_else(|| t!("Renk").to_owned(), |(_, name)| name);
                         self.say(text.into(), cx);
+                    }
+                    if let Some(player) = self.player.clone() {
+                        let channel = self.channel_on().map(|(channel, _)| channel);
+                        player.update(cx, |p, cx| p.set_channel(channel, cx));
                     }
                     self.make_channel(cx);
                 }
@@ -135,14 +154,6 @@ impl ImageView {
                 cx.notify();
             });
         }));
-    }
-
-    /// Back to the colours.
-    pub(super) fn drop_channel(&mut self, cx: &mut Context<Self>) {
-        if self.channels.wanted.take().is_some() {
-            self.set_channel_picture(None, cx);
-            cx.notify();
-        }
     }
 
     /// (one that is still being made is of the picture as it was before)

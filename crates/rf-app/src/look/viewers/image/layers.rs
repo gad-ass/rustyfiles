@@ -14,6 +14,7 @@ use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 use rf_win::look::exr;
 
 use super::{ImageView, State, ready, render_image_owned};
+use crate::sequence::timeline::Stamp;
 use crate::t;
 
 const PAD: f32 = 6.;
@@ -24,6 +25,8 @@ const FRAME: f32 = 2.;
 const LOW_BELOW: f32 = 400.;
 /// A layer that is not there after this long is said to be loading. Most are there sooner, and nothing flashes up.
 const SLOW: Duration = Duration::from_millis(300);
+/// The small pictures of another frame of a film are not begun before the film has stood at it for this long.
+const RESTS: Duration = Duration::from_millis(600);
 /// The longest side a small picture is read at: the tile's, on a screen at 200 %.
 const THUMB_SIDE: u32 = 240;
 
@@ -149,12 +152,6 @@ fn short_names(names: &[&str]) -> Vec<SharedString> {
     names.iter().enumerate().map(|(i, n)| SharedString::from(if i == 0 { n.to_string() } else { n[cut..].to_owned() })).collect()
 }
 
-/// What to show of a film's frame once it has stopped.
-pub(super) enum Chosen {
-    Layer(usize),
-    Channel(String),
-}
-
 pub(super) struct Layers {
     list: Vec<exr::Layer>,
     /// See [`short_names`].
@@ -167,6 +164,10 @@ pub(super) struct Layers {
     /// All of them are open over the picture.
     all: bool,
     thumbs: Vec<Option<Arc<RenderImage>>>,
+    /// The file they are of, and its state when that is known (a frame of a film).
+    thumbs_of: Option<(PathBuf, Option<Stamp>)>,
+    /// They are not the first ones: those of another frame are taking their place.
+    thumbs_again: bool,
     /// Set when the layer being read is no longer wanted.
     cancel: Arc<AtomicBool>,
     reading: Option<Task<()>>,
@@ -195,6 +196,8 @@ impl Layers {
             first: 0,
             all: false,
             thumbs: vec![None; list.len()],
+            thumbs_of: None,
+            thumbs_again: false,
             short: short_names(&list.iter().map(|l| l.name.as_str()).collect::<Vec<_>>()),
             cancel: Arc::default(),
             reading: None,
@@ -215,9 +218,9 @@ impl Layers {
         &self.list[self.shown]
     }
 
-    /// Whether the finished picture is the one on show.
-    pub(super) fn on_first(&self) -> bool {
-        self.shown == 0
+    /// Its place in the bar; the finished picture is the first.
+    pub(super) fn place(&self) -> usize {
+        self.shown
     }
 
     /// Whether another layer than the one the file opened with was asked for.
@@ -279,10 +282,9 @@ impl ImageView {
         cx.notify();
         // (one that could not be read may be tried again)
         let there = i == l.shown && !matches!(self.state, State::Failed(_));
-        if there || i >= l.list.len() || self.stop_film_for(Chosen::Layer(i), cx) {
+        if there || i >= l.list.len() {
             return;
         }
-        let Some(l) = &mut self.layers else { return };
         if l.list[i].is_depth() && !l.on_show().is_depth() {
             l.before_depth = l.shown;
         }
@@ -306,6 +308,10 @@ impl ImageView {
         let max_side = if self.pane.is_some() { super::PANE_SIDE } else { super::MAX_SIDE };
         // (the layer before stays on the screen until this one is there, but it is not what a copy asked for now should take)
         self.state = State::Loading;
+        if self.player.is_some() {
+            l.reading = None;
+            return self.choose_pass(cx);
+        }
         let read = cx.background_spawn(async move {
             // (the way the file was opened, so that a layer looks the same when it is chosen again)
             rf_win::look::decode::exr_picture(&path, Some(&name), max_side, Some(&cancel)).map(ready)
@@ -338,39 +344,6 @@ impl ImageView {
         }
     }
 
-    /// A film plays its finished pictures: when it moves, the bar and the title go back to them, so that they never name a layer that is
-    /// not on the screen.
-    pub(super) fn back_to_first_layer(&mut self, cx: &mut Context<Self>) {
-        self.drop_channel(cx);
-        if let Some(l) = self.layers.as_mut().filter(|l| l.shown > 0) {
-            l.shown = 0;
-            l.cancel.store(true, Ordering::Relaxed);
-            (l.cancel, l.reading) = (Arc::default(), None);
-            (l.waiting, l.slow) = (None, false);
-            // (what is loaded is the other layer's picture: the film's next stop loads its frame, even when it is the same one)
-            self.state = State::Loading;
-            cx.notify();
-        }
-    }
-
-    /// A layer or a channel chosen while the film runs stops it, and is shown of the frame it stopped at. False when none runs.
-    pub(super) fn stop_film_for(&mut self, chosen: Chosen, cx: &mut Context<Self>) -> bool {
-        let Some(player) = self.player.clone().filter(|p| p.read(cx).moving()) else { return false };
-        self.after_stop = Some(chosen);
-        player.update(cx, |p, cx| p.pause(cx));
-        true
-    }
-
-    pub(super) fn show_chosen(&mut self, cx: &mut Context<Self>) {
-        match self.after_stop.take() {
-            Some(Chosen::Layer(i)) => self.show_layer(i, cx),
-            Some(Chosen::Channel(key)) => {
-                self.channel_key(&key, cx);
-            }
-            None => {}
-        }
-    }
-
     /// Page Up and Page Down go through the layers, as in Nuke's viewer; after the last comes the first.
     pub(super) fn step_layer(&mut self, forward: bool, cx: &mut Context<Self>) {
         if let Some(l) = &self.layers {
@@ -395,16 +368,41 @@ impl ImageView {
         open
     }
 
-    /// The small pictures, made once the picture itself is there: it is what the user waits for.
+    /// The small pictures, made once the picture itself is there: it is what the user waits for. A film has those of the frame it stands
+    /// at; while it runs the ones before stay.
     pub(super) fn make_layer_thumbs(&mut self, cx: &mut Context<Self>) {
-        let Some(l) = self.layers.as_mut().filter(|l| l.thumbs_task.is_none()) else { return };
+        let moving = self.player.as_ref().is_some_and(|p| p.read(cx).moving());
+        let Some(l) = self.layers.as_mut() else { return };
+        // (that a picture is a frame of a film turns out later, and its state with it)
+        let same = l.thumbs_of.as_ref().is_some_and(|(path, stamp)| *path == self.path && stamp.zip(self.stamp).is_none_or(|(a, b)| a == b));
+        let again = l.thumbs.iter().any(Option::is_some);
+        if same || (moving && again) {
+            return;
+        }
+        l.stop.store(true, Ordering::Relaxed);
+        l.stop = Arc::default();
+        (l.thumbs_of, l.thumbs_again) = (Some((self.path.clone(), self.stamp)), again);
         let (path, stop): (PathBuf, _) = (self.path.clone(), l.stop.clone());
+        let names: Vec<String> = l.list.iter().map(|l| l.name.clone()).collect();
+        let rest = cx.background_executor().timer(if again { RESTS } else { Duration::ZERO });
         let (send, mut made) = futures::channel::mpsc::unbounded();
         let work = cx.background_spawn(async move {
-            // (half the threads of a picture: a layer chosen meanwhile must not wait for them)
-            let threads = exr::threads().div_ceil(2);
+            rest.await;
+            // (half the threads of a picture: a layer chosen meanwhile must not wait for them; nor must a film that runs already)
+            let threads = if moving { 1 } else { exr::threads().div_ceil(2) };
+            // (another frame may have its layers in another order, or not all of them)
+            let places: Vec<Option<usize>> = if again {
+                exr::layers(&path).map_or_else(|_| vec![], |l| l.list.iter().map(|l| names.iter().position(|n| *n == l.name)).collect())
+            } else {
+                (0..names.len()).map(Some).collect()
+            };
+            for i in (0..names.len()).filter(|i| !places.contains(&Some(*i))) {
+                let _ = send.unbounded_send((i, None));
+            }
             let r = exr::thumbnails(&path, THUMB_SIDE, threads, Some(&stop), |i, b| {
-                let _ = send.unbounded_send((i, render_image_owned(b)));
+                if let Some(place) = places.get(i).copied().flatten() {
+                    let _ = send.unbounded_send((place, render_image_owned(b)));
+                }
             });
             if let Err(e) = r && !e.is::<exr::Cancelled>() {
                 log::warn!("exr layers {}: {e:#}", path.display());
@@ -414,7 +412,9 @@ impl ImageView {
             while let Some((i, img)) = made.next().await {
                 let there = this.update(cx, |v, cx| {
                     if let Some(place) = v.layers.as_mut().and_then(|l| l.thumbs.get_mut(i)) {
-                        *place = img;
+                        if let Some(old) = std::mem::replace(place, img) {
+                            cx.drop_image(old, None);
+                        }
                         cx.notify();
                     }
                 });
@@ -423,14 +423,25 @@ impl ImageView {
                 }
             }
             work.await;
+            let _ = this.update(cx, |v, _| v.layers.as_mut().and_then(|l| l.thumbs_task.take()));
         }));
+    }
+
+    /// The film runs: its frames need the disk and the processor. (The first small pictures of all are made nevertheless: without them
+    /// the bar would be empty for as long as it runs.)
+    pub(super) fn leave_thumbs(&mut self) {
+        if let Some(l) = self.layers.as_mut().filter(|l| l.thumbs_task.is_some() && l.thumbs_again) {
+            l.stop.store(true, Ordering::Relaxed);
+            (l.stop, l.thumbs_task, l.thumbs_of) = (Arc::default(), None, None);
+        }
     }
 
     fn layer_tile(&self, i: usize, tile: Tile, accent: (Hsla, Hsla), fg: Hsla, in_grid: bool, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let l = self.layers.as_ref()?;
         let layer = l.list.get(i)?;
         // (a layer that could not be read is not on show: the picture's place says so)
-        let on = i == l.shown && !matches!(self.state, State::Failed(_));
+        // (of a film the frames after it may have it)
+        let on = i == l.shown && (self.player.is_some() || !matches!(self.state, State::Failed(_)));
         // (the channel that is on, or for a moment that there is no such one)
         let channel = if on && !in_grid { self.channel_on().map(|(_, name)| name) } else { None };
         let name = match self.channel_note().filter(|_| on) {
