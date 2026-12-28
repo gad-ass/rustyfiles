@@ -716,6 +716,22 @@ fn model_colours_come_from_the_file_beside_it() {
 }
 
 #[test]
+fn model_fbx_material_that_does_not_say_how_clear_it_is() {
+    let alpha = |usual: &str, own: &str| {
+        let text = fbx(&[(2,0,"")]).replacen("Objects: {",&format!("Definitions: {{\nObjectType: \"Material\" {{\nPropertyTemplate: \"FbxSurfacePhong\" {{\nProperties70: {{\n{usual}\n}}\n}}\n}}\n}}\n\
+            Objects: {{\nMaterial: 9, \"Material::m\", \"\" {{\nProperties70: {{\nP: \"TransparentColor\", \"Color\", \"\", \"A\",1,1,1\n{own}\n}}\n}}"),1);
+        mesh("fbx",&text).materials[1].alpha
+    };
+    let factor = |f: f32| format!("P: \"TransparencyFactor\", \"Number\", \"\", \"A\",{f}");
+    use super::mesh::Alpha;
+    // as Blender writes a solid one, and one that lets half of the light through
+    assert!(matches!(alpha(&factor(0.),""), Alpha::None));
+    assert!(matches!(alpha(&factor(0.),&factor(0.5)), Alpha::Glass(s) if s == 0.5));
+    // nothing in the file says it: all of the colour counts
+    assert!(matches!(alpha("",""), Alpha::Glass(s) if s == 0.));
+}
+
+#[test]
 fn model_fbx_corners_say_no_more_than_there_are() {
     let faces = |n: usize| mesh("fbx",&fbx(&[(2,0,"")]).replace("PolygonVertexIndex:",&format!("LayerElementNormal: 0 {{\n\
         MappingInformationType: \"ByPolygonVertex\"\nReferenceInformationType: \"Direct\"\nNormals: *{} {{ a: {} }}\n}}\nPolygonVertexIndex:",n*3,vec!["0,1,0"; n].join(","))));
