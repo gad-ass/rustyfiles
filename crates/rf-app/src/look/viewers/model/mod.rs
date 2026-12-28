@@ -1,5 +1,7 @@
 //! DirectLook geometry previews (#2764). Read data only, never launch a DCC or run scene scripts.
 mod mesh;
+mod motion;
+mod play;
 mod place;
 mod eye;
 mod room;
@@ -19,7 +21,7 @@ pub(crate) mod measure;
 #[cfg(test)]
 mod tests;
 
-use std::{io::Read, path::Path, sync::{Arc, atomic::{AtomicBool, Ordering::Relaxed}}, time::{Duration, Instant}};
+use std::{io::Read, path::Path, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering::Relaxed}}, time::{Duration, Instant}};
 use gpui::*;
 use rf_ui::{Icon, IconName as L, h_flex, v_flex};
 use crate::{look::viewer::{Prepared, Probe, Viewer, looks_like_text}, t};
@@ -27,6 +29,8 @@ use rf_win::thumbs::Bgra;
 use super::image::render_image_owned;
 use cloud::Cloud;
 use mesh::{Mesh, TooLarge};
+use motion::{Motion, Moving};
+use play::Play;
 use eye::Eye;
 use raster::{Camera, Canvas, Quality};
 use splat::Splats;
@@ -81,7 +85,8 @@ fn read_all(mut from: impl Read, size: u64, most: u64, closed: &AtomicBool) -> a
     }
 }
 
-enum Asset { Geometry(Mesh), Cloud(Cloud), Splats(Splats), Scene(blend::Scene), Volume(Sparse) }
+/// (A mesh in whose file something moves comes with the file: the motion is read from it later.)
+enum Asset { Geometry(Mesh, Option<Vec<u8>>), Cloud(Cloud), Splats(Splats), Scene(blend::Scene), Volume(Sparse) }
 
 /// What an OpenVDB file shows, what the window says about it, and whether a better picture is still to come.
 struct Sparse { thing: Option<Thing>, status: String, quick: bool }
@@ -134,7 +139,18 @@ fn read(path: &Path, ext: &str, closed: Arc<AtomicBool>, quality: &Quality) -> a
     if is_cloud(ext, input.fill_buf()?) { return Ok(Asset::Cloud(Cloud::open(path,ext,&closed,None)?)); }
     anyhow::ensure!(size <= FILE, TooLarge);
     let bytes = read_all(input,size,FILE,&closed)?;
-    Ok(Asset::Geometry(Mesh::read(path,ext,&bytes,closed,quality.triangles)?))
+    let mesh = Mesh::read(path,ext,&bytes,closed,quality.triangles)?;
+    let moves = mesh.shown.is_some();
+    Ok(Asset::Geometry(mesh, moves.then_some(bytes)))
+}
+
+/// The same model as `mesh` with what moves in it, or `None` if nothing does. `bytes`: its file.
+fn moving(mesh: &Mesh, bytes: Vec<u8>, quality: &Quality) -> anyhow::Result<Option<Moving>> {
+    let mut room = room::Room::of(motion::ROOM);
+    let shown = mesh.shown.as_deref().unwrap_or_default();
+    let motion: Option<Motion> = fbx::motion::read(&bytes, shown, mesh.triangles.len(), &mesh.closed, &mut room)?;
+    drop(bytes);
+    motion.map(|m| Moving::of(m, mesh, quality, &mut room)).transpose()
 }
 
 #[derive(Default)]
@@ -164,11 +180,16 @@ impl Viewer for ModelViewer {
                 let result = work.await;
                 let _ = this.update(cx, |v, cx| {
                     match result {
-                        Ok(Asset::Geometry(mesh)) => {
+                        Ok(Asset::Geometry(mesh, bytes)) => {
                             v.status = format!("{} {}", mesh.triangles.len(), t!("üçgen"));
                             let mesh = Arc::new(mesh);
                             v.thing = Some(Thing::Mesh(mesh.clone()));
+                            v.awaited = bytes.is_some();
                             v.draw(cx);
+                            if let Some(bytes) = bytes {
+                                let mesh = mesh.clone();
+                                v.set_moving(cx.background_spawn(async move { moving(&mesh, bytes, &quality) }), cx);
+                            }
                             let work = cx.background_spawn(async move { mesh.finish(&quality).then_some(Thing::Mesh(mesh)) });
                             v.finish(work, cx);
                         }
@@ -246,6 +267,9 @@ impl Viewer for ModelViewer {
     fn render(&mut self, _: &mut Window, _: &mut App) -> AnyElement {
         self.0.as_ref().map_or_else(|| div().into_any_element(), |v| v.clone().into_any_element())
     }
+    fn on_key(&mut self, key: &str, mods: &Modifiers, _: &mut Window, cx: &mut App) -> bool {
+        !mods.modified() && self.0.as_ref().is_some_and(|v| v.update(cx, |v, cx| v.key(key,cx)))
+    }
     fn cleanup(&mut self) { self.0 = None; }
 }
 
@@ -259,7 +283,7 @@ const STILL: Duration = Duration::from_millis(100);
 
 /// What is drawn.
 #[derive(Clone)]
-enum Thing { Mesh(Arc<Mesh>), Cloud(Arc<Cloud>), Splats(Arc<Splats>), Fog(Arc<volume::fog::Fog>, SharedString) }
+enum Thing { Mesh(Arc<Mesh>), Moving(Arc<Mutex<Moving>>), Cloud(Arc<Cloud>), Splats(Arc<Splats>), Fog(Arc<volume::fog::Fog>, SharedString) }
 
 /// How many points are drawn, and of how many.
 fn points(cloud: &Cloud) -> String {
@@ -327,6 +351,12 @@ struct Model {
     held: bool,
     /// No model will come; true if it is too large.
     failed: Option<bool>,
+    /// The time of a model that moves.
+    play: Option<Play>,
+    /// Its motion is still being read. The bar for the time has its place from the first picture on, so that the model keeps its size.
+    awaited: bool,
+    /// While it moves: there is time for smooth edges too.
+    smooth: bool,
 }
 
 impl Model {
@@ -395,6 +425,8 @@ impl Model {
         cx.spawn(async move |this, cx| {
             let Some(thing) = work.await else { return };
             let _ = this.update(cx, |v, cx| {
+                // (the model that moves shares its pictures with this one, which has done its work)
+                let thing = v.thing.take_if(|now| matches!(now,Thing::Moving(_))).unwrap_or(thing);
                 match &thing {
                     Thing::Cloud(cloud) => v.status = points(cloud),
                     Thing::Fog(_, status) => v.status = status.to_string(),
@@ -406,6 +438,33 @@ impl Model {
             });
         }).detach();
     }
+
+    /// The motion comes after the model is shown, in the place of the model that stands still.
+    fn set_moving(&mut self, work: Task<anyhow::Result<Option<Moving>>>, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |v, cx| {
+                v.awaited = false;
+                match result {
+                    Ok(None) => {}
+                    Ok(Some(moving)) => {
+                        let play = Play::new(moving.motion.takes.clone(), moving.motion.rate);
+                        v.thing = Some(Thing::Moving(Arc::new(Mutex::new(moving))));
+                        v.changed = true;
+                        v.plays(play, cx);
+                    }
+                    Err(e) => {
+                        v.status += " • ";
+                        v.status += if e.is::<TooLarge>() { t!("Hareketi önizleme için çok büyük, model duruyor") } else { t!("Hareketi okunamadı, model duruyor") };
+                    }
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    /// What [`Play::moment`] says, if the model can move.
+    fn moment(&self) -> Option<(usize, f64, f32)> { self.play.as_ref().map(Play::moment) }
 
     /// Draws what has just come at full quality, so a model that stands still does not blink.
     fn dress(&mut self, cx: &mut Context<Self>) {
@@ -420,6 +479,10 @@ impl Model {
         self.busy = true;
         let (cam, size, mut quality) = (self.camera, self.size, self.quality);
         let eye = self.eye.filter(|_| self.through);
+        let (moment, moves) = (self.moment(), self.play.as_ref().is_some_and(Play::moves));
+        // (while the model moves by itself, there is the time until the next picture; half of it, as other programs want some too)
+        let time = self.play.as_ref().filter(|p| p.moves() && self.drag.is_none()).map_or(FRAME, |p| (p.time()*0.5).max(FRAME));
+        let fine = if moves { self.smooth } else { fine };
         // (a very large window is sharp enough without, and four times its pixels would take 100 MB)
         if size.0*size.1 > 2_500_000 { quality.samples = 1; }
         // a picture that takes too long is made smaller while the model turns
@@ -431,6 +494,12 @@ impl Model {
                 let began = Instant::now();
                 let picture = match thing {
                     Thing::Mesh(mesh) => raster::through(&mesh,eye.as_ref(),cam,(size.0 as f32*part) as usize,(size.1 as f32*part) as usize,fine,&quality,&mut canvas),
+                    Thing::Moving(moving) => {
+                        let mut moving = moving.lock().unwrap();
+                        let shown = moment.map_or(Ok(()), |(take,time,near)| moving.show(take,time,near));
+                        if let Err(e) = shown { log::debug!("3D motion: {e:#}"); }
+                        raster::through(&moving.mesh,eye.as_ref(),cam,(size.0 as f32*part) as usize,(size.1 as f32*part) as usize,fine,&quality,&mut canvas)
+                    }
                     // (fewer points are quicker, fewer pixels hardly)
                     Thing::Cloud(cloud) => cloud.draw(cam,size.0,size.1,fine,&quality,(POINTS*part*part*part) as usize,&mut canvas),
                     // (while it turns the most visible ones, on fewer pixels)
@@ -456,11 +525,14 @@ impl Model {
                 v.busy = false;
                 crate::look::trace::mark("3D");
                 cx.notify();
-                if cam != v.camera || eye.is_some() != v.through || size != v.size { v.changed = false; v.draw(cx); } else { v.dress(cx); }
+                if cam != v.camera || eye.is_some() != v.through || size != v.size || moment != v.moment() { v.changed = false; v.draw(cx); } else { v.dress(cx); }
+                let took = took.as_secs_f32().max(0.001);
+                // (smooth edges take about four times as long)
+                if moves { v.smooth = if fine { took < time } else { v.part >= 1. && took*6. < time }; }
                 if fine { return; }
                 // half as many pixels take about half the time, so the side goes with the root
-                v.part = (v.part*(FRAME/took.as_secs_f32().max(0.001)).sqrt().clamp(0.7,1.2)).clamp(0.5,1.);
-                if v.busy { return; }
+                v.part = (v.part*(time/took).sqrt().clamp(0.7,1.2)).clamp(0.5,1.);
+                if v.busy || v.play.as_ref().is_some_and(Play::moves) { return; }
                 v.still = Some(cx.spawn(async move |this, cx| {
                     cx.background_executor().timer(STILL).await;
                     let _ = this.update(cx, |v, cx| if !v.busy && let Some(thing) = v.thing.clone() { v.paint(thing, true, cx); });
@@ -522,7 +594,7 @@ impl Render for Model {
             .on_click(cx.listener(|v, _, _, cx| { v.instead = !v.instead; cx.notify(); })));
         if self.incomplete { bar = bar.child(t!("Çok yoğun: modelin bir kısmı çizilmedi")); }
         if let Some(thing) = self.thing.as_ref().filter(|_| !self.shows_saved()) {
-            let mesh = matches!(thing,Thing::Mesh(_));
+            let mesh = matches!(thing,Thing::Mesh(_) | Thing::Moving(_));
             bar = bar.child(div().flex_1().min_w_0().truncate().text_color(rgb(0xb6c8dc)).child(t!("Döndürmek için sürükleyin • Yakınlaştırmak için kaydırın")))
                 .children(switch)
                 .children(self.eye.map(|_| h_flex().id("camera").flex_none().gap_1().cursor_pointer()
@@ -536,6 +608,6 @@ impl Render for Model {
                 .child(div().id("reset").flex_none().cursor_pointer().child(Icon::new(L::RotateCcw).size(px(16.)))
                     .on_click(cx.listener(|v, _, _, cx| { v.first_view(); v.draw(cx); })));
         } else { bar = bar.child(div().flex_1()).children(switch); }
-        v_flex().size_full().bg(rgb(0x131a24)).text_color(white()).child(scene).child(bar)
+        v_flex().size_full().bg(rgb(0x131a24)).text_color(white()).child(scene).children(self.time_bar(cx)).child(bar)
     }
 }

@@ -896,6 +896,12 @@ impl Render for LookWindow {
                             crate::look::app::step(matches!(k, "right" | "down"));
                         }
                     }
+                    // (the time of a 3D model that moves)
+                    "k" | "home" | "end" if v.viewer.name() == "model" => {
+                        if v.viewer.on_key(k, m, window, cx) {
+                            cx.notify();
+                        }
+                    }
                     _ => {}
                 }
             }))

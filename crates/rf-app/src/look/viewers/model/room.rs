@@ -12,18 +12,23 @@ const ALL: usize = 1 << 30;
 #[derive(Clone, Copy)]
 pub struct Room(usize);
 
+/// What one of many entries takes in a table or a list. (These double when they are full, and then the old one is still there.)
+pub const fn entry<T>() -> usize { (size_of::<T>()+1)*7/2 }
+
 impl Default for Room {
     fn default() -> Self { Self(ALL) }
 }
 
 impl Room {
-    #[cfg(test)]
     pub fn of(bytes: usize) -> Self { Self(bytes) }
 
     pub fn take(&mut self, bytes: usize) -> Result<()> {
         self.0 = self.0.checked_sub(bytes).ok_or(TooLarge)?;
         Ok(())
     }
+
+    /// Puts back what was taken between two moments; what was taken since then stays taken.
+    pub fn back(&mut self, before: Room, after: Room) { self.0 += before.0-after.0; }
 
     /// An empty list with a place for `n` values.
     pub fn list<T>(&mut self, n: usize) -> Result<Vec<T>> {

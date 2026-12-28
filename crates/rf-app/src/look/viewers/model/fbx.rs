@@ -2,7 +2,7 @@
 //!
 //! A file is a tree of named nodes, written as text or in a binary form. Nothing is built from it: [`Doc::nodes`] walks one level of
 //! a range of the file, so a damaged or hostile file cannot make the reader go deep or allocate for what it only claims to hold.
-use super::mesh::{Alpha, Corner, MAX, Material, Mesh, PARTS, PLAIN, Point, TooLarge, u32_at};
+use super::mesh::{Alpha, Corner, MAX, Material, Mesh, PARTS, PLAIN, Point, Shown, TooLarge, u32_at};
 use super::{folder::Folder, place::{Place, Vec3}, room::Room, texture::Source};
 use anyhow::{Result, Context, anyhow, bail, ensure};
 use std::cell::Cell;
@@ -10,6 +10,8 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::{ops::Range, path::Path};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+pub mod motion;
 
 /// One value of a node. Objects name each other by number (FBX 7) or by name (FBX 6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -283,8 +285,22 @@ fn array<const N: usize, T>(bytes: &[u8], most: usize, room: &mut Room, closed: 
     Ok(out)
 }
 
-/// How a part stands in its parent. The names are the file's own.
+/// What the file says about how a part stands in its parent. The names are the file's own.
+struct Said {
+    translation: Vec3, rotation: Vec3, scaling: Vec3,
+    pre: Vec3, post: Vec3,
+    rotation_pivot: Vec3, rotation_offset: Vec3, scaling_pivot: Vec3, scaling_offset: Vec3,
+    order: i64, inherit: i64,
+    active: bool, limits_only: bool,
+    shape: Place,
+    hidden: Hidden,
+}
+
+/// How a part stands in its parent.
+#[derive(Clone, Copy)]
 struct Model {
+    /// Where the part is in the file.
+    at: usize,
     place: Place,
     turn: Place,
     scale: Vec3,
@@ -298,8 +314,27 @@ struct Model {
 #[derive(Clone, Copy, PartialEq)]
 enum Hidden { No, Alone, WithChildren }
 
-/// `usual`: the values the file gives to every part that says nothing else.
-fn model<'a>(doc: &Doc<'a>, usual: &[(&'a [u8], Vec<Field<'a>>)], object: &Node<'a>) -> Result<Model> {
+/// The values that a file gives to every part that says nothing else. (Of those for materials only one is kept, in `doc.clear`.)
+fn usually<'a>(doc: &Doc<'a>, definitions: &Node<'a>) -> Result<Vec<(&'a [u8], Vec<Field<'a>>)>> {
+    let mut usual = Vec::new();
+    for kind in doc.nodes(definitions.body.clone()) {
+        let kind = kind?;
+        if kind.name == b"ObjectType" && doc.fields(&kind,1)?.first().is_some_and(|f| f.is("Model")) {
+            // (gone through again for every part, so only if it is as short as these are)
+            let Some(list) = doc.child(&kind,"PropertyTemplate")?.filter(|n| n.body.len() < 16<<10) else { continue };
+            usual.clear();
+            doc.properties(&list, |name, values| usual.push((name, values.to_vec())))?;
+        }
+        if kind.name == b"ObjectType" && doc.fields(&kind,1)?.first().is_some_and(|f| f.is("Material"))
+            && let Some(list) = doc.child(&kind,"PropertyTemplate")? {
+            doc.properties(&list, |name, values| if let (b"TransparencyFactor", [f,..]) = (name, values) { doc.clear.set(f.real().unwrap_or(1.)); })?;
+        }
+    }
+    Ok(usual)
+}
+
+/// `usual`: what [`usually`] found.
+fn model<'a>(doc: &Doc<'a>, usual: &[(&'a [u8], Vec<Field<'a>>)], object: &Node<'a>) -> Result<Said> {
     let zero = [0.; 3];
     let one = [1.; 3];
     let (mut translation, mut rotation, mut scaling) = (zero, zero, one);
@@ -339,19 +374,30 @@ fn model<'a>(doc: &Doc<'a>, usual: &[(&'a [u8], Vec<Field<'a>>)], object: &Node<
     };
     for (name, values) in usual { said(name, values); }
     doc.properties(object, said)?;
-    const XYZ: [usize; 3] = [0,1,2];
-    let turn = if active && !limits_only {
-        let order = match order { 1 => [0,2,1], 2 => [1,2,0], 3 => [1,0,2], 4 => [2,0,1], 5 => [2,1,0], _ => XYZ };
-        Place::turn(pre,XYZ).of(&Place::turn(rotation,order)).of(&Place::turn(post,XYZ).turned_back())
-    } else { Place::turn(rotation,XYZ) };
-    let back = |p: Vec3| Place::shift(p.map(|v| -v));
-    let place = [
-        Place::shift(rotation_offset), Place::shift(rotation_pivot), turn, back(rotation_pivot),
-        Place::shift(scaling_offset), Place::shift(scaling_pivot), Place::scale(scaling), back(scaling_pivot),
-    ].iter().fold(Place::shift(translation), |all, next| all.of(next));
     let shape = Place::shift(shape_translation).of(&Place::turn(shape_rotation,XYZ)).of(&Place::scale(shape_scaling));
     let hidden = if !visible && passed_on { Hidden::WithChildren } else if !visible || !show { Hidden::Alone } else { Hidden::No };
-    Ok(Model { place, turn, scale: scaling, inherit, shape, hidden })
+    Ok(Said { translation, rotation, scaling, pre, post, rotation_pivot, rotation_offset, scaling_pivot, scaling_offset, order, inherit, active, limits_only, shape, hidden })
+}
+
+const XYZ: [usize; 3] = [0,1,2];
+
+impl Said {
+    /// With the values it has while it moves; `at`: where the part is in the file.
+    fn model(&self, at: usize, [translation, rotation, scaling]: [Vec3; 3]) -> Model {
+        let turn = if self.active && !self.limits_only {
+            let order = match self.order { 1 => [0,2,1], 2 => [1,2,0], 3 => [1,0,2], 4 => [2,0,1], 5 => [2,1,0], _ => XYZ };
+            Place::turn(self.pre,XYZ).of(&Place::turn(rotation,order)).of(&Place::turn(self.post,XYZ).turned_back())
+        } else { Place::turn(rotation,XYZ) };
+        let back = |p: Vec3| Place::shift(p.map(|v| -v));
+        let place = [
+            Place::shift(self.rotation_offset), Place::shift(self.rotation_pivot), turn, back(self.rotation_pivot),
+            Place::shift(self.scaling_offset), Place::shift(self.scaling_pivot), Place::scale(scaling), back(self.scaling_pivot),
+        ].iter().fold(Place::shift(translation), |all, next| all.of(next));
+        Model { at, place, turn, scale: scaling, inherit: self.inherit, shape: self.shape, hidden: self.hidden }
+    }
+
+    /// As it is without motion.
+    fn still(&self) -> [Vec3; 3] { [self.translation, self.rotation, self.scaling] }
 }
 
 /// Where a part stands in the scene.
@@ -432,8 +478,9 @@ impl Layer {
     }
 }
 
+/// `places`: the parts that show it, where each is in the file, where it stands and its materials.
 /// `budget`: how many points and corners may still be read. A small file can show the same geometry any number of times.
-fn draw(doc: &Doc, geometry: &Node, places: &[(Place, &[u16])], budget: &mut usize, mesh: &mut Mesh) -> Result<()> {
+fn draw(doc: &Doc, geometry: &Node, places: &[(usize, Place, &[u16])], budget: &mut usize, mesh: &mut Mesh) -> Result<()> {
     if places.is_empty() { return Ok(()); }
     let (Some(vertices), Some(polygons)) = (doc.child(geometry,"Vertices")?, doc.child(geometry,"PolygonVertexIndex")?) else { return Ok(()) };
     // (what is read here is thrown away with the geometry)
@@ -449,7 +496,8 @@ fn draw(doc: &Doc, geometry: &Node, places: &[(Place, &[u16])], budget: &mut usi
     let uvs = Layer::read(doc, geometry, "LayerElementUV", "UV", Some("UVIndex"), most, &mut mesh.room);
     // (this one is a list of numbers of the part's materials, whatever it says about an index)
     let materials = Layer::read(doc, geometry, "LayerElementMaterial", "Materials", None, most, &mut mesh.room);
-    for (place, own) in places {
+    for (part, place, own) in places {
+        if let Some(shown) = &mut mesh.shown { shown.push(Shown { shape: geometry.values.start, part: *part, first: mesh.triangles.len() }); }
         *budget = budget.checked_sub(points.len()/3 + ends.len()).ok_or(TooLarge)?;
         all.clear();
         all.extend(points.chunks_exact(3).map(|p| place.point([p[0],p[1],p[2]]).map(|v| v as f32)));
@@ -514,7 +562,7 @@ fn material(doc: &Doc, object: &Node) -> Result<Material> {
 
 /// The place of a part's geometry in the scene, and whether the file hides it.
 fn stand<'a>(part: Key<'a>, root: Place, models: &HashMap<Key<'a>, Model>, parent_of: &HashMap<Key<'a>, Key<'a>>,
-    worlds: &mut HashMap<Key<'a>, World>) -> Result<(Place, bool)> {
+    worlds: &mut HashMap<Key<'a>, World>) -> Result<(usize, Place, bool)> {
     // up to the first ancestor whose place is known, then down again
     let mut chain = vec![];
     let mut at = Some(part);
@@ -529,14 +577,13 @@ fn stand<'a>(part: Key<'a>, root: Place, models: &HashMap<Key<'a>, Model>, paren
         worlds.insert(key, world);
     }
     let model = &models[&part];
-    Ok((world.place.of(&model.shape), world.hidden || model.hidden != Hidden::No))
+    Ok((model.at, world.place.of(&model.shape), world.hidden || model.hidden != Hidden::No))
 }
 
 pub fn read(path: &Path, bytes: &[u8], mesh: &mut Mesh) -> Result<()> {
     let closed = mesh.closed.clone();
     let (doc, all) = Doc::open(bytes,&closed)?;
     let mut root = Place::HERE;
-    // what the file says about every part that says nothing else
     let mut usual = Vec::new();
     let mut models: HashMap<Key, Model> = HashMap::new();
     let mut geometries: Vec<(Key, Node)> = Vec::new();
@@ -547,29 +594,19 @@ pub fn read(path: &Path, bytes: &[u8], mesh: &mut Mesh) -> Result<()> {
     let mut painted: Vec<(Key, u16, bool)> = Vec::new();
     // child, parent
     let mut links: Vec<(Key, Key)> = Vec::new();
-    let mut objects = 0;
+    let (mut objects, mut moves) = (0, false);
     for section in doc.nodes(all) {
         let section = section?;
         match section.name {
             b"GlobalSettings" => root = axes(&doc, &section)?,
-            b"Definitions" => for kind in doc.nodes(section.body.clone()) {
-                let kind = kind?;
-                if kind.name == b"ObjectType" && doc.fields(&kind,1)?.first().is_some_and(|f| f.is("Model")) {
-                    // (gone through again for every part, so only if it is as short as these are)
-                    let Some(list) = doc.child(&kind,"PropertyTemplate")?.filter(|n| n.body.len() < 16<<10) else { continue };
-                    usual.clear();
-                    doc.properties(&list, |name, values| usual.push((name, values.to_vec())))?;
-                }
-                if kind.name == b"ObjectType" && doc.fields(&kind,1)?.first().is_some_and(|f| f.is("Material"))
-                    && let Some(list) = doc.child(&kind,"PropertyTemplate")? {
-                    doc.properties(&list, |name, values| if let (b"TransparencyFactor", [f,..]) = (name, values) { doc.clear.set(f.real().unwrap_or(1.)); })?;
-                }
-            },
+            b"Definitions" => usual = usually(&doc,&section)?,
             b"Objects" => for object in doc.nodes(section.body.clone()) {
                 let object = object?;
                 match object.name {
                     b"GlobalSettings" => { root = axes(&doc, &object)?; continue; }
                     b"Geometry" | b"Model" | b"Material" | b"Texture" | b"Video" => {}
+                    // (read after the model is shown)
+                    b"AnimationCurve" => { moves = true; continue; }
                     _ => continue,
                 }
                 let Some(key) = doc.fields(&object,1)?.first().and_then(|f| f.key()) else { continue };
@@ -585,7 +622,8 @@ pub fn read(path: &Path, bytes: &[u8], mesh: &mut Mesh) -> Result<()> {
                     continue;
                 }
                 if object.name == b"Model" {
-                    models.insert(key, model(&doc, &usual, &object)?);
+                    let said = model(&doc, &usual, &object)?;
+                    models.insert(key, said.model(object.values.start, said.still()));
                     // FBX 6 keeps the geometry inside its part
                     if doc.child(&object,"Vertices")?.is_none() { continue; }
                 }
@@ -643,6 +681,7 @@ pub fn read(path: &Path, bytes: &[u8], mesh: &mut Mesh) -> Result<()> {
     }
     let mut worlds: HashMap<Key, World> = HashMap::new();
     let mut budget = 12*MAX;
+    if moves { mesh.shown = Some(Vec::new()); }
     // What the file hides stays hidden, unless there is nothing else.
     for all in [false, true] {
         let mut left = PARTS;
@@ -653,14 +692,15 @@ pub fn read(path: &Path, bytes: &[u8], mesh: &mut Mesh) -> Result<()> {
             left = left.checked_sub(parts.len()).ok_or(TooLarge)?;
             let mut places = Vec::new();
             for &part in parts {
-                let (place, hidden) = stand(part, root, &models, &parent_of, &mut worlds)?;
-                if all || !hidden { places.push((place, dress.get(&part).map_or(&[][..], |v| v))); }
+                let (at, place, hidden) = stand(part, root, &models, &parent_of, &mut worlds)?;
+                if all || !hidden { places.push((at, place, dress.get(&part).map_or(&[][..], |v| v))); }
             }
             draw(&doc, geometry, &places, &mut budget, mesh)?;
         }
         if !mesh.triangles.is_empty() { return Ok(()); }
     }
     // geometry that no part shows: better as it is than nothing
-    for (_, geometry) in &geometries { draw(&doc, geometry, &[(root,&[])], &mut budget, mesh)?; }
+    mesh.shown = None;
+    for (_, geometry) in &geometries { draw(&doc, geometry, &[(0,root,&[])], &mut budget, mesh)?; }
     Ok(())
 }

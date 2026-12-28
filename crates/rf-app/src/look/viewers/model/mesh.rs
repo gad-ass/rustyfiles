@@ -28,6 +28,7 @@ pub struct Corner {
     pub uv: [f32; 2],
 }
 
+#[derive(Clone)]
 pub struct Material {
     /// Linear light.
     pub color: [f32; 3],
@@ -68,6 +69,10 @@ pub fn pack([x,y,z]: Point) -> u32 {
 
 pub fn unpack(n: u32) -> Point { [n>>20, n>>10, n].map(|v| (v&1023) as f32/511.5-1.) }
 
+/// Which part of a file some triangles are, by the places in the file (or the numbers) of the shape and of the part that shows it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shown { pub shape: usize, pub part: usize, /** The first of its triangles. */ pub first: usize }
+
 #[derive(Default)]
 pub struct Mesh {
     pub triangles: Vec<Triangle>,
@@ -81,7 +86,11 @@ pub struct Mesh {
     pub materials: Vec<Material>,
     /// The pictures of the materials; they are read after the model is shown.
     pub sources: Vec<Source>,
-    pub textures: Vec<OnceLock<Option<Texture>>>,
+    pub textures: Vec<Arc<OnceLock<Option<Texture>>>>,
+    /// Only for a file in which something moves: whose the triangles are.
+    pub shown: Option<Vec<Shown>>,
+    /// What everything was moved and then divided by, for a model that begins to move from there.
+    pub whole: (Point, f32),
     /// How far the model comes from the middle of the picture while it turns once around, to the side and up or down.
     pub reach: [f32; 2],
     /// Set when the preview was closed.
@@ -130,15 +139,21 @@ impl Mesh {
         if let Some(i) = self.sources.iter().position(|s| *s == source) { return Some(i); }
         if self.sources.len() == PICTURES { return None; }
         self.sources.push(source);
-        self.textures.push(OnceLock::new());
+        self.textures.push(Arc::default());
         Some(self.sources.len()-1)
     }
 
     /// What can wait until the model is on the screen. True if it looks different now.
     pub fn finish(&self, quality: &Quality) -> bool {
-        let smooth = self.normals.is_empty() && quality.smooth && !self.smooth.get_or_init(|| super::smooth::normals(&self.triangles, &self.closed)).is_empty();
+        let smooth = self.rounded(quality).is_some();
         self.load_textures(quality.texture);
         smooth || !self.sources.is_empty()
+    }
+
+    /// Where the surface faces if the file does not say it, worked out once.
+    pub fn rounded(&self, quality: &Quality) -> Option<&[[u32; 3]]> {
+        if !self.normals.is_empty() || !quality.smooth { return None; }
+        Some(&self.smooth.get_or_init(|| super::smooth::normals(&self.triangles, &self.closed))[..]).filter(|n| !n.is_empty())
     }
 
     /// Reads the pictures, none with a side longer than `side`; many of them share the memory that a dozen large ones take.
@@ -196,7 +211,7 @@ impl Mesh {
 
     /// Brought to the size of 1 around what is looked at.
     pub(super) fn framed(mut self) -> Result<Self> {
-        self.frame()?;
+        self.whole = self.frame()?;
         Ok(self)
     }
 
@@ -206,18 +221,21 @@ impl Mesh {
         // a broken corner costs its triangle, not the whole model
         for t in &mut mesh.triangles { if !t.iter().flatten().all(|v| v.abs() < 1e25) { *t = [[f32::NAN; 3]; 3]; } }
         let (centre, extent, looked_at) = frame(&mesh.triangles).context("size")?;
-        let (up, side) = Camera::default().pitch.sin_cos();
+        let tilt = Camera::default().pitch.sin_cos();
         for t in &mut mesh.triangles {
             let counts = looked_at(t);
             for p in t {
                 for k in 0..3 { p[k] = (p[k] - centre[k]) / extent; }
-                if counts {
-                    let round = p[0].hypot(p[2]);
-                    mesh.reach = [mesh.reach[0].max(round), mesh.reach[1].max(p[1].abs()*side + round*up)];
-                }
+                if counts { Self::reached(&mut mesh.reach, tilt, *p); }
             }
         }
         Ok((centre, extent))
+    }
+
+    /// Counts a point of the model in [`Self::reach`]. `up`, `side`: the sine and cosine of how far the first view looks down.
+    pub(super) fn reached(reach: &mut [f32; 2], (up, side): (f32, f32), p: Point) {
+        let round = p[0].hypot(p[2]);
+        *reach = [reach[0].max(round), reach[1].max(p[1].abs()*side + round*up)];
     }
 
     /// Triangles that are made here and not read, each with where it faces at its corners.
@@ -391,10 +409,17 @@ fn bounds(points: impl Iterator<Item=Point>) -> (Point, Point) {
     })
 }
 
-/// The middle and the size of what the picture shows at first. A few triangles far away from everything else (a part left at the
+/// The middle and the size of what the picture shows at first, and whether a triangle was looked at.
+fn frame(triangles: &[Triangle]) -> Option<(Point, f32, impl Fn(&Triangle) -> bool + use<>)> {
+    let (lo, hi, looked_at) = looked_at(triangles)?;
+    let extent = (0..3).map(|k| hi[k]-lo[k]).fold(0f32, f32::max);
+    Some((std::array::from_fn(|k| lo[k]/2.+hi[k]/2.), extent, looked_at))
+}
+
+/// The two corners of what the picture shows at first. A few triangles far away from everything else (a part left at the
 /// origin, one broken point) are still drawn, but they do not turn the model into a dot.
 /// The last value says of a triangle whether it was looked at.
-fn frame(triangles: &[Triangle]) -> Option<(Point, f32, impl Fn(&Triangle) -> bool + use<>)> {
+pub(super) fn looked_at(triangles: &[Triangle]) -> Option<(Point, Point, impl Fn(&Triangle) -> bool + use<>)> {
     const BINS: usize = 1024;
     fn middle(t: &Triangle) -> Point { std::array::from_fn(|k| t[0][k]/3. + t[1][k]/3. + t[2][k]/3.) }
     fn inside(t: &Triangle, lo: Point, hi: Point) -> bool { let m = middle(t); (0..3).all(|k| m[k] >= lo[k] && m[k] <= hi[k]) }
@@ -433,7 +458,7 @@ fn frame(triangles: &[Triangle]) -> Option<(Point, f32, impl Fn(&Triangle) -> bo
     let looked_at = move |t: &Triangle| inside(t,lo,hi);
     let (lo, hi) = bounds(triangles.iter().filter(|t| looked_at(t)).flatten().copied());
     let extent = size((lo, hi));
-    (extent > 0. && extent.is_finite()).then(|| (std::array::from_fn(|k| lo[k]/2.+hi[k]/2.), extent, looked_at))
+    (extent > 0. && extent.is_finite()).then_some((lo, hi, looked_at))
 }
 
 fn point<'a>(it: &mut impl Iterator<Item=&'a str>) -> Result<Point> {
