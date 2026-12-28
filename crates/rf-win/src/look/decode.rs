@@ -105,6 +105,26 @@ fn exif_fields(raw: &[u8], default_orientation: u8) -> (u8, Vec<(String, String)
     (orientation, fields)
 }
 
+/// Whether the bytes are a Targa picture. The format has no signature, so the reader above never knew one and a `.tga` file could not be
+/// opened at all: its header is told by numbers that fit together, or by the footer that newer files have.
+fn is_tga(b: &[u8]) -> bool {
+    if b.ends_with(b"TRUEVISION-XFILE.\0") {
+        return true;
+    }
+    let Some(h) = b.first_chunk::<18>() else { return false };
+    let (kind, side, depth) = (h[2], |i: usize| usize::from(u16::from_le_bytes([h[i], h[i + 1]])), h[16]);
+    let (mapped, map) = (matches!(kind, 1 | 9), side(5) * usize::from(h[7]).div_ceil(8));
+    let pixels = side(12) * side(14);
+    let whole = 18 + usize::from(h[0]) + map + pixels * usize::from(depth).div_ceil(8);
+    matches!(kind, 1..=3 | 9..=11)
+        && h[1] == u8::from(mapped)
+        && mapped == (map > 0)
+        && if matches!(kind, 2 | 10) { matches!(depth, 15 | 16 | 24 | 32) } else { matches!(depth, 8 | 16) }
+        && h[17] & 0xc0 == 0
+        && pixels > 0
+        && (kind > 3 || b.len() >= whole)
+}
+
 /// The sRGB byte of a linear light value. Below 0 and "not a number" are black, 1 and above (a lamp, the sky) are white.
 ///
 /// WHY a table: a 4K frame has 25 million samples and `powf` takes several times as long as reading the file. The table is indexed by
@@ -142,8 +162,11 @@ fn linear_to_srgb(img: DynamicImage) -> RgbaImage {
     match &img {
         DynamicImage::ImageRgb32F(img) => img.pixels().for_each(|p| put(p[0], p[1], p[2], 1.)),
         DynamicImage::ImageRgba32F(img) => img.pixels().for_each(|p| {
-            let k = if p[3] > 0. && p[3] < 1. { 1. / p[3] } else { 1. };
-            put(p[0] * k, p[1] * k, p[2] * k, p[3]);
+            // (a glow or a flame has colour where its alpha is little or nothing: it adds light and covers nothing. Our pictures can
+            // only cover, so it covers as much as it shines)
+            let a = p[3].max(p[0]).max(p[1]).max(p[2]).clamp(0., 1.);
+            let k = if a > 0. { 1. / a } else { 1. };
+            put(p[0] * k, p[1] * k, p[2] * k, a);
         }),
         _ => return img.into_rgba8(),
     }
@@ -249,6 +272,9 @@ fn with_image_crate_frames(
 ) -> anyhow::Result<Decoded> {
     let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
     reader.limits(decode_limits());
+    if reader.format().is_none() && is_tga(bytes) {
+        reader.set_format(image::ImageFormat::Tga);
+    }
     let format = reader.format().ok_or_else(|| anyhow!("unknown format"))?;
     if animate && let Some(frames) = animated(bytes, format, max_side) {
         let (width, height) = (frames[0].0.width, frames[0].0.height);
@@ -268,7 +294,12 @@ fn with_image_crate_frames(
     let img = orient(DynamicImage::from_decoder(dec)?, orientation);
     let (width, height) = (img.width(), img.height());
     let linear = matches!(format, image::ImageFormat::OpenExr | image::ImageFormat::Hdr);
-    let mut fitted = resize(if linear { linear_to_srgb(img) } else { img.into_rgba8() }, max_side);
+    let mut whole = if linear { linear_to_srgb(img) } else { img.into_rgba8() };
+    // Some programs write a TGA with a fourth byte that they leave at 0: a picture nobody could see is not what they meant.
+    if format == image::ImageFormat::Tga && whole.pixels().all(|p| p[3] == 0) {
+        whole.pixels_mut().for_each(|p| p[3] = 255);
+    }
+    let mut fitted = resize(whole, max_side);
     if let Some(profile) = profile {
         // Only transform the fitted pixels. A broken profile still leaves a usable picture.
         let (w, h) = fitted.dimensions();
@@ -1240,6 +1271,30 @@ mod tests {
     }
 
     #[test]
+    fn a_tga_without_a_signature_is_known_by_its_header() {
+        let picture = image::RgbImage::from_fn(5, 3, |x, y| image::Rgb([x as u8 * 40, y as u8 * 80, 7]));
+        let mut plain = Vec::new();
+        image::codecs::tga::TgaEncoder::new(&mut plain).disable_rle().encode(&picture, 5, 3, image::ColorType::Rgb8.into()).unwrap();
+        let mut packed = Vec::new();
+        image::codecs::tga::TgaEncoder::new(&mut packed).encode(&picture, 5, 3, image::ColorType::Rgb8.into()).unwrap();
+        for tga in [&plain, &packed] {
+            let b = &with_image_crate(tga, 64).unwrap().frames[0].0;
+            assert_eq!((b.width, b.height, &b.data[8..12]), (5, 3, &[7, 0, 80, 255][..]));
+        }
+        // a fourth byte that says nothing: the picture is there; one that says something is kept
+        for (fourth, shown) in [([0, 0], [255, 255]), ([0, 90], [0, 90])] {
+            let mut tga = [[0, 0, 2].as_slice(), &[0; 9], &[2, 0, 1, 0, 32, 0x28]].concat();
+            tga.extend([7, 0, 80, fourth[0], 7, 0, 80, fourth[1]]);
+            let b = &with_image_crate(&tga, 64).unwrap().frames[0].0;
+            assert_eq!([b.data[3], b.data[7]], shown);
+        }
+        assert!(!is_tga(&plain[..40]), "cut short");
+        // a cursor file begins like one
+        assert!(!is_tga(&[0, 0, 2, 0, 1, 0, 32, 32, 0, 0, 0, 0, 0, 0, 0xa8, 0x10, 0, 0, 22, 0, 0, 0]));
+        assert!(!is_tga(b"") && !is_tga(&[0; 64]) && !is_tga(b"#this is a text and no picture at all"));
+    }
+
+    #[test]
     fn the_linear_table_matches_the_srgb_curve() {
         for i in 0..=100_000u32 {
             let v = i as f32 / 100_000.;
@@ -1252,11 +1307,11 @@ mod tests {
     #[test]
     fn an_exr_and_an_hdr_are_shown_in_the_screens_colours() {
         let mut exr = Cursor::new(Vec::new());
-        // half grey; the same grey half covered (an EXR's colours are multiplied by its alpha); a lamp; nothing at all
-        let pixels = vec![0.5, 0.5, 0.5, 1., 0.25, 0.25, 0.25, 0.5, 9., 1., 0., 1., 0., 0., 0., 0.];
-        image::Rgba32FImage::from_raw(4, 1, pixels).unwrap().write_to(&mut exr, image::ImageFormat::OpenExr).unwrap();
+        // half grey; the same grey half covered (an EXR's colours are multiplied by its alpha); a lamp; nothing at all; a glow
+        let pixels = vec![0.5, 0.5, 0.5, 1., 0.25, 0.25, 0.25, 0.5, 9., 1., 0., 1., 0., 0., 0., 0., 0.5, 0.25, 0., 0.];
+        image::Rgba32FImage::from_raw(5, 1, pixels).unwrap().write_to(&mut exr, image::ImageFormat::OpenExr).unwrap();
         let all = with_image_crate(exr.get_ref(), 64).unwrap();
-        assert_eq!(all.frames[0].0.data, [188, 188, 188, 255, 188, 188, 188, 128, 0, 255, 255, 255, 0, 0, 0, 0]);
+        assert_eq!(all.frames[0].0.data, [188, 188, 188, 255, 188, 188, 188, 128, 0, 255, 255, 255, 0, 0, 0, 0, 0, 188, 255, 128]);
         // the converter writes 8 bits a colour too, so it gets the same picture
         let whole = with_image_crate_oriented(exr.get_ref(), u32::MAX, 1, shrink).unwrap();
         assert_eq!(whole.frames[0].0.data, all.frames[0].0.data);
