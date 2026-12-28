@@ -4512,6 +4512,7 @@ pub mod look {
         }
         impl Layer {
             pub fn is_depth(&self) -> bool { false }
+            pub fn needs_range(&self) -> bool { false }
             pub fn channel(&self, _key: char) -> Option<(usize, String)> { None }
         }
         pub struct Layers {

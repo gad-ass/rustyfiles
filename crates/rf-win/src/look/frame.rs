@@ -181,6 +181,12 @@ pub fn range(path: &Path, layer: &str, max_side: u32) -> Result<(f32, f32), Faul
     read.ok().and_then(|(_, range)| range).ok_or_else(|| frame.bad())
 }
 
+/// (the layers of OpenEXR files are read on Windows only so far)
+#[cfg(not(windows))]
+pub fn range(_path: &Path, _layer: &str, _max_side: u32) -> Result<(f32, f32), Fault> {
+    Err(Fault::NoLayer)
+}
+
 /// `place`: where in the file the bytes are from, when they are not all of it.
 fn from_bytes(bytes: Vec<u8>, place: Option<Place>, ext: &str, fresh: bool, pass: Option<&Pass>) -> Result<Opened, Fault> {
     // what is in the file decides, and only a format without a mark of its own (TGA) is taken from the name
