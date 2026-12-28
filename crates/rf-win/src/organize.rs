@@ -229,7 +229,7 @@ pub fn bin_accepts(s: BinSettings, size: u64) -> bool {
     match (s.max_bytes, s.drive_bytes) {
         (Some(max), _) => size <= max,
         (None, 0) => true,
-        (None, drive) => size <= default_bin_bytes(drive),
+        (None, drive) => size <= { let _ = default_bin_bytes; drive / 10 },
     }
 }
 
