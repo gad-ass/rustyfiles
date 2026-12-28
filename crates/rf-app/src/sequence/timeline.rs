@@ -180,6 +180,13 @@ impl Timeline {
         if n < 0 { format!("-{digits}") } else { digits }
     }
 
+    /// Whether the names alone say that it is a film: a format only renders and scans have, or numbers of four digits and more.
+    /// `Slide1.png` to `Slide30.png` and `page_001.png` may as well be pictures to look at one by one.
+    pub fn surely_film(&self) -> bool {
+        let digits = self.number_text(self.range.0).trim_start_matches('-').len();
+        digits >= 4 || frames::FILM_FORMATS.iter().any(|f| self.ext.eq_ignore_ascii_case(f))
+    }
+
     /// The whole set as one name: `shot.[1001-1120].exr`.
     pub fn title(&self) -> String {
         format!("{}[{}-{}].{}", self.head, self.number_text(self.range.0), self.number_text(self.range.1), self.ext)
@@ -238,6 +245,22 @@ mod tests {
         let line = Timeline::find(Path::new("d"), "a.0010.png", &files([10, 20, 30, 50, 60])).unwrap();
         assert_eq!((numbers(&line), line.missing), (vec![10, 20, 30, 40, 50, 60], 1));
         assert_eq!(line.count_at(4), (5, 6));
+    }
+
+    #[test]
+    fn slides_and_pages_are_not_surely_a_film() {
+        let stamp = files([1])[0].1;
+        let sure = |name: &dyn Fn(i64) -> String, first: i64| {
+            let listed: Vec<(String, Stamp)> = (first..first + 12).map(|n| (name(n), stamp)).collect();
+            Timeline::find(Path::new("d"), &listed[5].0, &listed).map(|l| l.surely_film())
+        };
+        assert_eq!(sure(&|n| format!("shot.{n}.png"), 1001), Some(true));
+        assert_eq!(sure(&|n| format!("shot.{n:04}.jpg"), 1), Some(true));
+        assert_eq!(sure(&|n| format!("shot_{n:02}.EXR"), 1), Some(true));
+        assert_eq!(sure(&|n| format!("shot{n}.tga"), 1), Some(true));
+        assert_eq!(sure(&|n| format!("Slide{n}.png"), 1), Some(false));
+        assert_eq!(sure(&|n| format!("page_{n:03}.png"), 1), Some(false));
+        assert_eq!(sure(&|n| format!("logo_{n}.png"), 995), Some(false));
     }
 
     #[test]

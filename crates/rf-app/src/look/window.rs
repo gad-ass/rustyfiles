@@ -672,7 +672,8 @@ impl LookWindow {
             // arrives; the rest of the bar still drags the window.
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(Icon::new(icon).size(icon::MD).when(active, |i| i.text_color(p.accent_text)))
-            .tooltip(move |_, cx| rf_ui::tooltip::text(&tip, cx))
+            // (a video plays in a window of its own over the content, which would cover the tooltip)
+            .tooltip(move |_, cx| crate::preview::clear_of_preview(rf_ui::tooltip::text(&tip, cx), cx))
     }
 
     fn render_bar(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
@@ -801,7 +802,7 @@ impl LookWindow {
                 cx.notify();
             })))
             // görüntüleyicinin kendi eylemleri
-            .children(self.viewer.more_menu().into_iter().enumerate().map(|(i, m)| {
+            .children(self.viewer.more_menu(cx).into_iter().enumerate().map(|(i, m)| {
                 let action = m.action.clone();
                 div()
                     .id(("more-viewer", i))
@@ -809,13 +810,15 @@ impl LookWindow {
                     .py_1p5()
                     .rounded(theme::RADIUS_SM)
                     .text_sm()
-                    .hover(|s| s.bg(p.hover))
+                    .text_color(if m.enabled { p.text } else { p.text_tertiary })
+                    .when(m.enabled, |d| {
+                        d.hover(|s| s.bg(p.hover)).on_click(cx.listener(move |v, _, window, cx| {
+                            v.more_open = false;
+                            action(window, cx);
+                            cx.notify();
+                        }))
+                    })
                     .child(m.label.clone())
-                    .on_click(cx.listener(move |v, _, window, cx| {
-                        v.more_open = false;
-                        action(window, cx);
-                        cx.notify();
-                    }))
             }))
     }
 
@@ -864,6 +867,7 @@ impl Render for LookWindow {
         if let Some(below) = self.viewer.below(cx).filter(|b| *b != self.below) {
             self.make_room(below, window, cx);
         }
+        crate::preview::tips_frame(window, cx);
         let p = Palette::for_window(window).on_material(super::backdrop(cx.global::<LookSettings>()), window);
         let overlay = self.overlay_titlebar;
         let show_bar = !overlay || self.chrome_shown || self.more_open;
