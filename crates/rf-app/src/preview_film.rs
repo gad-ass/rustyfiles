@@ -7,8 +7,10 @@ use std::time::Duration;
 
 use gpui::*;
 use rf_core::Entry;
+use rf_core::previewpane::PictureSource;
 
 use super::Preview;
+use super::histogram::Histogram;
 use crate::sequence::player::{Player, PlayerEvent};
 use crate::sequence::{bar, reader};
 
@@ -89,6 +91,16 @@ impl Preview {
     /// The player's picture for the file on show, once it has been played or stepped through.
     pub(super) fn film_picture(&self, cx: &App) -> Option<Arc<RenderImage>> {
         self.film.as_ref()?.player.as_ref()?.read(cx).shot().map(|s| s.image.clone())
+    }
+
+    /// The histogram of the frame the film stands at. While it moves there is none: it would be that of another frame, or flicker.
+    pub(super) fn film_histogram(&mut self, im: &Arc<RenderImage>, cx: &mut Context<Self>) {
+        let stands = self.film.as_ref().and_then(|f| f.player.as_ref()).is_some_and(|p| !p.read(cx).moving());
+        if stands && cx.global::<crate::settings::Settings>().preview_histogram {
+            Histogram::request(&mut self.histogram, im, PictureSource::File, cx);
+        } else {
+            self.histogram = None;
+        }
     }
 
     pub(super) fn has_film(&self) -> bool {

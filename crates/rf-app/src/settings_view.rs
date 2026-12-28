@@ -1010,6 +1010,8 @@ pub(crate) fn entered(cx: &mut App) {
     ui(cx).shortcut_box = None;
     // (Back in Settings goes through the pages of this visit, then out of it)
     ui(cx).trail.clear();
+    // (an add-on installed on the last visit stands with the installed ones now)
+    crate::addons_page::start_addon_order(cx);
 }
 
 /// The address `--settings=` takes for a sub-page: its page's in the new layout (design 4.13), else its old pair.
@@ -1485,6 +1487,18 @@ pub(crate) fn card(p: &Palette, icon: L, title: &str, desc: Option<&str>, contro
         .into_any_element()
 }
 
+/// A [`card`] whose text is steps to follow: all of it stands under the row, none of it behind "More" (Discord 2026-12-28: someone
+/// pressed the browser's button and never saw what to do next). A line break begins a new line.
+pub(crate) fn steps_card(p: &Palette, icon: L, title: &str, steps: &str, control: AnyElement) -> AnyElement {
+    note_setting(title, Some(steps));
+    let title = SharedString::from(title.to_string());
+    let lines = steps.lines().map(|l| div().whitespace_normal().child(l.to_string()));
+    shell(p)
+        .child(card_body_linked(p, icon, title.clone(), title, Vec::new(), false, None, Some(control)))
+        .child(v_flex().px(space::LG).pb(space::MD).gap(space::XXS).text_sm().text_color(p.text_secondary).children(lines))
+        .into_any_element()
+}
+
 /// The row of a setting whose text names the key of a command (`settings_keys`, issue 6326): the key the command has now stands
 /// after the title and leads to the command's row on the Shortcuts page.
 fn key_card(p: &Palette, s: &Settings, icon: L, title: &str, desc: Option<&str>, control: AnyElement) -> AnyElement {
@@ -1913,6 +1927,7 @@ fn toolbar_icon_of(key: &str) -> L {
         "selectsame" => L::Files,
         "compress" => L::Archive,
         "extract" => L::FolderOutput,
+        "organize" => L::WandSparkles,
         // (as in the View menu, `ctx_menu::layout_items`)
         "viewdetails" => L::List,
         "viewlist" => L::TextAlignJustify,
@@ -2339,7 +2354,10 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
             .left_0()
             .size_full(),
         )
-        .child(nav)
+        .child(
+            // (the same scrollbar as the page's: with no wheel to turn, nothing showed that the list goes on)
+            div().relative().flex_shrink_0().h_full().child(nav).child(Scrollbar::vertical("settings-nav-scrollbar", &nav_scroll, ScrollbarMode::Always)),
+        )
         .child(
             // the page scrolls with a scrollbar over its right edge (issue 86: on Windows 10 nothing showed there was more below)
             div()
@@ -2709,6 +2727,32 @@ fn quick_search_cards(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement
             window.refresh();
         })
         .into_any_element();
+    let preview_waiting = crate::keymap_editor::capturing(cx).as_deref() == Some(crate::quick_search::PREVIEW_CAPTURE);
+    let preview_shown: SharedString = if preview_waiting {
+        t!("Tuşlara basın…").into()
+    } else if s.quick_search_preview_keys.is_empty() {
+        t!("Kısayol seçin").into()
+    } else {
+        crate::keymap_editor::pretty(&s.quick_search_preview_keys).into()
+    };
+    let preview_pill = div()
+        .id("qs-preview-keys")
+        .px_3()
+        .py_1()
+        .rounded(px(4.))
+        .border_1()
+        .border_color(p.border)
+        .text_sm()
+        .cursor_pointer()
+        .text_color(if preview_waiting { p.accent } else { p.text })
+        .hover(|d| d.bg(p.pressed))
+        .when(preview_waiting, |d| d.bg(p.selection))
+        .child(preview_shown)
+        .on_click(move |_, window, cx| {
+            crate::keymap_editor::start(crate::quick_search::PREVIEW_CAPTURE.to_string(), cx);
+            window.refresh();
+        })
+        .into_any_element();
     let moved = s.quick_search_bar_moved.is_some();
     let bar_place = div()
         .id("qs-bar-place")
@@ -2799,6 +2843,13 @@ fn quick_search_cards(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement
             t!("Boşken son kullanılanları göster"),
             Some(t!("Kapalıyken HyperSearch bir şey yazılana kadar boş açılır")),
             sw("qs-recent", p, s.quick_search_recent, |s, v| s.quick_search_recent = v),
+        ),
+        card(
+            p,
+            L::Eye,
+            t!("HyperSearch'te önizleme kısayolu"),
+            Some(t!("Shift+Enter'ın yanında, örneğin Shift+Boşluk: seçili dosyanın önizlemesini açar ve kapatır, önizleme oklarla seçilen dosyayı izler, Esc önce önizlemeyi kapatır. Kaydederken Delete kısayolu kaldırır.")),
+            preview_pill,
         ),
         card(
             p,
@@ -3543,6 +3594,13 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     ));
     v.push(card(
         p,
+        L::Columns2,
+        t!("Çift bölmede her bölmenin durum bilgisi"),
+        Some(t!("Her bölmenin altında kendi klasör ve dosya sayısı ile seçimi yazar; durum çubuğu yalnızca etkin bölmeninkini göstermez")),
+        sw("dual-pane-status", p, s.dual_pane_status, |s, v| s.dual_pane_status = v),
+    ));
+    v.push(card(
+        p,
         L::SquareSplitHorizontal,
         t!("Bölmeler"),
         None,
@@ -3622,6 +3680,7 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 (t!("Özellikler"), m.properties, |s, v| s.menu.properties = v),
                 (t!("Yenile"), m.refresh, |s, v| s.menu.refresh = v),
                 (t!("Gizli öğeleri göster"), m.show_hidden, |s, v| s.menu.show_hidden = v),
+                (t!("Sayfa düzeni"), m.layout, |s, v| s.menu.layout = v),
                 (t!("Sırala"), m.sort, |s, v| s.menu.sort = v),
                 (t!("Gruplandır"), m.group_by, |s, v| s.menu.group_by = v),
                 (t!("Disk kullanımını göster"), m.disk_usage, |s, v| s.menu.disk_usage = v),
@@ -4195,6 +4254,12 @@ fn glass_choice_label() -> String {
     format!("HyperGlass ({})", t!("yalnızca GPU"))
 }
 
+/// Whether the glass failed because Desktop Duplication answered DXGI_ERROR_UNSUPPORTED: Windows' answer to a program that runs
+/// on another graphics card than the one the screen hangs on (two-card laptops). The bare code said nothing to the reader (issue 7331).
+fn screen_is_on_the_other_card(why: &str) -> bool {
+    why.contains("0x887A0004")
+}
+
 fn backdrop_card(p: &Palette, s: &Settings) -> AnyElement {
     // On a Windows without materials (before Windows 11 22H2, issue 24) the windows are "Solid" whatever was chosen, and that is the
     // one choice shown: a list of four materials that all look the same would be a lie.
@@ -4246,7 +4311,11 @@ fn backdrop_card(p: &Palette, s: &Settings) -> AnyElement {
             notes.push(t!("Bu Windows sürümünde ya da ekran görüntüsü kenarlığı izni kapalıyken rustyfiles pencereleri ekran görüntülerinde, kayıtlarda ve ekran paylaşımında görünmez.").to_string());
         }
         if let Some(why) = crate::glass::failure() {
-            notes.push(t!("Cam başlatılamadı: {reason}. Akrilik kullanılıyor.").replace("{reason}", &why));
+            notes.push(if screen_is_on_the_other_card(&why) {
+                t!("HyperGlass ekranın canlı görüntüsünü alamadı, yerine Akrilik kullanılıyor. İki ekran kartlı dizüstülerde rustyfiles diğer kartta çalışınca böyle olur. Windows Ayarlar › Sistem › Ekran › Grafik bölümünde rustyfiles.exe dosyasını ekleyip “Güç tasarrufu” seçeneğini seçin, sonra oturumu kapatıp açın.").to_string()
+            } else {
+                t!("Cam başlatılamadı: {reason}. Akrilik kullanılıyor.").replace("{reason}", &why)
+            });
         }
     }
     shell(p)
@@ -4908,6 +4977,22 @@ fn selection_fade_card(p: &Palette, s: &Settings, cx: &mut App) -> AnyElement {
     )
 }
 
+/// Percent of the usual speed (`Settings::folder_animation_speed`, `Settings::dock_animation_speed`).
+pub(crate) fn animation_speed_choices() -> Vec<(u8, String)> {
+    vec![(35, t!("Çok yavaş").into()), (50, t!("Yavaş").into()), (75, t!("Biraz yavaş").into()), (100, t!("Normal").into()), (150, t!("Hızlı").into()), (200, t!("Çok hızlı").into())]
+}
+
+/// The speeds above, and `current` among them as a percentage when it is none of them: the file can hold any, and the list would show
+/// no name for it.
+fn animation_speed_choices_with(current: u8) -> Vec<(u8, String)> {
+    let mut all = animation_speed_choices();
+    if all.iter().all(|(speed, _)| *speed != current) {
+        all.push((current, crate::i18n::pct(f32::from(current))));
+        all.sort_by_key(|(speed, _)| *speed);
+    }
+    all
+}
+
 fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     let mut v: Vec<(AppearanceGroup, AnyElement)> = vec![
         // (four cards with a window in each look, design 4.7, M27: the list said the names only; Black is a released choice, F2)
@@ -4989,6 +5074,13 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             t!("Yer imleri çubuğu"),
             Some(t!("Adres çubuğunun altında, tarayıcılardaki gibi; tarayıcıların yer imi dosyalarını (HTML) içe ve dışa aktarır")),
             sw("bookmarks-bar", p, s.bookmarks_bar, |s, v| s.bookmarks_bar = v),
+        )),
+        (ag(AppearanceGroup::Toolbar), card(
+            p,
+            L::Bookmark,
+            t!("Aç / Kaydet pencerelerinde yer imleri çubuğu"),
+            Some(t!("Yer imleri çubuğu açıkken diğer programların Aç ve Kaydet pencerelerinde de görünür")),
+            sw("bookmarks-dialogs", p, s.bookmarks_bar_in_dialogs, |s, v| s.bookmarks_bar_in_dialogs = v),
         )),
         (ag(AppearanceGroup::Toolbar), card(
             p,
@@ -5086,6 +5178,13 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         (ag(AppearanceGroup::Window), card(
             p,
             L::Layers,
+            t!("Klasör geçişlerinin hızı"),
+            None,
+            dropdown("folder-animation-speed", p, s.folder_animation_speed, animation_speed_choices_with(s.folder_animation_speed), |s, v| s.folder_animation_speed = v),
+        )),
+        (ag(AppearanceGroup::Window), card(
+            p,
+            L::Layers,
             t!("Sekme değiştirirken de geçiş oynat"),
             Some(t!("Kapalıyken klasör geçişleri yalnızca klasör değiştirirken oynar, açık sekmeler arasında geçerken oynamaz.")),
             sw("folder-animations-on-tabs", p, s.folder_animations_on_tabs, |s, v| s.folder_animations_on_tabs = v),
@@ -5110,6 +5209,13 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             t!("Kompakt menüler"),
             Some(t!("Menüler Windows'un kendi menüsü boyutunda olur: daha sık satırlar ve 12 piksel yazı")),
             sw("compact-menus", p, s.compact_menus, |s, v| s.compact_menus = v),
+        )),
+        (ag(AppearanceGroup::Window), card(
+            p,
+            L::Menu,
+            t!("İmleç çıkınca alt menüleri kapat"),
+            Some(t!("İmleç menü ve alt menüden çıktığında açık alt menüleri kısa bir süre sonra kapatır")),
+            sw("menu-close-submenu-on-leave", p, s.menu_close_submenu_on_leave, |s, v| s.menu_close_submenu_on_leave = v),
         )),
         // (a part of the File Explorer look, on Window with it: design 1.2.4, M22)
         (ag(AppearanceGroup::Window), card(
@@ -5162,6 +5268,13 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             t!("Dar kenar çubuğu (yalnızca simgeler)"),
             Some(t!("Açıkken kenar çubuğu dar bir simge şeridine dönüşür ve üstüne gelince açılır. Kenarını sürükleyerek de değiştirebilirsiniz.")),
             sw("sidebar-rail", p, s.sidebar_rail, |s, v| s.sidebar_rail = v),
+        )),
+        (ag(AppearanceGroup::Sidebar), card(
+            p,
+            L::PanelLeftOpen,
+            t!("Dar kenar çubuğu üzerine gelince açılsın"),
+            Some(t!("Kapalıyken simge şeridi dar kalır ve üzerine gelinen simgenin adı gösterilir. Aç / Kaydet penceresinde de geçerlidir.")),
+            sw("sidebar-rail-hover", p, s.sidebar_rail_opens_on_hover, |s, v| s.sidebar_rail_opens_on_hover = v),
         )),
         (ag(AppearanceGroup::Files), card(
             p,
@@ -5595,6 +5708,13 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     )));
     v.push((ag(AppearanceGroup::Preview), card(
         p,
+        L::FileImage,
+        t!("Önizleme histogramı"),
+        Some(t!("Sağdaki bölmede önizleme piksellerinin RGB dağılımını gösterir")),
+        sw("preview-histogram", p, s.preview_histogram, |s, v| s.preview_histogram = v),
+    )));
+    v.push((ag(AppearanceGroup::Preview), card(
+        p,
         L::FolderOpen,
         t!("Önizlemede klasör içeriği"),
         Some(t!("Seçilen klasörün içindeki dosya ve klasörleri önizleme panelinde listeler")),
@@ -5852,7 +5972,7 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         move || {
             use crate::toolbar_layout::{Look, SEP};
             // (key, id, label, off unless asked for)
-            const BUTTONS: [(&str, &str, &str, bool); 40] = [
+            const BUTTONS: [(&str, &str, &str, bool); 41] = [
                 ("new", "tb-new", "Yeni", false),
                 ("newfolder", "tb-newfolder", "Yeni klasör", true),
                 ("cut", "tb-cut", "Kes", false),
@@ -5881,6 +6001,7 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 ("selectsame", "tb-selectsame", "Aynı türdekileri seç", true),
                 ("compress", "tb-compress", "Sıkıştır", true),
                 ("extract", "tb-extract", "Çıkar", true),
+                ("organize", "tb-organize", "Klasörü düzenle", true),
                 ("viewdetails", "tb-viewdetails", "Ayrıntılar görünümü", true),
                 ("viewlist", "tb-viewlist", "Liste görünümü", true),
                 ("viewcards", "tb-viewcards", "Kart görünümü", true),
@@ -6745,7 +6866,8 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 Kid::of(sub(
                     &pp,
                     t!("Videoların üzerinde kaydırarak gezin"),
-                    Some(t!("Izgarada işaretçiyi bir videonun kutucuğu üzerinde kaydırınca videoda ileri geri gidilir.")),
+                    // (issue 7180: the containers our own video reader opens, `video_thumb::handles`, and the codecs it does not decode)
+                    Some(t!("Izgarada işaretçiyi bir videonun kutucuğu üzerinde kaydırınca videoda ileri geri gidilir. MP4, M4V, MOV, 3GP, 3G2, MKV, WebM, TS, M2TS, MTS, AVI, MPG, MPEG, M2V, VOB ve MXF dosyalarında çalışır, WMV'de çalışmaz; Xvid ve DivX gibi eski kodlamalarda da resim gelmez.")),
                     switch("tile-flip", &pp, tile_flip, move |_, cx| settings::update(cx, |s| s.tile_flip = !tile_flip)),
                 )),
                 Kid::of(sub(
@@ -7077,6 +7199,13 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             ))]
         },
         cx,
+    ));
+    v.push(card(
+        p,
+        L::Disc3,
+        t!("Disk kalıplarını çift tıklayınca bağla"),
+        Some(t!("ISO gibi disk kalıplarına çift tıklandığında klasör gibi açmak yerine Windows'un sürücü olarak bağlamasına izin verir; Windows'ta Bağla komutu yoksa klasör gibi açılır")),
+        sw("mount-disk-images", p, s.mount_disk_images_on_open, |s, v| s.mount_disk_images_on_open = v),
     ));
     v.push(card(
         p,
@@ -7666,7 +7795,7 @@ fn shortcut_group(action: &str) -> Option<usize> {
         | "ToggleAllGroups" | "ToggleSingleClick" | "ToggleToolbar" => 2,
         a if a.starts_with("Sort") => 3,
         "ToggleDualPane" | "SwitchPane" | "ComparePanes" | "CompareContents" | "CompareSubfolders" | "SelectCompareDifferences"
-        | "SplitPaneSideBySide" | "SplitPaneStacked" | "CloseActivePane" | "ShowInOtherPane" | "CopyToOtherPane" | "MoveToOtherPane" => 4,
+        | "SplitPaneSideBySide" | "SplitPaneStacked" | "CloseActivePane" | "ShowInOtherPane" | "OpenSelectedInOtherPane" | "CopyToOtherPane" | "MoveToOtherPane" => 4,
         "SelectAll" | "InvertSelection" | "ToggleSelection" => 5,
         "NewFolder" | "NewTextFile" | "DownloadFromLink" | "CopyItems" | "CutItems" | "PasteItems" | "PasteIntoSelected" | "PasteShortcut"
         | "DeleteItems" | "DeletePermanently" | "RenameItem" | "DuplicateItems" | "Undo" | "CopyPath" | "CopyName" | "CopyNameWithoutExtension"
@@ -7681,6 +7810,16 @@ fn shortcut_group(action: &str) -> Option<usize> {
 mod input_tests {
     // (explicit names: a glob would bring in the toolkit's `test` attribute)
     use super::{CtrlWheel, SHORTCUT_GROUPS, Settings, shortcut_group};
+
+    /// A speed written in settings.toml by hand has a name in the list too, in its place by size; the others stay as they are.
+    #[test]
+    fn a_speed_written_by_hand_is_in_the_list() {
+        use super::{animation_speed_choices, animation_speed_choices_with};
+        assert_eq!(animation_speed_choices_with(50), animation_speed_choices());
+        let with = animation_speed_choices_with(60);
+        assert_eq!(with.iter().map(|c| c.0).collect::<Vec<_>>(), [35, 50, 60, 75, 100, 150, 200]);
+        assert_eq!(with[2].1, crate::i18n::pct(60.0));
+    }
 
     /// Every command of the palette is in a group of the shortcut grid (a new one fails here until it is put in one).
     #[test]
@@ -7805,9 +7944,19 @@ fn actions(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         card(
             p,
             L::Keyboard,
-            t!("Tab ile sekmeler, kenar çubuğu ve paneller arasında dolaş"),
-            Some(t!("Tab ve Shift+Tab sırayla sekme çubuğuna (Sol/Sağ sekme seçer, Enter getirir), kenar çubuğuna (klasör ağacı ya da yerler; oklar gezinir, Enter açar), sol ve sağ panele geçer. Odaklanan yer bir çerçeveyle gösterilir.")),
-            sw("tab-focus-cycle", p, s.tab_focus_cycle, |s, v| s.tab_focus_cycle = v),
+            t!("Tab ile gezinme"),
+            Some(t!("Tab ve Shift+Tab klavyeyi nereye götürür. Sekme çubuğunda Sol/Sağ sekme seçer, Enter getirir; kenar çubuğunda oklar gezinir, Enter açar. Diğer bölme seçiliyken Tab dosya listesinden doğrudan diğer bölmeye geçer; tek bölmede her zamanki gibi çalışır.")),
+            // One choice for one key: the two flags are never on together.
+            dropdown(
+                "tab-focus-cycle",
+                p,
+                if s.tab_focus_cycle { 1u8 } else if s.tab_switches_panes { 2 } else { 0 },
+                vec![(0u8, t!("Adres çubuğu, klasör ağacı ve liste").to_string()), (1, t!("Sekmeler, kenar çubuğu ve paneller").to_string()), (2, t!("Çift bölmede diğer bölme").to_string())],
+                |s, v| {
+                    s.tab_focus_cycle = v == 1;
+                    s.tab_switches_panes = v == 2;
+                },
+            ),
         ),
         // (from Clicking and selecting: a key, looked for among the keys)
         card(
@@ -10061,7 +10210,7 @@ fn pick_into(window: &mut Window, cx: &mut App, title: &str, target: PickTarget)
     let origin = window.window_handle();
     let title = title.to_string();
     let (tx, rx) = futures::channel::oneshot::channel::<Option<std::path::PathBuf>>();
-    let images = [(t!("Resimler"), "*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.gif")];
+    let images = [(t!("Resimler"), crate::background_picture::FILTER)];
     let exe = [(t!("Programlar"), "*.exe;*.cmd;*.bat")];
     let toml = [(t!("Ayar dosyası"), "*.toml")];
     // (an import takes both kinds; an export offers the one with the themes when there are themes: issue 4434)
@@ -10112,8 +10261,19 @@ fn pick_into(window: &mut Window, cx: &mut App, title: &str, target: PickTarget)
         } else {
             None
         };
+        // (a JPEG XL picture needs Windows' codec: without it the picture there was stays and the reason is said, issue 6868)
+        if kind == 0 {
+            let chosen = path.clone();
+            if let Err(e) = cx.background_spawn(async move { crate::background_picture::check(&chosen) }).await {
+                let _ = cx.update(|cx| notice_on(origin, t!("Arka plan resmi"), crate::background_picture::why(e).into(), cx));
+                return;
+            }
+        }
         let _ = cx.update(|cx| match kind {
-            0 => settings::update(cx, |s| s.background_image = Some(path)),
+            0 => {
+                crate::background_picture::forget(&path, cx);
+                settings::update(cx, |s| s.background_image = Some(path))
+            }
             1 => settings::update(cx, |s| s.ide_path = path.display().to_string()),
             4 => settings::update(cx, |s| s.choose_terminal(path.display().to_string())),
             5 => settings::update(cx, |s| s.text_editor_path = path.display().to_string()),
@@ -11534,6 +11694,14 @@ mod placement_tests {
 
 #[cfg(test)]
 mod bug_report_tests {
+    /// Issue 7331: the reason as the engine words it, from Windows' own error text.
+    #[test]
+    fn a_two_card_laptop_is_told_apart_from_other_glass_failures() {
+        let why = "screen capture stayed unavailable for 10 s: Desktop Duplication is not available: (0x887A0004)";
+        assert!(super::screen_is_on_the_other_card(why));
+        assert!(!super::screen_is_on_the_other_card("cannot create the D3D11 device: (0x887A0005)"));
+    }
+
     #[test]
     fn the_bug_form_comes_with_the_version_and_the_setup_filled_in() {
         let setup = super::setup_line(true, 26300, "x86_64", 150, "shell mode", "Glass", "tr");
