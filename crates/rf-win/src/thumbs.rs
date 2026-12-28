@@ -618,6 +618,19 @@ fn shell_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<SourcedImag
     let get_thumb = || {
         if network && !folder { unkept_thumbnail(&factory, thumb_px) } else { unsafe { factory.GetImage(thumb_sz, SIIGBF(SIIGBF_THUMBNAILONLY.0 | SIIGBF_RESIZETOFIT.0 | SIIGBF_BIGGERSIZEOK.0)) } }
     };
+
+    // Sync providers can return one cached thumbnail for different files of the same type.
+    // Force extraction for local files so each shell item gets its own preview.
+    if !network
+        && !folder
+        && matches!(kind, Kind::Thumbnail | Kind::ThumbnailOnly)
+        && crate::syncroots::thumbnail_provider(path).is_some()
+        && on_this_pc(path)
+        && let Some(b) = fresh_sync_root_thumbnail(&factory, thumb_px)
+    {
+        return Ok((b, Some(PictureSource::Thumbnail)));
+    }
+
     let (hbmp, icon) = match kind {
         Kind::Icon => (get_icon()?, true),
         Kind::Thumbnail => match get_thumb() {
@@ -670,6 +683,31 @@ fn shell_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<SourcedImag
         return r.map(|b| (crate::look::decode::tiff_upright(path, b), shell_source(icon)));
     }
     r.map(|b| (b, shell_source(icon)))
+}
+
+/// Whether a synced file's data is on this PC: a picture forced out of one that is only online could download it.
+fn on_this_pc(path: &Path) -> bool {
+    use rf_core::entry::attrs;
+    use std::os::windows::fs::MetadataExt;
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_attributes() & (attrs::OFFLINE | attrs::RECALL_ON_OPEN | attrs::RECALL_ON_DATA_ACCESS) == 0)
+}
+
+/// A synced file's thumbnail extracted by its registered provider, ignoring Windows' shared thumbnail cache.
+fn fresh_sync_root_thumbnail(factory: &IShellItemImageFactory, size: u32) -> Option<Bgra> {
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+    use windows::Win32::UI::Shell::{IShellItem, IThumbnailCache, LocalThumbnailCache, WTS_FORCEEXTRACTION};
+    use windows::core::Interface;
+
+    let item: IShellItem = factory.cast().ok()?;
+    let mut shared = None;
+    // SAFETY: COM is initialized on this worker thread; shared stays alive until its bitmap has been read.
+    unsafe {
+        let cache: IThumbnailCache = CoCreateInstance(&LocalThumbnailCache, None, CLSCTX_INPROC_SERVER).ok()?;
+        cache.GetThumbnail(&item, size, WTS_FORCEEXTRACTION, Some(&mut shared), None, None).ok()?;
+    }
+    let shared = shared?;
+    // SAFETY: the bitmap belongs to shared, which remains alive through the read; it must not be deleted here.
+    hbitmap_to_bgra(unsafe { shared.GetSharedBitmap() }.ok()?, false).ok()
 }
 
 fn shell_source(icon: bool) -> Option<PictureSource> {
