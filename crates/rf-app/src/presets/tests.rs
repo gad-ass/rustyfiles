@@ -704,6 +704,8 @@ fn the_text_stays_as_large_as_it_is_when_its_size_is_left_out() {
         let r = seen(&file, &s, &look, &a);
         let back = save_before("Before".into(), Vec::new(), &s, &look, &a).unwrap();
         put(&prepare(&r, &all(false), &a).unwrap(), &mut with, &mut with_look).unwrap();
+        // (looked at again: the preset's theme is here now, and is not put beside itself a second time)
+        let r = seen(&file, &s, &look, &a);
         put(&prepare(&r, &left_out(125), &a).unwrap(), &mut s, &mut look).unwrap();
         assert_eq!((crate::settings::text_size(&s, theme_size(&s, &a)), s.sidebar_text_percent), (125, 110), "{key}");
         // all the rest is the preset's
