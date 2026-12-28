@@ -13,6 +13,7 @@ mod ply;
 mod cloud;
 mod splat;
 mod volume;
+mod blend;
 pub(crate) mod measure;
 #[cfg(test)]
 mod tests;
@@ -48,6 +49,23 @@ fn thumbnail(data: &[u8]) -> Option<Bgra> {
     None
 }
 
+/// The picture that Blender saves at the beginning of a file.
+fn saved(path: &Path) -> anyhow::Result<Bgra> {
+    use std::io::{BufRead, BufReader};
+    let mut input = BufReader::with_capacity(ply::HEAD,std::fs::File::open(path)?);
+    let head = input.fill_buf()?;
+    let mut stream: Box<dyn Read> = if head.starts_with(&[0x28,0xb5,0x2f,0xfd]) {
+        let mut decoder = zstd::stream::read::Decoder::with_buffer(input)?;
+        decoder.window_log_max(26)?;
+        Box::new(decoder)
+    } else if head.starts_with(&[0x1f,0x8b]) {
+        Box::new(flate2::read::GzDecoder::new(input))
+    } else { Box::new(input) };
+    let mut bytes = Vec::new();
+    stream.by_ref().take(18<<20).read_to_end(&mut bytes)?;
+    thumbnail(&bytes).ok_or_else(|| anyhow::anyhow!("TEST"))
+}
+
 /// The most bytes read from a model.
 const FILE: u64 = 512 << 20;
 
@@ -61,7 +79,7 @@ fn read_all(mut from: impl Read, size: u64, most: u64, closed: &AtomicBool) -> a
     }
 }
 
-enum Asset { Geometry(Mesh), Cloud(Cloud), Splats(Splats), Picture(Bgra), Volume(Sparse) }
+enum Asset { Geometry(Mesh), Cloud(Cloud), Splats(Splats), Scene(blend::Scene), Volume(Sparse) }
 
 /// What an OpenVDB file shows, what the window says about it, and whether a better picture is still to come.
 struct Sparse { thing: Option<Thing>, status: String, quick: bool }
@@ -105,22 +123,10 @@ fn read(path: &Path, ext: &str, closed: Arc<AtomicBool>, quality: &Quality) -> a
     use std::io::{BufRead, BufReader};
     // (of any size: it is read piece by piece)
     if ext == "vdb" { return Ok(Asset::Volume(sparse(path,quality,true,&closed)?)); }
+    if ext == "blend" { return Ok(Asset::Scene(blend::open(path,&closed,quality.triangles)?)); }
     let file = std::fs::File::open(path)?;
     let size = file.metadata()?.len();
     let mut input = BufReader::with_capacity(ply::HEAD,file);
-    let mut bytes = Vec::new();
-    if ext == "blend" {
-        let head = input.fill_buf()?;
-        let mut stream: Box<dyn Read> = if head.starts_with(&[0x28,0xb5,0x2f,0xfd]) {
-            let mut decoder = zstd::stream::read::Decoder::with_buffer(input)?;
-            decoder.window_log_max(26)?;
-            Box::new(decoder)
-        } else if head.starts_with(&[0x1f,0x8b]) {
-            Box::new(flate2::read::GzDecoder::new(input))
-        } else { Box::new(input) };
-        stream.by_ref().take(18<<20).read_to_end(&mut bytes)?;
-        return thumbnail(&bytes).map(Asset::Picture).ok_or_else(|| anyhow::anyhow!("TEST"));
-    }
     // (of any size: only a part of a very large one is kept)
     if is_splat(ext, input.fill_buf()?) { return Ok(Asset::Splats(Splats::open(path,ext,&closed)?)); }
     if is_cloud(ext, input.fill_buf()?) { return Ok(Asset::Cloud(Cloud::open(path,ext,&closed,None)?)); }
@@ -150,6 +156,7 @@ impl Viewer for ModelViewer {
             let closed = Arc::new(AtomicBool::new(false));
             let stop = closed.clone();
             let work = cx.background_spawn({ let (path, ext) = (path.clone(), ext.clone()); async move { read(&path,&ext,stop,&quality) } });
+            if ext == "blend" { Model::first_picture(path.clone(), cx); }
             let stop = closed.clone();
             cx.spawn(async move |this: WeakEntity<Model>, cx| {
                 let result = work.await;
@@ -192,13 +199,29 @@ impl Viewer for ModelViewer {
                                 v.finish(work, cx);
                             }
                         }
-                        Ok(Asset::Picture(pic)) => {
-                            crate::look::trace::mark("blend thumbnail");
-                            v.status = t!("Kaydedilmiş önizleme").into();
-                            v.image = render_image_owned(pic);
+                        Ok(Asset::Scene(blend::Scene { mesh, left_out, broken, missing })) => {
+                            v.status = format!("{} {}", mesh.triangles.len(), t!("üçgen"));
+                            if !missing.is_empty() {
+                                let list: Vec<&str> = missing.into_iter().map(name_of).collect();
+                                v.missing = Some(t!("Gösterilmeyen: {list}").replace("{list}",&list.join(", ")).into());
+                            }
+                            if !left_out.is_empty() {
+                                let more = if left_out.len() > 3 { ", …" } else { "" };
+                                v.status += " • ";
+                                v.status += &t!("Değiştiricilerden önce: {list}").replace("{list}",&(left_out[..left_out.len().min(3)].join(", ")+more));
+                            }
+                            if broken { v.status += " • "; v.status += t!("Dosyanın bir kısmı okunamadı"); }
+                            let mesh = Arc::new(mesh);
+                            v.thing = Some(Thing::Mesh(mesh.clone()));
+                            v.draw(cx);
+                            let work = cx.background_spawn(async move { mesh.finish(&quality).then_some(Thing::Mesh(mesh)) });
+                            v.finish(work, cx);
                         }
-                        Err(e) if e.is::<TooLarge>() => v.status = t!("Model önizleme için çok büyük").into(),
-                        Err(_) => v.status = t!("Okunabilir bir ağ veya önizleme bulunamadı").into(),
+                        // (a saved picture stays, or is still to come, and the window says why there is no more)
+                        Err(e) => {
+                            v.failed = Some(e.is::<TooLarge>());
+                            v.say_why();
+                        }
                     }
                     cx.notify();
                 });
@@ -206,7 +229,7 @@ impl Viewer for ModelViewer {
             let ends = closed.clone();
             cx.on_release(move |v: &mut Model, cx| {
                 closed.store(true,Relaxed);
-                if let Some(image) = v.image.take() { cx.drop_image(image,None); }
+                for image in [v.image.take(), v.saved.take()].into_iter().flatten() { cx.drop_image(image,None); }
             }).detach();
             Model { status: t!("Yükleniyor…").into(), part: 1., quality, closed: ends, ..Default::default() }
         }));
@@ -222,6 +245,9 @@ impl Viewer for ModelViewer {
 
 /// What a picture may take while the model turns, in seconds: 60 a second.
 const FRAME: f32 = 0.016;
+/// Most models are there before this, and the picture that the file has of itself would only flash. Once it is shown, it stays as long
+/// again, for the same reason.
+const SOON: Duration = Duration::from_millis(300);
 /// The model stands still: time for the full picture.
 const STILL: Duration = Duration::from_millis(100);
 
@@ -235,6 +261,25 @@ fn points(cloud: &Cloud) -> String {
     t!("{all} noktanın {shown} tanesi gösteriliyor").replace("{all}",&cloud.all.to_string()).replace("{shown}",&cloud.shown.to_string())
 }
 
+/// What a scene shows and the preview does not.
+fn name_of(kind: blend::More) -> &'static str {
+    use blend::More::*;
+    match kind {
+        Nodes => "Geometry Nodes",
+        Particles => t!("parçacıklar"),
+        Hair => t!("saç"),
+        Curves => t!("eğriler"),
+        Surfaces => t!("eğri yüzeyler"),
+        Text => t!("metinler"),
+        Metaballs => t!("metaball nesneleri"),
+        Pencil => "Grease Pencil",
+        Points => t!("nokta bulutları"),
+        Volumes => t!("hacimler"),
+        Copies => t!("tekrarlanan nesneler"),
+        Elsewhere => t!("başka dosyalardaki nesneler"),
+    }
+}
+
 /// So many points are drawn at first while a cloud turns; then as many as there is time for.
 const POINTS: f32 = 1_500_000.;
 
@@ -243,6 +288,8 @@ struct Model {
     status: String,
     thing: Option<Thing>,
     camera: Camera,
+    /// What the scene shows and the preview does not, for whoever asks.
+    missing: Option<SharedString>,
     drag: Option<Point<Pixels>>,
     busy: bool,
     /// In the screen's pixels, known once the window is laid out.
@@ -258,9 +305,50 @@ struct Model {
     /// Its pictures came after the last drawing began.
     changed: bool,
     image: Option<Arc<RenderImage>>,
+    /// The picture that the file has of itself, shown until there is one of the model.
+    saved: Option<Arc<RenderImage>>,
+    /// It is time to show that one.
+    waited: bool,
+    /// It has only just come, so the model waits.
+    held: bool,
+    /// No model will come; true if it is too large.
+    failed: Option<bool>,
 }
 
 impl Model {
+    /// The picture that a file has of itself is there long before a large model is read.
+    fn first_picture(path: std::path::PathBuf, cx: &mut Context<Self>) {
+        let work = cx.background_spawn(async move { saved(&path).ok().and_then(render_image_owned) });
+        let wait = cx.background_executor().timer(SOON);
+        cx.spawn(async move |this, cx| {
+            let Some(picture) = work.await else { return };
+            let ready = this.update(cx, |v, cx| {
+                v.saved = Some(picture);
+                v.say_why();
+                cx.notify();
+            });
+            if ready.is_err() { return; }
+            wait.await;
+            let _ = this.update(cx, |v, cx| {
+                v.waited = true;
+                v.held = v.image.is_none();
+                if v.thing.is_none() && v.failed.is_none() { v.status = t!("Kaydedilmiş önizleme, model okunuyor…").into(); }
+                cx.notify();
+            });
+            cx.background_executor().timer(SOON).await;
+            let _ = this.update(cx, |v, cx| { v.held = false; cx.notify(); });
+        }).detach();
+    }
+
+    fn say_why(&mut self) {
+        self.status = match self.failed {
+            None => return,
+            Some(true) => t!("Model önizleme için çok büyük"),
+            Some(false) if self.saved.is_some() => t!("Kaydedilmiş önizleme"),
+            Some(false) => t!("Okunabilir bir ağ veya önizleme bulunamadı"),
+        }.into();
+    }
+
     fn draw(&mut self, cx: &mut Context<Self>) {
         // (the size comes with the first layout, and with it the first picture)
         if self.busy || self.size == (0,0) { return; }
@@ -377,10 +465,14 @@ impl Render for Model {
             let size = ((w*k) as usize, (h*k) as usize);
             let _ = me.update(cx, |v, cx| if size.0 > 0 && size.1 > 0 && v.size != size { v.size = size; v.draw(cx); });
         }, |_, _, _, _| {}).absolute().size_full());
-        if let Some(image) = &self.image {
+        let saved = self.saved.as_ref().filter(|_| self.waited || self.failed.is_some());
+        if let Some(image) = saved.filter(|_| self.held).or(self.image.as_ref()).or(saved) {
             scene = scene.child(img(image.clone()).size_full().object_fit(ObjectFit::Contain));
         } else if self.thing.is_none() { scene = scene.child(self.status.clone()); }
         let mut bar = h_flex().w_full().px_4().py_2().gap_3().bg(rgb(0x202833)).text_xs().child(self.status.clone());
+        if let Some(missing) = self.missing.clone() {
+            bar = bar.child(div().id("missing").child(t!("Sahnenin bir kısmı gösterilmiyor")).tooltip(move |_, cx| rf_ui::tooltip::text(missing.clone(), cx)));
+        }
         if self.incomplete { bar = bar.child(t!("Çok yoğun: modelin bir kısmı çizilmedi")); }
         if let Some(thing) = &self.thing {
             let mesh = matches!(thing,Thing::Mesh(_));

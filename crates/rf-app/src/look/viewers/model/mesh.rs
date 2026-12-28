@@ -189,7 +189,7 @@ impl Mesh {
     }
 
     /// Brought to the size of 1 around what is looked at.
-    fn framed(mut self) -> Result<Self> {
+    pub(super) fn framed(mut self) -> Result<Self> {
         let mesh = &mut self;
         // a broken corner costs its triangle, not the whole model
         for t in &mut mesh.triangles { if !t.iter().flatten().all(|v| v.abs() < 1e25) { *t = [[f32::NAN; 3]; 3]; } }

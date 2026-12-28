@@ -39,7 +39,7 @@ fn plain(uri: &str) -> String {
 
 /// A file that the model names: in the model's own folder or in a folder inside it (`data/chair.bin`). None for everything else, as a
 /// model from somebody else must not open files in other places, or ask another computer for them.
-fn inside(model: &Path, name: &str) -> Option<PathBuf> {
+pub(super) fn inside(model: &Path, name: &str) -> Option<PathBuf> {
     // (for Windows `\` is a slash too, and `:` stands after a drive or before a hidden part of a file)
     if name.contains(['\\', ':', '\0']) { return None; }
     let mut at = model.parent()?.to_path_buf();
