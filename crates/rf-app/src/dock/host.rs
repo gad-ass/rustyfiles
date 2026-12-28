@@ -143,6 +143,8 @@ pub struct Prefs {
     pub start_main_only: bool,
     /// The dock hides at the bottom edge until the pointer reaches it.
     pub autohide: bool,
+    /// ... and its band stays reserved meanwhile (`Settings::dock_autohide_keep_room`).
+    pub keep_room: bool,
     /// The islands on a solid fill, without glass.
     pub opaque: bool,
     /// The One bar's task buttons with window titles (`thin::titles_wanted`): the middle islands lay their items out again.
@@ -217,6 +219,7 @@ impl Prefs {
             search: s.dock_search,
             start_main_only: s.dock_start_main_only,
             autohide: s.dock_autohide && !s.desktop_only,
+            keep_room: s.dock_autohide_keep_room,
             opaque: s.dock_opaque || s.dock_performance,
             window_titles: super::thin::titles_wanted(s),
             opacity: s.dock_opacity.map(|v| v.min(100)),
@@ -244,9 +247,9 @@ impl Prefs {
         self.opaque || self.theme_solid
     }
 
-    /// Whether the dock keeps windows from going under it: never while it hides itself (it comes up over them).
+    /// Whether the dock keeps windows from going under it: never while it hides itself (it comes up over them), unless its room is to be kept.
     pub fn reserves(&self) -> bool {
-        self.reserve && !self.autohide && !self.desktop_only
+        self.reserve && (!self.autohide || self.keep_room) && !self.desktop_only
     }
 
     /// The side of an island (as `DockEdge::inward_margin` counts them) on which its own fill starts one pixel further in. A solid
@@ -335,7 +338,7 @@ pub struct Changes {
 pub fn changes(old: &Prefs, new: &Prefs) -> Changes {
     Changes {
         desktop_only: old.desktop_only != new.desktop_only,
-        reserve: old.reserve != new.reserve || old.position != new.position || old.edge_gap != new.edge_gap,
+        reserve: old.reserve != new.reserve || old.keep_room != new.keep_room || old.position != new.position || old.edge_gap != new.edge_gap,
         city: old.city != new.city || old.location != new.location,
         weather_unit: old.fahrenheit != new.fahrenheit,
         size: old.size != new.size || old.position != new.position || old.other_same != new.other_same || old.other_size != new.other_size,
@@ -3609,8 +3612,8 @@ fn apply_reloaded(fresh: Option<Settings>, stamp: Option<SystemTime>, cx: &mut A
     super::cal_feed::sync(&cx.global::<Settings>().dock_calendar_url);
     // (the previews' size is read when one opens)
     rf_win::dock::preview::set_size(cx.global::<Settings>().dock_preview_size.max(1) as f32 / 100.0);
-    // (the hover preview's close delay reaches the running machine immediately, issue 6202)
-    super::hover_preview::sync_grace(cx);
+    // (preview timing changes reach the running dock immediately)
+    super::hover_preview::sync_delays(cx);
     let Some(host) = host_mut(cx) else { return };
     host.settings_stamp = stamp;
     let ch = changes(&host.prefs, &new);
@@ -4669,7 +4672,7 @@ mod tests {
     }
 
     fn prefs(reserve: bool, city: &str) -> Prefs {
-        Prefs { desktop_only: false, reserve, maximized_backdrop: Default::default(), backdrop_always: false, hide_maximized: false, position: rf_win::dock::layout::DockEdge::Bottom, city: city.into(), location: false, fahrenheit: false, size: Default::default(), all_monitors: true, apps_where: crate::settings::DockAppsWhere::All, pins_left: false, apps_left: false, left_centre: None, side_tall: false, side_same: true, side_size: 100, other_same: true, other_size: 100, status: Default::default(), search: Default::default(), start_main_only: false, autohide: false, opaque: false, window_titles: false, opacity: None, app_theme: false, theme_solid: false, popup_no_glass: false, radius: 24, edge_gap: 4, icon_gap: 10, magnify: crate::settings::DockMagnify::Full, text_color: None, active_accent: false, weather_colors: false, font: None, pins_main_only: false, app_icon: None, all_desktops: false, unified: false, merge_left: false }
+        Prefs { desktop_only: false, reserve, maximized_backdrop: Default::default(), backdrop_always: false, hide_maximized: false, position: rf_win::dock::layout::DockEdge::Bottom, city: city.into(), location: false, fahrenheit: false, size: Default::default(), all_monitors: true, apps_where: crate::settings::DockAppsWhere::All, pins_left: false, apps_left: false, left_centre: None, side_tall: false, side_same: true, side_size: 100, other_same: true, other_size: 100, status: Default::default(), search: Default::default(), start_main_only: false, autohide: false, keep_room: false, opaque: false, window_titles: false, opacity: None, app_theme: false, theme_solid: false, popup_no_glass: false, radius: 24, edge_gap: 4, icon_gap: 10, magnify: crate::settings::DockMagnify::Full, text_color: None, active_accent: false, weather_colors: false, font: None, pins_main_only: false, app_icon: None, all_desktops: false, unified: false, merge_left: false }
     }
 
     fn monitor(rect: Rect, work: Rect) -> rf_win::dock::MonitorInfo {
@@ -4815,6 +4818,13 @@ mod tests {
         assert!(p.reserves());
         p.autohide = true;
         assert!(!p.reserves());
+        // unless its room is kept: the band stays, and turning the switch tells the bands again
+        let hidden = p.clone();
+        p.keep_room = true;
+        assert!(p.reserves());
+        assert!(changes(&hidden, &p).reserve);
+        p.reserve = false;
+        assert!(!p.reserves(), "windows may go under the dock: there is no room to keep");
     }
 
     #[test]

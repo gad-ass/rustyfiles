@@ -28,7 +28,7 @@
 use std::collections::HashMap;
 
 /// Formats of renders and film scans only: no camera, desktop scanner or screenshot program writes them, whatever the file is called.
-const FILM_FORMATS: &[&str] = &["exr", "dpx", "cin", "hdr", "tga"];
+pub const FILM_FORMATS: &[&str] = &["exr", "dpx", "cin", "hdr", "tga"];
 
 /// Formats renders and exports are written in too, frame by frame.
 const FORMATS: &[&str] = &["png", "tif", "tiff", "bmp", "jpg", "jpeg", "webp", "qoi"];

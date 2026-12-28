@@ -431,6 +431,11 @@ impl Ops {
 
     /// Stops operation `id`. Gives back the reply of the question it was waiting on, if any
     /// (answered "cancel" here), so the dialog showing it can be taken away.
+    /// Whether the question of `id` is asked in the dialog right now.
+    pub(crate) fn asked_in_dialog(&self, id: u64, cx: &App) -> bool {
+        self.ops.iter().find(|o| o.id == id).and_then(|o| o.question.as_ref()).is_some_and(|q| crate::conflict_dialog::shows(&q.reply, cx))
+    }
+
     fn cancelled(&mut self, id: u64) -> Option<std::rc::Rc<std::cell::RefCell<Option<crate::conflict_dialog::Reply>>>> {
         let op = self.ops.iter_mut().find(|o| o.id == id)?;
         op.cancel.store(true, Ordering::Relaxed);
@@ -1392,6 +1397,9 @@ fn transfer_now(
     let pinned = if kind == Transfer::Move { crate::places::pins_to_move(cx, &sources) } else { Vec::new() };
     let pin_moves = Arc::new(std::sync::Mutex::new(Vec::<(std::path::PathBuf, std::path::PathBuf)>::new()));
     let pins_went = pin_moves.clone();
+    // whether Home's recent list got something from this transfer: an open Home shows it when it is done
+    let recent_noted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let noted_recent = recent_noted.clone();
     let on_done: OnDone = Box::new(move |_, cx: &mut App| {
         crate::tags::follow(cx, &std::mem::take(&mut *tag_moves.lock().unwrap()));
         crate::places::pins_follow_batch(cx, &std::mem::take(&mut *pin_moves.lock().unwrap()));
@@ -1399,6 +1407,9 @@ fn transfer_now(
             f(std::mem::take(&mut *arrived.lock().unwrap()), cx);
         }
         reread(cx);
+        if recent_noted.load(Ordering::Relaxed) {
+            crate::workspace::read_recent_again(cx);
+        }
         // (the lists drop their "still arriving" marks: see `arriving_names_in`)
         cx.refresh_windows();
     });
@@ -1458,10 +1469,12 @@ fn transfer_now(
         // what came onto this PC from elsewhere (another drive, a phone, a share) is noted for Home's recent list (issue 421)
         if comes_from_elsewhere(&sources, &top) {
             crate::places::note_arrivals(&tops);
+            noted_recent.store(!tops.is_empty(), Ordering::Relaxed);
         } else if !recent.is_empty() {
             // a download put away in another folder of the same drive left the list, which looks for downloads in Downloads only
             let paths: Vec<std::path::PathBuf> = recent.iter().map(|(p, _)| p.clone()).collect();
             crate::places::follow_moves(&recent, &rf_core::tags::moved_to(&paths, &pairs));
+            noted_recent.store(!pairs.is_empty(), Ordering::Relaxed);
         }
         *landed.lock().unwrap() = tops;
         if record && !pairs.is_empty() {
@@ -1757,6 +1770,12 @@ fn render_names(op: &OpState, p: &Palette) -> AnyElement {
 /// A copy or move cut off by a crash or a shutdown: asked about once the main window is up
 /// (Resume / Discard / Later), one job at a time.
 pub fn offer_resume(cx: &mut App) {
+    offer_resume_but(Vec::new(), cx);
+}
+
+/// [`offer_resume`] without the jobs already carried on since the program started: one whose source is away keeps its journal, and
+/// "Devam et" would bring the same question back at once, for as long as the source is away. It is asked about at the next start.
+fn offer_resume_but(tried: Vec<std::path::PathBuf>, cx: &mut App) {
     let found = cx.background_spawn(async {
         // let the window settle first; the scan itself is a directory listing
         std::thread::sleep(std::time::Duration::from_millis(700));
@@ -1764,16 +1783,16 @@ pub fn offer_resume(cx: &mut App) {
     });
     cx.spawn(async move |cx| {
         let list = found.await;
-        let Some(job) = list.into_iter().next() else { return };
+        let Some(job) = list.into_iter().find(|j| !tried.contains(&j.journal)) else { return };
         cx.update(|cx| {
             let Some(w) = cx.active_window().or_else(|| cx.windows().first().copied()) else { return };
-            let _ = w.update(cx, |_, window, cx| ask_resume(job, window, cx));
+            let _ = w.update(cx, |_, window, cx| ask_resume(job, tried, window, cx));
         });
     })
     .detach();
 }
 
-fn ask_resume(job: rf_win::fastcopy::Interrupted, window: &mut gpui::Window, cx: &mut App) {
+fn ask_resume(job: rf_win::fastcopy::Interrupted, tried: Vec<std::path::PathBuf>, window: &mut gpui::Window, cx: &mut App) {
     use crate::prompt::{Button, Kind};
     let title = match job.kind {
         Transfer::Copy => t!("Yarıda kalan bir kopyalama var"),
@@ -1788,6 +1807,8 @@ fn ask_resume(job: rf_win::fastcopy::Interrupted, window: &mut gpui::Window, cx:
         t!("Kaldığı yerden devam edilsin mi? Tamamlanan dosyalar kaynaklarıyla yeniden karşılaştırılır, yarım kalanlar baştan kopyalanır.")
     );
     let (j1, j2) = (job.clone(), job.clone());
+    let (mut t1, t2) = (tried.clone(), tried);
+    t1.push(job.journal.clone());
     crate::prompt::show(
         title,
         Some(msg),
@@ -1795,13 +1816,13 @@ fn ask_resume(job: rf_win::fastcopy::Interrupted, window: &mut gpui::Window, cx:
         vec![
             Button::new(t!("Devam et"), Kind::Primary, move |_, _, cx| {
                 resume_job(cx, j1.clone());
-                offer_resume(cx);
+                offer_resume_but(t1.clone(), cx);
                 Ok(())
             }),
             Button::new(t!("Vazgeç"), Kind::Normal, move |_, _, cx| {
                 // what was copied stays where it is
                 rf_win::fastcopy::discard(&j2.journal);
-                offer_resume(cx);
+                offer_resume_but(t2.clone(), cx);
                 Ok(())
             }),
             Button::new(t!("Sonra"), Kind::Normal, |_, _, _| Ok(())),
@@ -1811,7 +1832,8 @@ fn ask_resume(job: rf_win::fastcopy::Interrupted, window: &mut gpui::Window, cx:
     );
 }
 
-/// Carries a cut-off job on in the Status Center, with its original plan.
+/// Carries a cut-off job on in the Status Center, with its original plan. When its source is away the job is kept, and its row gets
+/// "Yeniden dene" for when the drive is connected again.
 pub fn resume_job(cx: &mut App, job: rf_win::fastcopy::Interrupted) {
     let verb = match job.kind {
         Transfer::Copy => t!("Kopyalanıyor"),
@@ -1820,12 +1842,25 @@ pub fn resume_job(cx: &mut App, job: rf_win::fastcopy::Interrupted) {
     let title = format!("{verb}: {} → {}", named(&job.sources), short(&job.dest));
     let limit = u64::from(cx.global::<crate::settings::Settings>().copy_speed_limit) << 20;
     let (reread, noted) = reread_after();
-    let on_done: OnDone = Box::new(move |_, cx: &mut App| reread(cx));
-    start_with(cx, title, move |t| {
+    let away = Arc::new(AtomicBool::new(false));
+    let row = std::rc::Rc::new(std::cell::Cell::new(0));
+    let (again, was_away, id) = (job.clone(), away.clone(), row.clone());
+    let on_done: OnDone = Box::new(move |_, cx: &mut App| {
+        reread(cx);
+        if was_away.load(Ordering::Relaxed) {
+            let id = id.get();
+            let run: std::rc::Rc<dyn Fn(&mut App)> = std::rc::Rc::new(move |cx: &mut App| {
+                remove(cx, id);
+                resume_job(cx, again.clone());
+            });
+            set_result(cx, id, None, Some((t!("Yeniden dene").to_string(), run)));
+        }
+    });
+    row.set(start_with_id(cx, title, move |t| {
         noted.note(job.kind, &job.sources, &job.dest);
         t.limit.store(limit, Ordering::Relaxed);
-        rf_win::fastcopy::resume(&job.journal, t)
-    }, Some(on_done));
+        rf_win::fastcopy::resume(&job.journal, t).inspect_err(|e| away.store(e.is::<rf_win::fastcopy::SourceAway>(), Ordering::Relaxed))
+    }, Some(on_done)));
 }
 
 pub fn archive_progress_pub(t: &Tracker) -> impl FnMut(rf_archive::Progress) + '_ {
@@ -2343,7 +2378,6 @@ pub fn compress_opts(cx: &mut App, sources: Vec<std::path::PathBuf>, dest: std::
     let (reread, noted) = reread_after();
     start_with(cx, title, move |t| {
         noted.note_made(&dest.parent().map(|p| vec![p.to_path_buf()]).unwrap_or_default());
-        sources.iter().chain([&dest]).try_for_each(|p| fileops::refuse_look_alike(p))?;
         let cancel = t.cancel.clone();
         let mut prog = archive_progress(&t);
         match rf_archive::compress_with(&sources, &dest, format, level, &opts, &mut prog, &|| cancel.load(Ordering::Relaxed)) {
@@ -2391,12 +2425,49 @@ pub fn compress_level(cx: &mut App, sources: Vec<std::path::PathBuf>, dest: std:
     }, Some(Box::new(move |_, cx: &mut App| reread(cx))));
 }
 
-/// Pictures written in another format next to their originals (the converter). Nothing is replaced: a name that is taken gets a
-/// number. The files run a few at a time; one that cannot be read is named when the work ends, and the others are still made.
+/// The pictures right in `folders` that are to be converted to `format` (issue 1151), by name. Not those in folders below, not hidden
+/// ones, and not those already in that format: they would only be the same pictures again.
+fn pictures_in(folders: &[std::path::PathBuf], format: rf_convert::PictureFormat) -> std::io::Result<Vec<std::path::PathBuf>> {
+    let mut found = Vec::new();
+    for folder in folders {
+        let from = found.len();
+        for entry in std::fs::read_dir(folder)? {
+            let entry = entry?;
+            let path = entry.path();
+            let ext = rf_convert::ext_of(&path);
+            if rf_convert::is_picture(&ext) && rf_convert::PictureFormat::of_ext(&ext) != Some(format) && !is_hidden(&entry) && path.is_file() {
+                found.push(path);
+            }
+        }
+        found[from..].sort();
+    }
+    Ok(found)
+}
+
+/// Whether the system hides this entry: a name with a dot in front on Linux and the Mac (where Windows' "._" companions of
+/// pictures are such names too), the attribute on Windows.
+fn is_hidden(entry: &std::fs::DirEntry) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        entry.metadata().is_ok_and(|m| m.file_attributes() & rf_core::attrs::HIDDEN != 0)
+    }
+    #[cfg(not(windows))]
+    entry.file_name().to_string_lossy().starts_with('.')
+}
+
+/// Pictures written in another format next to their originals (the converter); of folders, the pictures in them. Nothing is replaced:
+/// a name that is taken gets a number. The files run a few at a time; one that cannot be read is named when the work ends, and the
+/// others are still made.
 pub fn convert_pictures(cx: &mut App, sources: Vec<std::path::PathBuf>, format: rf_convert::PictureFormat, options: rf_convert::PictureOptions) {
     let title = format!("{} {} → {}", t!("Dönüştürülüyor:"), named(&sources), format.label());
     let (reread, noted) = reread_after();
     start_with(cx, title, move |t| {
+        let mut sources = sources;
+        if sources.iter().all(|p| p.is_dir()) {
+            sources = pictures_in(&sources, format)?;
+            anyhow::ensure!(!sources.is_empty(), "{}", t!("Burada {format} biçimine dönüştürülecek resim yok").replace("{format}", format.label()));
+        }
         noted.note_made(&sources.iter().filter_map(|p| p.parent().map(|d| d.to_path_buf())).collect::<Vec<_>>());
         let progress = |done: u32, total: u32, name: &str| (t.on_progress)(total, done, Some(name.to_string()));
         let convert = |source: &std::path::Path| crate::convert_cli::menu_picture(source, format, &options);
@@ -3169,6 +3240,31 @@ fn fmt_duration_with(secs: f32, (sec, min, hour): (&str, &str, &str)) -> String 
 
 #[cfg(test)]
 mod tests {
+    /// Issue 1151: of a folder, the pictures right in it are converted, less those already in the format.
+    #[test]
+    fn the_pictures_right_in_a_folder_are_found() {
+        use rf_convert::PictureFormat as F;
+        let root = std::env::temp_dir().join(format!("rf-pictures-in-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (a, b, empty) = (root.join("a"), root.join("b"), root.join("empty"));
+        for d in [&a.join("below"), &a.join("folder.png"), &b, &empty] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        for f in ["2.PNG", "1.jpg", "3.jpeg", "notes.txt", "below/4.png"] {
+            std::fs::write(a.join(f), b"x").unwrap();
+        }
+        std::fs::write(b.join("0.heic"), b"x").unwrap();
+        std::fs::write(b.join(".hidden.png"), b"x").unwrap();
+        #[cfg(windows)]
+        assert!(std::process::Command::new("attrib").arg("+h").arg(b.join(".hidden.png")).status().unwrap().success());
+        let found = |dirs: &[&std::path::PathBuf], f| super::pictures_in(&dirs.iter().map(|d| d.to_path_buf()).collect::<Vec<_>>(), f).unwrap();
+        assert_eq!(found(&[&a, &b], F::Webp), [a.join("1.jpg"), a.join("2.PNG"), a.join("3.jpeg"), b.join("0.heic")]);
+        assert_eq!(found(&[&a], F::Jpeg), [a.join("2.PNG")], "a JPEG is not made a JPEG again");
+        assert!(found(&[&empty], F::Png).is_empty());
+        assert!(super::pictures_in(&[root.join("gone")], F::Png).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[cfg(windows)]
     #[test]
     fn a_drive_and_a_share_are_told_from_what_is_in_them() {
