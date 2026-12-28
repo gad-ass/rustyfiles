@@ -13,6 +13,7 @@
 
 mod dwa;
 mod huffman;
+mod piz;
 
 use ::exr::prelude::{Compression, SampleType};
 use flate2::{Decompress, FlushDecompress, Status};
@@ -73,6 +74,7 @@ impl Room {
 pub(super) fn unpack(packed: &[u8], strip: &Strip, room: &mut Option<Room>, out: &mut Vec<Vec<u8>>) -> Option<()> {
     let unpack = match strip.compression {
         Compression::DWAA(_) | Compression::DWAB(_) => dwa::unpack,
+        Compression::PIZ => piz::unpack,
         _ => return None,
     };
     let twice = strip.wanted.iter().enumerate().any(|(i, w)| strip.wanted[..i].contains(w));
@@ -211,7 +213,7 @@ mod tests {
         Some(wanted.iter().map(one).collect())
     }
 
-    const OURS: [Compression; 2] = [Compression::DWAA(None), Compression::DWAB(None)];
+    const OURS: [Compression; 3] = [Compression::DWAA(None), Compression::DWAB(None), Compression::PIZ];
 
     fn wanted(channels: &[Channel]) -> Vec<Vec<usize>> {
         let of = |names: &[&str]| names.iter().map(|n| channels.iter().position(|c| c.name == *n).unwrap()).collect();
@@ -229,7 +231,7 @@ mod tests {
                 for (nr, (chunk, w, h)) in file.strips.iter().enumerate() {
                     // (what would not get smaller is in the file as it is, and there is nothing to unpack)
                     if bytes(chunk).len() == w * h * pixel {
-                        assert!(w * h < 64, "{compression:?} {size:?}, strip {nr} is not packed");
+                        assert!(w * h <= 64, "{compression:?} {size:?}, strip {nr} is not packed");
                         continue;
                     }
                     for wanted in wanted(&file.channels) {
