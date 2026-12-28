@@ -361,7 +361,8 @@ pub(crate) fn rename_all(dir: &std::path::Path, pairs: &[(String, String)]) -> (
         }
     };
     let temps = std::cell::RefCell::new(std::collections::HashMap::<usize, String>::new());
-    let steps = rename::plan(pairs, |i| temps.borrow_mut().entry(i).or_insert_with(|| tmp(i)).clone());
+    let (straight, circles) = rows_and_circles(pairs);
+    let steps = rename::plan(&circles, |i| temps.borrow_mut().entry(i).or_insert_with(|| tmp(i)).clone());
     let temp_names: HashSet<String> = temps.borrow().values().cloned().collect();
     let mut orig_of_tmp = std::collections::HashMap::<String, String>::new();
     for s in &steps {
@@ -371,10 +372,7 @@ pub(crate) fn rename_all(dir: &std::path::Path, pairs: &[(String, String)]) -> (
     }
     let (mut done, mut errors) = (Vec::new(), Vec::new());
     let mut dead: HashSet<String> = HashSet::new(); // temp names that never got created
-    for s in steps {
-        if dead.contains(&s.from) {
-            continue;
-        }
+    let mut run = |s: rename::Step, dead: &mut HashSet<String>| {
         if let Err(e) = rf_win::fileops::rename_no_replace(&dir.join(&s.from), &dir.join(&s.to)) {
             let shown = orig_of_tmp.get(&s.from).unwrap_or(&s.from);
             errors.push(format!("{shown} → {}: {e}", s.to));
@@ -390,8 +388,68 @@ pub(crate) fn rename_all(dir: &std::path::Path, pairs: &[(String, String)]) -> (
             let from = orig_of_tmp.get(&s.from).cloned().unwrap_or_else(|| s.from.clone());
             done.push((from, s.to));
         }
+    };
+    let (mut moves_in, first): (Vec<_>, Vec<_>) = steps.into_iter().partition(|s| temp_names.contains(&s.from));
+    for s in straight.into_iter().chain(first) {
+        run(s, &mut dead);
+    }
+    moves_in.retain(|s| !dead.contains(&s.from));
+    for s in targets_first(moves_in, &orig_of_tmp) {
+        run(s, &mut dead);
     }
     (done, errors)
+}
+
+/// A batch in the order that needs no temporary names: each file after the one whose name it takes. Second, what cannot do without:
+/// files that swap names in a circle (and a name whose letters only change case, which `rename::plan` does in one step).
+///
+/// WHY: the whole row of 001 to 500 going up by one went through temporary names, and closing the program or a power cut in the middle
+/// left files called `~rf….tmp`. Now every file has its old name or its new one at any moment.
+#[allow(clippy::type_complexity)]
+fn rows_and_circles(pairs: &[(String, String)]) -> (Vec<rename::Step>, Vec<(String, String)>) {
+    let pairs: Vec<&(String, String)> = pairs.iter().filter(|(old, new)| old != new).collect();
+    let owner: std::collections::HashMap<String, usize> = pairs.iter().enumerate().map(|(i, (old, _))| (old.to_lowercase(), i)).collect();
+    let mut seen = vec![false; pairs.len()];
+    let (mut rows, mut circles) = (Vec::new(), Vec::new());
+    for i in 0..pairs.len() {
+        if seen[i] {
+            continue;
+        }
+        let (mut chain, mut at) = (Vec::new(), Some(i));
+        while let Some(k) = at.filter(|&k| !seen[k]) {
+            seen[k] = true;
+            chain.push(k);
+            at = owner.get(&pairs[k].1.to_lowercase()).copied();
+        }
+        if at == Some(i) {
+            circles.extend(chain.into_iter().map(|k| pairs[k].clone()));
+        } else {
+            rows.extend(chain.into_iter().rev().map(|k| rename::Step { from: pairs[k].0.clone(), to: pairs[k].1.clone() }));
+        }
+    }
+    (rows, circles)
+}
+
+/// The moves out of the temporary names (`orig`: temporary name to old name), each after the one that has to leave its target free.
+///
+/// WHY: 1, 2 and 3 change names in a circle, and 3 is held open in another program: 2 cannot become 3 and has to go back to its old
+/// name. In the batch's own order 1 had that name by then, and 2 was left under its temporary one. Now 2 goes first, and what
+/// cannot move finds its old name free. (When all of them are out, any can be the first.)
+fn targets_first(moves: Vec<rename::Step>, orig: &std::collections::HashMap<String, String>) -> Vec<rename::Step> {
+    let owner: std::collections::HashMap<String, usize> = moves.iter().enumerate().filter_map(|(i, s)| Some((orig.get(&s.from)?.to_lowercase(), i))).collect();
+    let mut seen = vec![false; moves.len()];
+    let mut order = Vec::with_capacity(moves.len());
+    for i in 0..moves.len() {
+        let (mut chain, mut at) = (Vec::new(), Some(i));
+        while let Some(k) = at.filter(|&k| !seen[k]) {
+            seen[k] = true;
+            chain.push(k);
+            at = owner.get(&moves[k].to.to_lowercase()).copied();
+        }
+        order.extend(chain.into_iter().rev());
+    }
+    let mut moves: Vec<Option<rename::Step>> = moves.into_iter().map(Some).collect();
+    order.into_iter().filter_map(|k| moves[k].take()).collect()
 }
 
 fn checkbox(id: &'static str, label: &'static str, on: bool, p: &Palette) -> Stateful<Div> {
@@ -726,6 +784,8 @@ impl Render for BulkRename {
                 Some(surface) => d.size_full().bg(p.popup_fill(surface, self.glass.as_ref())),
                 None => d.w(px(CARD_W)).h(px(CARD_H)).rounded(px(12.)).bg(p.card_bg).border_1().border_color(p.border).shadow_lg(),
             })
+            // (in the window of its own; the main window has the layer already)
+            .children(self.surface.and_then(|_| rf_ui::wheel_pan::in_window(window, cx)))
             .text_color(p.text)
             .track_focus(&self.focus)
             // Escape leaves, as in every other dialog (the inputs keep their other keys; a text
@@ -807,6 +867,55 @@ mod tests {
         assert!(errors.is_empty(), "{errors:?}");
         assert!(holds(1));
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 80, "no temporary name is left");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Only files that swap names in a circle need temporary ones: cut off anywhere, the others have their old name or their new one.
+    #[test]
+    fn a_row_of_renames_needs_no_temporary_names() {
+        let pairs = |list: &[(&str, &str)]| list.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>();
+        let (rows, circles) = super::rows_and_circles(&pairs(&[("1", "2"), ("2", "3"), ("x", "y"), ("B", "4"), ("3", "b"), ("same", "same")]));
+        let rows: Vec<_> = rows.iter().map(|s| (s.from.as_str(), s.to.as_str())).collect();
+        assert_eq!(rows, [("B", "4"), ("3", "b"), ("2", "3"), ("1", "2"), ("x", "y")]);
+        assert!(circles.is_empty());
+        let list = pairs(&[("a", "b"), ("1", "2"), ("b", "c"), ("c", "a"), ("n", "N")]);
+        let (rows, circles) = super::rows_and_circles(&list);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(circles, pairs(&[("a", "b"), ("b", "c"), ("c", "a"), ("n", "N")]));
+    }
+
+    /// With one file of a chain open in another program, the ones before it stay as they were and none is left under a temporary name.
+    #[cfg(windows)]
+    #[test]
+    fn a_locked_file_in_a_chain_leaves_no_temporary_name() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("rf-bulkrename-chain-{}", std::process::id()));
+        let name = |i: usize| format!("img {i:03}.jpg");
+        // 1 to 6 go up by one, and the same as a circle (6 becomes 1); the locked one is in the middle, first or last
+        for (circle, locked) in [(false, 4), (false, 1), (false, 6), (true, 4), (true, 1), (true, 6)] {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            for i in 1..=6 {
+                std::fs::write(dir.join(name(i)), i.to_string()).unwrap();
+            }
+            let to = |i: usize| if circle && i == 6 { 1 } else { i + 1 };
+            let pairs: Vec<_> = (1..=6).map(|i| (name(i), name(to(i)))).collect();
+            let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(dir.join(name(locked))).unwrap();
+            let (done, errors) = rename_all(&dir, &pairs);
+            drop(lock);
+            assert!(!errors.is_empty());
+            // what stands before the locked one has no free name to go to; in a circle that is every file
+            let moved = |i: usize| !circle && i > locked;
+            for i in 1..=6 {
+                let at = dir.join(name(if moved(i) { to(i) } else { i }));
+                assert_eq!(std::fs::read_to_string(&at).ok(), Some(i.to_string()), "circle {circle}, locked {locked}, file {i}: {errors:?}");
+            }
+            assert_eq!(done.len(), (1..=6).filter(|&i| moved(i)).count());
+            // and Ctrl+Z takes back the ones that moved
+            let (_, errors) = rename_all(&dir, &crate::undo::reversed(&done));
+            assert!(errors.is_empty(), "{errors:?}");
+            assert!((1..=6).all(|i| std::fs::read_to_string(dir.join(name(i))).is_ok_and(|t| t == i.to_string())));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

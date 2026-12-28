@@ -1109,6 +1109,10 @@ impl Render for MediaView {
                 v.show_controls(cx);
             }))
             .on_scroll(cx.listener(|v, ev: &ScrollEvent, _, cx| {
+                // (the wheel held and moved is no turn of it: the volume stays)
+                if rf_ui::wheel_pan::sending() {
+                    return;
+                }
                 let dy = match ev.delta {
                     ScrollDelta::Pixels(p) => f32::from(p.y) / 100.0,
                     ScrollDelta::Lines(l) => l.y / 3.0,

@@ -24,6 +24,8 @@ use crate::t;
 /// "Show more options" — the same idea as Files' filter list.
 const HIDDEN_VERBS: &[&str] = &[
     "open",
+    // (our own entry for Explorer's menu, `rf_win::default_fm::MENU_VERB`)
+    "rustyfiles.open",
     "opennewwindow",
     "opennewtab",
     "opennewprocess",
@@ -253,7 +255,7 @@ impl FolderView {
             if background || self.selected_is_single_dir() {
                 menu.items.push(Item::action(t!("Yapıştır"), icon(L::ClipboardPaste), act(&me, move |v, w, cx| {
                     if background { v.paste(w, cx); } else { v.paste_into_selected(w, cx); }
-                })).enabled(crate::ops::cloud_clipboard() || rf_win::clipboard::has_files()));
+                })).enabled(crate::ops::cloud_clipboard() || crate::archive_view::can_paste_files()));
             }
             if background {
                 menu.items.push(Item::action(t!("Yenile"), icon(L::RotateCw), act(&me, |v, _, cx| v.refresh(cx))));
@@ -303,7 +305,7 @@ impl FolderView {
         let Some(dir) = self.menu_dir(&items) else { return };
         let background = background || items.is_empty();
         let me = cx.entity().downgrade();
-        let menu = if background { self.background_menu(&me, &dir, cx) } else { self.items_menu(&me, &dir, &items, cx) };
+        let menu = if background { self.background_menu(&me, &dir, cx) } else { self.items_menu(&me, &dir, &items, crate::theme::Palette::for_window(window).text, cx) };
         // Shell items in the background: QueryContextMenu can take a second with slow extensions.
         let target = if background { ShellTarget::Background(dir.clone()) } else { ShellTarget::Items(items.clone()) };
         // Start the shell and Send to together. The popup waits for the merged rows (issue 1998).
@@ -614,7 +616,8 @@ impl FolderView {
         quick
     }
 
-    fn items_menu(&self, me: &Me, dir: &std::path::Path, items: &[PathBuf], cx: &mut Context<Self>) -> Menu {
+    /// `text` is the menu's text colour, for the line icon of "Open" in the Explorer look.
+    fn items_menu(&self, me: &Me, dir: &std::path::Path, items: &[PathBuf], text: gpui::Hsla, cx: &mut Context<Self>) -> Menu {
         let single_dir = items.len() == 1 && self.selected_is_single_dir();
         // Members of an archive (ZIP, 7z, RAR... opened like a folder) have no file of their own: the rows that need one are left out
         // (a shortcut, running as administrator, compressing, tags, the Shelf, the terminal...), and the few that make sense take an
@@ -633,7 +636,11 @@ impl FolderView {
         let (mp, show_flatten, explorer_theme) = (prefs.menu.clone(), prefs.show_flatten, prefs.windows_file_explorer_theme);
         let mut v: Vec<Item> = Vec::new();
 
-        let open_icon = if explorer_theme {
+        // (Settings › "Plain icon beside Open" keeps the line icon in the Explorer look too, issue 6427; in the text's colour as the
+        // glyphs of the other rows, since this icon has no Windows glyph and would be drawn blue)
+        let open_icon = if explorer_theme && mp.open_plain_icon {
+            MenuIcon::Tinted(L::SquareArrowOutUpRight, text)
+        } else if explorer_theme {
             items
                 .first()
                 .and_then(|path| {
@@ -1505,8 +1512,8 @@ pub enum BarMenu {
     New,
     Sort,
     /// The "…" button: undo and redo, the selection commands, the folder's properties, Settings (issue 55: as Explorer's "See more"
-    /// menu has them).
-    More,
+    /// menu has them). First the commands the bar had no room for.
+    More(Vec<Item>),
     /// Layout + view toggles; the flags are workspace state shown as check marks.
     View { dual: bool, shelf: bool },
     /// The optional Compress button: the "Sıkıştır" submenu for the selection (discussion 677).
@@ -1525,7 +1532,7 @@ impl FolderView {
         let sort_menu = matches!(&which, BarMenu::Sort);
         let layout_menu = matches!(&which, BarMenu::View { .. });
         let original_icons = explorer_theme && (new_menu || sort_menu || layout_menu);
-        let context_style = matches!(&which, BarMenu::More) || original_icons;
+        let context_style = matches!(&which, BarMenu::More(_)) || original_icons;
         let items = match which {
             BarMenu::New if self.location().cloud_address().is_some() => vec![own_new_folder(&me), own_new_text(&me)],
             BarMenu::New => {
@@ -1582,7 +1589,7 @@ impl FolderView {
                 }
                 crate::ferry::menu_items(&sel, cx)
             }
-            BarMenu::More => {
+            BarMenu::More(no_room) => {
                 // (what it holds: `MORE_KEYS`, less what `more_left_out` takes away)
                 let (undo, redo) = crate::undo::next_labels();
                 let none = self.selected.is_empty();
@@ -1645,7 +1652,12 @@ impl FolderView {
                     // (closing the window leaves rustyfiles running with background mode or the Dock: issue 410)
                     (MORE_EXIT, Item::action(t!("Çıkış"), icon(L::LogOut), |_, cx| cx.defer(crate::background::quit_all))),
                 ];
-                crate::fluent_menu::without_stray_separators(keyed.into_iter().filter(|(k, _)| k.is_empty() || !left_out(k)).map(|(_, it)| it).collect())
+                // (the button switched off, or a page that is no folder: it stands there only for what the bar has no room for)
+                let own = self.location().path().is_some() && !st.toolbar_hidden.iter().any(|h| h == "more");
+                let mut v = no_room;
+                v.push(Item::Separator);
+                v.extend(keyed.into_iter().filter(|(k, _)| own && (k.is_empty() || !left_out(k))).map(|(_, it)| it));
+                crate::fluent_menu::without_stray_separators(v)
             }
             BarMenu::Sort => {
                 // Files' layout: Sort ▸ / Group ▸, then the folder/file order; these apply to

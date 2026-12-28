@@ -983,7 +983,8 @@ pub(crate) fn web_url(engine: WebSearch, q: &str) -> String {
         })
         .collect();
     match engine {
-        WebSearch::Google => format!("https://www.google.com/search?q={enc}"),
+        // (off, there is no row that would ask for the address)
+        WebSearch::Google | WebSearch::Off => format!("https://www.google.com/search?q={enc}"),
         WebSearch::Bing => format!("https://www.bing.com/search?q={enc}"),
         WebSearch::DuckDuckGo => format!("https://duckduckgo.com/?q={enc}"),
         WebSearch::Brave => format!("https://search.brave.com/search?q={enc}"),
@@ -998,6 +999,7 @@ pub(crate) fn engine_name(engine: WebSearch) -> &'static str {
         WebSearch::DuckDuckGo => "DuckDuckGo",
         WebSearch::Brave => "Brave Search",
         WebSearch::Yandex => "Yandex",
+        WebSearch::Off => "",
     }
 }
 
@@ -1286,15 +1288,19 @@ pub(crate) fn search_local(query: &str, engine: WebSearch, with_bookmarks: bool)
         b.sort_by_key(|i| std::cmp::Reverse(i.score));
         items.extend(b.into_iter().take(MAX_BOOKMARKS));
     }
-    // the web, always last
-    items.push(Item {
+    items.extend(web_item(query, engine));
+    items
+}
+
+/// The web search, always last; none with it off in Settings (issue 7283).
+fn web_item(query: &str, engine: WebSearch) -> Option<Item> {
+    (engine != WebSearch::Off).then(|| Item {
         target: Target::Web { query: query.trim().to_string() },
         title: query.trim().to_string(),
         detail: engine_name(engine).to_string(),
         section: Section::Web,
         score: 0,
-    });
-    items
+    })
 }
 
 /// What the file index found for a query.
@@ -2558,6 +2564,7 @@ impl Render for QuickSearch {
         };
         v_flex()
             .size_full()
+            .children(rf_ui::wheel_pan::in_window(window, cx))
             .when(!bar, |d| d.bg(fill))
             // the transparent margin around the card is not the search: a click there closes it, as a click beside it does
             .when(bar, |d| {
@@ -3119,6 +3126,14 @@ mod tests {
         }
         assert!(recycle_bin_item(&fold("notepad"), &|_| 0).is_none());
         assert_eq!(drag_path(&Target::RecycleBin), None);
+    }
+
+    #[test]
+    fn the_web_search_can_be_turned_off() {
+        assert!(super::web_item("rust", WebSearch::Off).is_none());
+        assert_eq!(super::web_item(" rust ", WebSearch::Bing).unwrap().target, Target::Web { query: "rust".into() });
+        // an address typed whole is still opened: it is no search
+        assert!(direct_web_url("https://example.com").is_some());
     }
 
     #[test]
