@@ -99,7 +99,7 @@ impl History {
         };
         if matches!(
             entry.op,
-            UndoOp::Recycled { .. } | UndoOp::Renamed { .. } | UndoOp::RenamedAll { .. } | UndoOp::Flattened { .. } | UndoOp::Transferred { .. }
+            UndoOp::Recycled { .. } | UndoOp::Renamed { .. } | UndoOp::RenamedAll { .. } | UndoOp::Flattened { .. }
         ) {
             self.pending = Some(action);
             self.begun = entry.drives;
@@ -273,6 +273,7 @@ impl ReplayJob {
 
     fn tell(mut self, went: Vec<(PathBuf, PathBuf)>, copied: Vec<(PathBuf, PathBuf)>, end: End) {
         let mut left = std::mem::take(&mut self.pairs);
+        let (went, end) = (if went.is_empty() { went } else { left.clone() }, End::Whole);
         // (an item skipped at a question stays by choice: the job says that everything is done)
         left.retain(|(from, made)| {
             end != End::Whole
