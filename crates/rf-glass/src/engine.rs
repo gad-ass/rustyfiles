@@ -62,6 +62,7 @@ use windows::core::{BOOL, Interface};
 use super::capture::{Dirty, MonError, Monitor, Pumped, is_device_lost, locate};
 use super::cover;
 use super::crossproc::{self, Foreign};
+use super::drag::{Drag, Wide};
 use super::geom::Rc;
 use super::gpu::{self, Geometry, Gpu, LensList, Look, Region, Renderer, glass_pass, region_pad, reuse};
 use super::lens::LensSet;
@@ -622,6 +623,10 @@ struct Win {
     effects: super::GlassEffects,
     /// When the shape last changed: while that is recent the engine does not wait long for a frame (`Engine::frame_wait_ms`).
     shape_changed: Option<Instant>,
+    /// The user is dragging the window (`drag.rs`).
+    drag: Option<Drag>,
+    /// The last draws came from the drag's picture of the whole monitor: `region` is from before them.
+    region_behind: bool,
     visible: bool,
     /// Other windows hide this one completely (see `cover.rs`). Such a window is not worked for: see `Win::active`.
     covered: bool,
@@ -666,6 +671,8 @@ impl Win {
             notch_ear: opts.notch_ear,
             effects: super::GlassEffects::default(),
             shape_changed: None,
+            drag: None,
+            region_behind: false,
             visible: false,
             covered: false,
             geo: None,
@@ -721,6 +728,15 @@ impl Win {
         self.restale();
         self.presented = None;
         true
+    }
+
+    /// Between two steps of a drag nothing is drawn (`Drag::stepping`).
+    fn between_steps(&self, now: Instant) -> bool {
+        self.drag.as_ref().is_some_and(|d| d.asked.is_none() && d.stepping(now))
+    }
+
+    fn asked(&self) -> bool {
+        self.drag.as_ref().is_some_and(|d| d.asked.is_some())
     }
 
     /// The window's rectangle (or its monitor) changed: somebody is moving or resizing it, and its glass has to follow at once, at the
@@ -864,6 +880,30 @@ pub(crate) fn apply_tint_opacity_override(look: &mut Look, dark: bool, op: f32) 
     }
 }
 
+/// Has the whole monitor blurred for a window that is dragged over it. False when it cannot be (no picture yet, no memory).
+unsafe fn blur_monitor(gfx: &Gfx, mon: &Monitor, d: &mut Drag, geo: &WinGeo, look: &Look) -> bool {
+    let Some(mirror) = mon.mirror() else { return false };
+    let (size, pad) = (mirror.desktop_size(), region_pad(geo.scale()));
+    if d.no_wide {
+        return false;
+    }
+    if !d.wide.as_ref().is_some_and(|x| x.is_for(geo.hmon, size, pad)) {
+        d.wide = None;
+        match Wide::new(&gfx.r.g, geo.hmon, size, pad) {
+            Ok(x) => d.wide = Some(x),
+            Err(e) => {
+                log::warn!("glass: no picture of the whole monitor for the drag: {e}");
+                d.no_wide = true;
+                return false;
+            }
+        }
+    }
+    if let Some(x) = d.wide.as_mut() {
+        x.fill_once(&gfx.r, mirror, geo.scale(), look);
+    }
+    true
+}
+
 unsafe fn draw(gfx: &Gfx, mon: &Monitor, others: &[&Monitor], w: &mut Win) -> Result<Drawn, Fail> {
     let geo = w.geo.ok_or_else(|| Fail::Window("drawn before it was measured".into()))?;
     let mirror = mon.mirror().ok_or_else(|| Fail::Window("no mirror of the monitor".into()))?;
@@ -913,7 +953,19 @@ unsafe fn draw(gfx: &Gfx, mon: &Monitor, others: &[&Monitor], w: &mut Win) -> Re
     }
     let lenses = w.lenses.draw_list();
     let t0 = Instant::now();
+    // a dragged window: only the glass pass, from the monitor that is blurred already (not across two monitors: it holds one)
+    let asked = w.asked();
+    let blurred = others.is_empty() && w.drag.as_mut().is_some_and(|d| d.recent(t0) && blur_monitor(gfx, mon, d, &geo, &look));
+    let wide = w.drag.as_ref().and_then(|d| d.wide.as_ref()).filter(|_| blurred);
+    if wide.is_none() && std::mem::take(&mut w.region_behind) {
+        w.stale = true;
+    }
+    let from = wide.map_or(region, |x| &x.region);
     let (mut prepared, hash) = match w.presented.map(|p| p.hash) {
+        last if wide.is_some() => {
+            (w.stale, w.region_behind) = (false, true);
+            (gpu::within(from, mirror, &g, &look), last.unwrap_or(0))
+        }
         // only a lens moved: the region still holds the backdrop of the last draw, and its fingerprint is that draw's
         Some(hash) if !w.stale => {
             w.stats.reused += 1;
@@ -952,7 +1004,11 @@ unsafe fn draw(gfx: &Gfx, mon: &Monitor, others: &[&Monitor], w: &mut Win) -> Re
     let mut rtv = None;
     gfx.r.g.dev.CreateRenderTargetView(&back, None, Some(&mut rtv)).map_err(|e| ctx("render target view", e))?;
     let Some(rtv) = rtv else { return Err(Fail::Window("no render target view".into())) };
-    glass_pass(&gfx.r, region, &prepared, &g, &rtv);
+    glass_pass(&gfx.r, from, &prepared, &g, &rtv);
+    if asked {
+        // the window moves right after this: a picture that is not ready by then would be shown one frame late
+        gfx.r.g.finish();
+    }
     target.sc.Present(0, DXGI_PRESENT(0)).ok().map_err(|e| ctx("Present", e))?;
     super::bump_present_seq(w.hwnd);
     w.stats.glass += t1.elapsed();
@@ -1296,6 +1352,25 @@ impl Engine {
             Cmd::ScanNow => self.scan_now = true,
             Cmd::RevealStart => self.begin_reveal(),
             Cmd::RevealEnd => self.end_reveal(),
+            Cmd::DragStart { hwnd } => {
+                if let Some(w) = self.wins.get_mut(&hwnd) {
+                    w.drag = Some(Drag::default());
+                }
+            }
+            Cmd::DragEnd { hwnd } => {
+                if let Some(w) = self.wins.get_mut(&hwnd)
+                    && w.drag.take().is_some()
+                    && w.region_behind
+                {
+                    w.restale();
+                }
+            }
+            // (not taken: `done` is dropped, and the window goes on at once)
+            Cmd::MoveTo { hwnd, at, done } => {
+                if let Some(d) = self.wins.get_mut(&hwnd).filter(|w| w.active() && w.presented.is_some()).and_then(|w| w.drag.as_mut()) {
+                    d.step(at, done, Instant::now());
+                }
+            }
         }
     }
 
@@ -1313,6 +1388,10 @@ impl Engine {
 
     /// How long this turn may wait for a frame.
     fn frame_wait_ms(&self) -> u32 {
+        let now = Instant::now();
+        if self.wins.values().any(|w| w.drag.as_ref().is_some_and(|d| d.stepping(now))) {
+            return 0; // the window asks for its next step any moment (`tend_drags`)
+        }
         let ms = self.frame_wait_unheld_ms();
         match self.draw_wait() {
             Some(d) => ms.min(d.as_millis().max(1) as u32),
@@ -1488,6 +1567,29 @@ impl Engine {
         true
     }
 
+    /// Between two steps of a drag: keeps the blurred monitor up to date. Returns whether a window is being moved right now.
+    fn tend_drags(&mut self) -> bool {
+        let now = Instant::now();
+        let mut stepping = false;
+        for w in self.wins.values_mut().filter(|w| w.active()) {
+            let (Some(d), Some(geo)) = (w.drag.as_mut(), w.geo) else { continue };
+            let Some((gfx, mon)) = self.gfx.as_ref().zip(self.mons.get(&geo.hmon)) else { continue };
+            let Some(mirror) = mon.mirror().filter(|_| mon.has_image()) else { continue };
+            // (the blur does not depend on the look)
+            let look = Look::regular(w.dark, &super::look());
+            let steps = d.stepping(now);
+            stepping |= steps;
+            match d.wide.as_mut() {
+                Some(x) if steps && x.monitor == geo.hmon => unsafe { x.keep_up(&gfx.r, mirror, geo.scale(), &look) },
+                Some(x) => x.rest(),
+                None => {
+                    unsafe { blur_monitor(gfx, mon, d, &geo, &look) };
+                }
+            }
+        }
+        stepping
+    }
+
     /// Waits for a command for at most `t`. False when the channel is closed.
     fn wait_command(&mut self, t: Duration) -> bool {
         match self.rx.recv_timeout(t) {
@@ -1544,7 +1646,9 @@ impl Engine {
         self.sync_monitors();
         self.sync_pace();
         lap.mark(&mut self.turns, 1);
-        let waited = self.pump();
+        // a step is drawn from the picture that is there; the new one is taken right after it, while the window goes to its place
+        let asked = self.wins.values().any(|w| w.asked());
+        let waited = !asked && self.pump();
         lap.mark(&mut self.turns, 2);
         // (only the Windows 10 capture can be asked mid-turn to show itself for a snip: the other modes take commands at the turn's
         // start as before)
@@ -1570,9 +1674,18 @@ impl Engine {
         lap.mark(&mut self.turns, 1);
         self.advance_lenses();
         self.draw_dirty();
+        for done in self.wins.values_mut().filter_map(|w| w.drag.as_mut()?.asked.take()) {
+            let _ = done.try_send(());
+        }
         lap.mark(&mut self.turns, 3);
         self.housekeeping();
         lap.mark(&mut self.turns, 4);
+        if asked {
+            return true;
+        }
+        if self.tend_drags() {
+            return self.wait_command(Duration::from_millis(4));
+        }
         if self.paced() {
             return self.pace();
         }
@@ -1605,7 +1718,7 @@ impl Engine {
                         w.frozen = false;
                     }
                 }
-                Seen::Shown(g) => {
+                Seen::Shown(mut g) => {
                     // a window listed while it was hidden may not be honoured once it shows: the list is sent again
                     self.excl.set_visible(k, true);
                     if let Some(w) = self.wins.get_mut(&k) {
@@ -1617,6 +1730,9 @@ impl Engine {
                             self.cover_due = true;
                             back.push(k);
                             moved = true;
+                        }
+                        if let Some(d) = w.drag.as_mut() {
+                            (g.x, g.y) = d.place((g.x, g.y), Instant::now());
                         }
                         if w.geo != Some(g) {
                             w.geometry_changed(g, Instant::now());
@@ -2075,6 +2191,9 @@ impl Engine {
     fn note_fresh(&mut self, hmon: isize, r: RECT, dirty: &Dirty) -> bool {
         let mut touched = false;
         for w in self.wins.values_mut().filter(|w| w.active()) {
+            if let Some(x) = w.drag.as_mut().and_then(|d| d.wide.as_mut()).filter(|x| x.monitor == hmon) {
+                x.fresh = true;
+            }
             let Some(g) = w.geo.filter(|g| g.on(hmon)) else { continue };
             if dirty.touches(g.x - r.left, g.y - r.top, g.w, g.h, region_pad(g.scale())) {
                 w.restale();
@@ -2091,7 +2210,7 @@ impl Engine {
         let now = Instant::now();
         let gap = rest::gap_for(rest::behind_fps());
         let todo: Vec<isize> =
-            self.wins.values().filter(|w| w.active() && w.dirty && (w.draw_due(now, gap) || w.lens_on_old_backdrop(true))).map(|w| w.hwnd).collect();
+            self.wins.values().filter(|w| w.active() && w.dirty && !w.between_steps(now) && (w.draw_due(now, gap) || w.lens_on_old_backdrop(true))).map(|w| w.hwnd).collect();
         for k in todo {
             // A short-lived popup or backdrop can be destroyed on the UI thread between `measure_all` and `draw_dirty`
             // (e.g. while `sync_monitors` runs): drop it before allocating a swap chain and composition target for a dead handle.
