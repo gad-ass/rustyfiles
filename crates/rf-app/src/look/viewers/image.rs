@@ -19,7 +19,7 @@ use super::zoom;
 use crate::look::viewer::{MoreItem, Prepared, Probe, ThemeChoice, Viewer};
 use crate::look::config::LookSettings;
 use crate::settings::{LookImageTheme, LookSequenceOpen};
-use crate::sequence::player::{LETTERS, Options, Player, PlayerEvent};
+use crate::sequence::player::{LETTERS, Options, PLAY_LETTERS, Player, PlayerEvent};
 use crate::sequence::reader::{self, Shape, Shot};
 use crate::sequence::timeline::{Stamp, Timeline};
 use crate::t;
@@ -160,6 +160,11 @@ impl Viewer for ImageViewer {
     }
     fn follows_files(&self) -> bool {
         self.sequence.get()
+    }
+    fn keys(&self, cx: &App) -> Vec<&'static str> {
+        // (a film's play and pause and the two ways it plays, as a video has them; N and F are for this window alone: F opens a field to type in)
+        let film = self.view.as_ref().is_some_and(|v| v.read(cx).player.is_some() || v.read(cx).looks_for_sequence);
+        if film { PLAY_LETTERS.to_vec() } else { Vec::new() }
     }
     fn on_key(&mut self, key: &str, mods: &Modifiers, window: &mut Window, cx: &mut App) -> bool {
         let Some(v) = &self.view else { return false };

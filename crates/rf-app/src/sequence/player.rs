@@ -39,6 +39,9 @@ const PASSED_BY: Duration = Duration::from_millis(120);
 /// The letters the player has (the viewer knows them before the player is there).
 pub const LETTERS: &[&str] = &["j", "k", "l", "p", "n", "f"];
 
+/// Those of them that play and pause, backwards and forwards too: they are a video's too, and can come from the file list.
+pub const PLAY_LETTERS: &[&str] = &["k", "p", "j", "l"];
+
 /// How long what was wrong with a frame stays readable: at 24 a second the frame itself is over in no time.
 const NOTE_FOR: Duration = Duration::from_millis(1800);
 
