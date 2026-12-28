@@ -21,6 +21,8 @@ mod wide;
 // a frame of an image sequence plays the sequence
 #[path = "preview_film.rs"]
 mod film;
+#[path = "preview_histogram.rs"]
+mod histogram;
 
 const TEXT_LIMIT: usize = 48 * 1024;
 /// A longer line is shown in pieces (see `break_long_lines`).
@@ -119,6 +121,7 @@ pub struct Preview {
     draft_task: Option<(u32, Task<()>)>,
     /// Keep a picture briefly between files of one kind, until the target is refreshed.
     last_thumb: Option<(std::sync::Arc<RenderImage>, u32)>,
+    histogram: Option<histogram::Histogram>,
     /// An item inside an archive and its extracted copy (thumbnails come from the copy).
     archive_copy: Option<(PathBuf, PathBuf)>,
     _archive_task: Option<Task<()>>,
@@ -162,6 +165,12 @@ enum OwnPdf {
 /// Whether the pane draws this file as a PDF itself.
 fn own_pdf_for(on: bool, e: &Entry) -> bool {
     on && !e.is_dir() && !e.is_cloud_placeholder() && e.ext.eq_ignore_ascii_case("pdf")
+}
+
+/// Files with a picture saved in them whose preview handler goes first, if one is installed: Adobe's for Illustrator and EPS draws the
+/// artwork itself, and a G-code file may have no picture at all.
+fn handler_before_saved_picture(ext: &str) -> bool {
+    matches!(ext, "ai" | "eps" | "epsf" | "gcode" | "gco" | "bgcode")
 }
 
 /// How long the previous picture may stand in for one that is still loading.
@@ -509,6 +518,7 @@ impl Preview {
             #[cfg(windows)]
             draft_task: None,
             last_thumb: None,
+            histogram: None,
             archive_copy: None,
             _archive_task: None,
             in_archive: false,
@@ -578,7 +588,15 @@ impl Preview {
             self.trace.asked(want, true, self.last_thumb.is_some());
         }
         // (the pane's picture is what the user waits for: it is not made behind the list's own tiles)
-        let thumb = if wants { self.images.update(cx, |c, cx| c.pane_picture(dir, e, want, cx)) } else { None };
+        let (thumb, source) = if wants { self.images.update(cx, |c, cx| c.pane_picture(dir, e, want, cx)) } else { (None, None) };
+        // Neither a held picture nor an icon tells us anything about the selected photo.
+        if let (Some(im), Some(source)) = (&thumb, source) && !self.large && self.wide.is_none() && matches!(icons::category(e), Category::Image)
+            && cx.global::<crate::settings::Settings>().preview_histogram
+        {
+            histogram::Histogram::request(&mut self.histogram, im, source, cx);
+        } else {
+            self.histogram = None;
+        }
         match thumb {
             Some(im) => {
                 #[cfg(windows)]
@@ -1392,6 +1410,8 @@ impl Preview {
         }
         let view = self.exr.as_ref()?.1.clone().filter(|_| !self.film_covers_layers(cx))?;
         self.hide_host();
+        // (it was counted from the thumbnail: wrong for another layer or channel, and standing still under a film)
+        self.histogram = None;
         Some(div().size_full().overflow_hidden().rounded(theme::RADIUS).child(view).into_any_element())
     }
 
@@ -1406,9 +1426,8 @@ impl Preview {
             return false;
         }
         // Design files show the picture saved inside them (their thumbnail): CorelDRAW's preview
-        // handler draws only the page, an empty sheet when the design sits beside it. Adobe's
-        // handler for Illustrator / EPS draws the artwork itself, so it stays when installed.
-        if rf_win::design::is_design_ext(&ext) && !matches!(ext.as_str(), "ai" | "eps" | "epsf") {
+        // handler draws only the page, an empty sheet when the design sits beside it.
+        if rf_win::design::is_design_ext(&ext) && !handler_before_saved_picture(&ext) {
             return false;
         }
         let playable = self.playable(path, e);
@@ -1562,6 +1581,7 @@ impl Preview {
             }
             TargetDecision::New => {}
         }
+        self.histogram = None;
         // A video poster must not stand in for a document while its handler is being looked up.
         if !hold_between_same_kind(&self.target, &target) {
             self.last_thumb = None;
@@ -2196,7 +2216,11 @@ impl Preview {
                 pane_picture_px(logical * window.scale_factor())
             };
             self.look_for_film(&path, &e, want, cx);
-            let thumb = self.film_picture(cx).or_else(|| self.thumb_or_hold(&dir, &e, want, cx));
+            let film = self.film_picture(cx);
+            if let Some(im) = &film {
+                self.film_histogram(im, cx);
+            }
+            let thumb = film.or_else(|| self.thumb_or_hold(&dir, &e, want, cx));
             // Settings › "Windows' icons while pictures load" › "Preview pane": what has no picture shows Windows' own big icon for its
             // type (a folder's, a program's own), as Explorer's preview pane does, instead of ours
             let preview_win_icons = cx.global::<crate::settings::Settings>().effective_windows_preview_icons().applies(e.is_dir());
@@ -2251,8 +2275,12 @@ impl Preview {
                     )
                 }
             })
-            .when(playable, |c| c.child(self.render_player_bar(&p, video, cx)))
+            // (right under the picture: the histogram comes and goes with the film, and the controls stay under the pointer)
             .children(self.film_bar(!p.dark, pane_w, cx))
+            .when(matches!(cat, Category::Image) && !handler, |c| {
+                c.children(self.histogram.as_ref().and_then(|h| h.chart(&p)))
+            })
+            .when(playable, |c| c.child(self.render_player_bar(&p, video, cx)))
             .child(
                 div()
                     .text_sm()
@@ -2359,9 +2387,9 @@ pub(crate) fn size_and_bytes(n: u64) -> String {
     if short.starts_with(&format!("{n} ")) { short } else { format!("{short} ({} {})", group(n), t!("bayt")) }
 }
 
-/// 1234567 → "1.234.567"
+/// 1234567 → "1.234.567", with the thousands mark of the sizes beside it ("2,40 Mo (2 516 582 octets)" in French)
 pub(crate) fn group(n: u64) -> String {
-    let sep = if crate::i18n::is_tr() { '.' } else { ',' };
+    let sep = rf_core::format::group_mark();
     let s = n.to_string();
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
@@ -2476,14 +2504,14 @@ impl Drop for ClearTip {
 /// WHY: gpui keeps the view of the last tooltip after hiding it (until the next one is built), so the view's going away comes too
 /// late to close the hole: a strip of the pane's own background stayed over the PDF where the tooltip had been (issue 1164).
 #[cfg(windows)]
-fn tips_frame(window: &Window, cx: &mut App) {
+pub(crate) fn tips_frame(window: &Window, cx: &mut App) {
     let win = window.window_handle().window_id().as_u64();
     let Some(frame) = CLEAR_TIPS.with(|t| t.borrow_mut().frame(win)) else { return };
     cx.defer(move |_| with_tips(|t| t.sweep(win, frame)));
 }
 
 #[cfg(not(windows))]
-fn tips_frame(_window: &Window, _cx: &mut App) {}
+pub(crate) fn tips_frame(_window: &Window, _cx: &mut App) {}
 
 /// `bounds` (window coordinates) in screen pixels, the way [`Preview::place_host`] places the host.
 #[cfg(windows)]
@@ -2506,8 +2534,12 @@ fn with_tips(f: impl FnOnce(&mut ClearTips)) {
         return;
     };
     // (no preview was ever hosted: the preview thread is not started for a tooltip)
-    if rf_win::preview_host::host_exists() {
-        rf_win::sta::run_preview(move |_| rf_win::preview_host::set_holes(holes));
+    let videos = crate::look::viewers::rd_video::open_windows();
+    if rf_win::preview_host::host_exists() || !videos.is_empty() {
+        rf_win::sta::run_preview(move |_| {
+            videos.iter().for_each(|w| rf_win::preview_host::set_holes_of(*w, &holes));
+            rf_win::preview_host::set_holes(holes);
+        });
     }
 }
 
@@ -2606,6 +2638,13 @@ mod tests {
         }
         assert!(!super::is_text_like(&entry("archive.zip")));
         assert!(!super::is_text_like(&entry("photo.png")));
+    }
+
+    /// A G-code file without a picture keeps the preview it had; a CorelDRAW drawing its saved picture.
+    #[test]
+    fn a_handler_goes_before_the_saved_picture_only_for_some_types() {
+        assert!(["ai", "eps", "gcode", "gco", "bgcode"].into_iter().all(super::handler_before_saved_picture));
+        assert!(!["cdr", "kra", "pdn", "sketch"].into_iter().any(super::handler_before_saved_picture));
     }
 
     /// Issue 5047: only a PDF, only with the setting, and never one whose contents are still in the cloud (it would be fetched).
