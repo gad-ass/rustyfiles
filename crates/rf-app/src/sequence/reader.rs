@@ -471,8 +471,11 @@ impl State {
                 // (a film that waits for its next frame needs that one and not one further on)
                 let on = if self.stride(fps) > 1. && !every_frame { (self.read_on - self.position(head)).ceil().max(0.) as usize } else { 0 };
                 // (when the evenly spaced ones are ready for long enough ahead, there is time for the nearest one between them)
-                let even = (on.max(from)..round.min(reach + 1)).map_while(due).find(wanted);
-                (even.or_else(|| (from..round).map_while(due).find(wanted))?, reach)
+                let even = || (on.max(from)..round.min(reach + 1)).map_while(due).find(wanted);
+                // (until the clock runs the film waits for the frame at the playhead, which may be one that was left out before. With the
+                // memory full of later ones it would never be read, and the film would stand for good)
+                let first = due(0).filter(|place| !rolling && wanted(place));
+                (first.or_else(even).or_else(|| (from..round).map_while(due).find(wanted))?, reach)
             }
         };
         // room: what is ready, what is being made, and this one (a single one is always let through, however large its file)
