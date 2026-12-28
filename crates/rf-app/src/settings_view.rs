@@ -29,6 +29,7 @@ use crate::settings_nav::{self as nav, Cat, Place, Sub};
 use crate::t;
 use crate::look::config::LookSettings;
 use crate::theme::{self, Palette};
+use crate::places::recent_filter::Rules;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
@@ -2826,6 +2827,7 @@ fn quick_search_cards(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement
                     (crate::settings::WebSearch::DuckDuckGo, "DuckDuckGo".into()),
                     (crate::settings::WebSearch::Brave, "Brave Search".into()),
                     (crate::settings::WebSearch::Yandex, "Yandex".into()),
+                    (crate::settings::WebSearch::Off, t!("Kapalı").into()),
                 ],
                 |s, v| s.web_search = v,
             ),
@@ -3751,18 +3753,49 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     ));
     v.push(card(
         p,
+        L::SquareArrowOutUpRight,
+        t!("Aç satırında sade simge"),
+        Some(t!("Dosya Gezgini görünümünde \"Aç\" satırı, dosyanın ya da klasörün kendi simgesi yerine diğer satırlardaki gibi sade bir simge gösterir. rustyfiles'ın kendi görünümünde zaten böyledir.")),
+        sw("menu-open-plain-icon", p, s.menu.open_plain_icon, |s, v| s.menu.open_plain_icon = v),
+    ));
+    v.push(card(
+        p,
         L::PanelLeftOpen,
         t!("Benzer komutlar satırın yanında düğme olarak"),
         Some(t!("Sağ tık menüsünde yönetici olarak çalıştırma, yeni sekmede açma, sola döndürme ve diğer panele taşıma, ana komutun satırının solunda küçük bir düğmedir. Kapalıyken her biri ayrı bir satırdır.")),
         sw("menu-side", p, s.menu_side_buttons, |s, v| s.menu_side_buttons = v),
     ));
     v.push(section(p, t!("Ekstralar")));
-    v.push(card(
+    let (pp, ring_click) = (*p, s.menu.convert_ring_click);
+    v.push(toggle_expander(
+        "convert-ring",
         p,
         L::Replace,
         t!("Dönüştürme halkası"),
         Some(t!("Bir dosyaya orta tıklayınca ya da dosyaları sürüklerken geldikleri klasörde bir an durunca biçimler imlecin çevresinde açılır. Bir biçimde uzun durunca dönüştürme ayarları açılır.")),
-        sw("convert-ring", p, s.menu.convert_ring, |s, v| s.menu.convert_ring = v),
+        s.menu.convert_ring,
+        |s, v| s.menu.convert_ring = v,
+        move || {
+            use crate::settings::RingClick as R;
+            vec![Kid::of(sub(
+                &pp,
+                t!("Halkayı açan tıklama"),
+                Some(t!("Bir tuş seçilince tek başına orta tıklama burada da öteki dosyalardaki işini yapar. Sürüklenen dosyalar halkayı her durumda açar.")),
+                dropdown(
+                    "convert-ring-click",
+                    &pp,
+                    ring_click,
+                    vec![
+                        (R::Wheel, t!("Orta tıklama").to_string()),
+                        (R::Ctrl, t!("Ctrl+orta tıklama").to_string()),
+                        (R::Shift, t!("Shift+orta tıklama").to_string()),
+                        (R::Alt, t!("Alt+orta tıklama").to_string()),
+                    ],
+                    |s, v| s.menu.convert_ring_click = v,
+                ),
+            ))]
+        },
+        cx,
     ));
     v.push(card(
         p,
@@ -3794,12 +3827,24 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     // HyperMouse: the pointer's motion blur and shake to find, both drawn by the `--cursor-blur` helper (cursor_blur)
     part_at(v.len(), Sub::HyperMouse);
     v.push(cursor_blur_card(p, s, cx));
-    v.push(card(
+    let (pp, shake_size) = (*p, s.cursor_shake_size);
+    v.push(toggle_expander(
+        "cursor-shake",
         p,
         L::ScanEye,
         t!("Sallayınca imleci büyüt"),
         Some(t!("Mac'teki gibi: fareyi hızlıca sağa sola sallayınca imleç büyür, kaybolduğunda kolayca bulunur; durunca eski boyutuna döner.")),
-        sw("cursor-shake", p, s.cursor_shake, |s, v| s.cursor_shake = v),
+        s.cursor_shake,
+        |s, v| s.cursor_shake = v,
+        move || {
+            vec![Kid::of(sub(
+                &pp,
+                t!("Büyüyen imlecin boyutu"),
+                Some(t!("Sallanırken imlecin kendi boyutunun kaç katına büyüyeceği. En büyük boyutta kenarları biraz yumuşak görünebilir.")),
+                dropdown("cursor-shake-size", &pp, shake_size, vec![(35, "3.5×".into()), (50, "5×".into()), (80, "8×".into())], |s, v| s.cursor_shake_size = v),
+            ))]
+        },
+        cx,
     ));
     // the season's decorations (seasonal.rs): the switch is always here; what it says follows the season an update turned on
     part_at(v.len(), Sub::GeneralSeasonal);
@@ -5276,12 +5321,28 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             Some(t!("Kapalıyken simge şeridi dar kalır ve üzerine gelinen simgenin adı gösterilir. Aç / Kaydet penceresinde de geçerlidir.")),
             sw("sidebar-rail-hover", p, s.sidebar_rail_opens_on_hover, |s, v| s.sidebar_rail_opens_on_hover = v),
         )),
+        // (issue 3576)
+        (ag(AppearanceGroup::Sidebar), card(
+            p,
+            L::PanelLeft,
+            t!("Kenar çubuğu pencere boyunca"),
+            Some(t!("Kenar çubuğu pencerenin en üstünden en altına uzanır; sekmeler ve adres çubuğu yanında durur. Dar kenar çubuğunda geçerli değildir.")),
+            sw("sidebar-full-height", p, s.sidebar_full_height, |s, v| s.sidebar_full_height = v),
+        )),
         (ag(AppearanceGroup::Files), card(
             p,
             L::Rows2,
             t!("Dönüşümlü satır renkleri"),
             Some(t!("Ayrıntılar, Liste ve Sütunlar görünümlerinde satırların biri açık biri koyu olur, yan yana satırlar daha kolay ayırt edilir.")),
             sw("alternating-rows", p, s.alternating_rows, |s, v| s.alternating_rows = v),
+        )),
+        // (issue 7292)
+        (ag(AppearanceGroup::Files), card(
+            p,
+            L::Rows2,
+            t!("Boş alanda da satır renkleri"),
+            Some(t!("Dönüşümlü satır renkleri açıkken renkler son öğenin altındaki boş alanda da sürer.")),
+            sw("alternating-rows-fill", p, s.alternating_rows_fill, |s, v| s.alternating_rows_fill = v),
         )),
         (ag(AppearanceGroup::Files), card(
             p,
@@ -5773,6 +5834,23 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         Some(t!("Önizleme PDF'leri DirectLook gibi kendisi çizer; kurulu PDF programının önizlemesi (araç çubuğu, araması) kullanılmaz")),
         sw("preview-pdf-own", p, s.preview_pdf_own, |s, v| s.preview_pdf_own = v),
     )));
+    v.push((ag(AppearanceGroup::Preview), card(
+        p,
+        L::FileText,
+        t!("Office dosyalarını rustyfiles okusun"),
+        Some(t!("Bu dosyalar Office önizlemesi yerine rustyfiles'ın okuduğu metinle hemen gösterilir; internetten indirilen dosyalar her zaman")),
+        dropdown(
+            "preview-office-reader",
+            p,
+            s.preview_office_reader,
+            vec![
+                (crate::settings::OfficeReader::Downloaded, t!("Yalnızca indirilenler").into()),
+                (crate::settings::OfficeReader::Sheets, t!("Excel dosyaları").into()),
+                (crate::settings::OfficeReader::All, t!("Tüm Office dosyaları").into()),
+            ],
+            |s, v| s.preview_office_reader = v,
+        ),
+    )));
     // Window › Windows' own icons (design 1.2.4, M22): the three switches for Windows' own pictures meet here; they were on the
     // Sidebar, Toolbar and right-click menu pages. The File Explorer look has them anyway: there they are dimmed and say so (they
     // were left out, and people did not find them again)
@@ -5816,7 +5894,7 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     let eject = s.sidebar_eject_button;
     let net_apart = s.sidebar_network_drives_apart;
     let recycle_place = s.sidebar_recycle_place;
-    let (tree_on, tree_follow) = (s.sidebar_tree, s.sidebar_tree_follow);
+    let (tree_on, tree_follow, pins_tree) = (s.sidebar_tree, s.sidebar_tree_follow, s.sidebar_pins_tree);
     let pp = *p;
     v.push((ag(AppearanceGroup::Sidebar), expander(
         "sidebar",
@@ -5828,6 +5906,11 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         move || {
             let shown = |k: &str| !hidden.iter().any(|h| h == k);
             vec![
+                // (issue 3576)
+                sub(&pp, t!("Ana Sayfa"), Some(t!("En üstteki satır; kapalıyken adres çubuğundaki ev düğmesi yine oraya götürür")), switch("sb-home-shown", &pp, shown("home"), {
+                    let on = shown("home");
+                    move |_, cx| settings::update(cx, |s| show_section(s, "home", !on))
+                })),
                 sub(&pp, t!("Kullanıcı klasörleri"), Some(t!("Masaüstü, İndirilenler, Belgeler, Resimler, Müzik ve Videolar sabitlenenlerden ayrı, kendi bölümlerinde")), switch("sb-user-folders", &pp, user_folders, move |_, cx| {
                     settings::update(cx, |s| s.sidebar_user_folders = !user_folders)
                 })),
@@ -5928,6 +6011,9 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 })),
                 sub(&pp, t!("Açık klasörü izle"), Some(t!("Gezindikçe ağaç, açık klasöre giden dalı açar, klasörü seçili gösterir ve görünür yere kaydırır")), switch("sb-tree-follow", &pp, tree_follow, move |_, cx| {
                     settings::update(cx, |s| s.sidebar_tree_follow = !tree_follow)
+                })),
+                sub(&pp, t!("Sabitlenen klasörler yerinde açılsın"), Some(t!("Sabitlenenler başlığı kalkar ve klasörler hep görünür; her birinin yanındaki ok alt klasörlerini yerinde açar")), switch("sb-pins-tree", &pp, pins_tree, move |_, cx| {
+                    settings::update(cx, |s| s.sidebar_pins_tree = !pins_tree)
                 })),
             ]
         },
@@ -6206,6 +6292,8 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     }
     let home_hidden = s.home_hidden.clone();
     let recent_arrivals = s.recent_arrivals;
+    let filter_enabled = s.recent_filter_enabled;
+    let recent_rules = Rules::read(&s.recent_excluded_exts, &s.recent_paused_exts);
     let split_drives = s.home_split_drives;
     v.push((AppearanceGroup::Home, card(
         p,
@@ -6245,6 +6333,13 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 Some(t!("İndirilenler'e yeni gelen ve bu bilgisayara kopyalanan dosyalar, açılmasalar da listede görünür. Kapalıyken yalnızca açtığınız öğeler.")),
                 switch("hm-recent-arrivals", &pp, recent_arrivals, move |_, cx| settings::update(cx, |s| s.recent_arrivals = !recent_arrivals)),
             ));
+            rows.push(sub(
+                &pp,
+                t!("Son kullanılanlarda dosya uzantılarını filtrele"),
+                Some(t!("Yalnızca Ana Sayfa'daki listeyi etkiler. Dosyalar klasörlerinde görünmeye devam eder.")),
+                switch("hm-recent-filter", &pp, filter_enabled, move |_, cx| settings::update(cx, |s| s.recent_filter_enabled = !filter_enabled)),
+            ));
+            rows.extend(recent_extension_rows(&pp, filter_enabled, &recent_rules));
             // the drives in groups, as This PC has them, each group on its own switch
             rows.push(sub(&pp, crate::i18n::t("Sürücüleri gruplara ayır"), Some(crate::i18n::t("Yerel diskler, çıkarılabilir sürücüler (USB, disk) ve ağ sürücüleri ayrı başlıklar altında gösterilir, Bu bilgisayar'daki gibi.")), switch("hm-split-drives", &pp, split_drives, move |_, cx| settings::update(cx, |s| s.home_split_drives = !split_drives))));
             // the drives as This PC's Details view lists them, a row each (2026-12-14)
@@ -6972,6 +7067,13 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     ));
     v.push(card(
         p,
+        L::MoveVertical,
+        t!("Tekerleği basılı tutarak listeyi kaydır"),
+        Some(t!("Farenin orta tuşuna (tekerlek) basıp fareyi oynatın: imlecin altındaki liste ya da sayfa, Blender'daki gibi onunla birlikte kayar. Orta tıklama önceki işini yine yapar, ama tuş bırakılınca. Dönüştürme halkası o zaman basıp sürükleyerek değil, tıklayarak açılır.")),
+        sw("mid-drag", p, s.middle_drag_scroll, |s, v| s.middle_drag_scroll = v),
+    ));
+    v.push(card(
+        p,
         L::MousePointerClick,
         t!("Ctrl+çift tıklamayla klasörü yeni sekmede aç"),
         Some(t!("Bir klasöre Ctrl ile çift tıklamak onu yeni sekmede açar; dosyalar normal şekilde açılır. Kapalıyken Ctrl+çift tıklama Explorer’daki gibi davranır.")),
@@ -6981,7 +7083,7 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         p,
         L::Columns2,
         t!("Çift bölmede Ctrl+çift tıklamayla klasörü diğer bölmede aç"),
-        Some(t!("Klasör diğer bölmede açılır, bu bölme olduğu yerde kalır. Tek bölmede yukarıdaki ayar geçerlidir.")),
+        Some(t!("Klasör diğer bölmede açılır, bu bölme olduğu yerde kalır; kenar çubuğunda tek bir Ctrl+tıklama yeter. Tek bölmede yukarıdaki ayar geçerlidir, kenar çubuğu da yeni sekme açar.")),
         sw("ctrl-dbl-pane", p, s.ctrl_double_other_pane, |s, v| s.ctrl_double_other_pane = v),
     ));
     // (This PC opens Home, which lists the drives too; on by default since 1.3.1, the switch brings This PC back)
@@ -8803,6 +8905,7 @@ fn look(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         )),
         dl(card(p, L::MousePointerClick, t!("Açılınca pencereyi odakla"), Some(t!("Kapalıyken klavye Explorer'da kalır: oklarla dosyalar arasında gezinilir")), lsw("look-focus", p, l.look_focus_on_open, |s, v| s.look_focus_on_open = v))),
         dl(card(p, L::CircleX, t!("Başka pencereye geçince kapat"), Some(t!("Sabitlenmiş pencereler açık kalır")), lsw("look-lostfocus", p, l.look_close_on_lost_focus, |s, v| s.look_close_on_lost_focus = v))),
+        dl(card(p, L::Keyboard, t!("Önizlemenin tuşları listeden de çalışsın"), Some(t!("Önizlemede video ya da ses varken klavye listedeyse: K ya da P duraklatır ve oynatır, J ve L 10 saniye geri ve ileri gider, Q önizlemeyi kapatır. Bu harfler o sırada listede ad aramaz; yazmaya başladığınız bir adın içinde arar. Kapalıyken bu tuşlar önizlemeye tıklayınca çalışır.")), lsw("look-list-keys", p, l.look_keys_from_list, |s, v| s.look_keys_from_list = v))),
         dl(card(p, L::Zap, t!("Geçiş animasyonu"), None, lsw("look-transition", p, l.look_transition, |s, v| s.look_transition = v))),
         dl(card(p, L::RefreshCw, t!("Yeniden yükle düğmesi"), None, lsw("look-reload", p, l.look_show_reload, |s, v| s.look_show_reload = v))),
         dl(card(p, L::Maximize2, t!("Pencere her dosyaya uysun"), Some(t!("Ok tuşlarıyla başka bir dosyaya geçince pencere o dosyanın boyutunu alır. Kendiniz boyutlandırdığınız ya da ekranı kaplayan bir pencere olduğu gibi kalır. Kapalıyken pencere boyutunu korur.")), lsw("look-fit-each", p, l.look_fit_each_file, |s, v| s.look_fit_each_file = v))),
@@ -8913,6 +9016,70 @@ fn look(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         }),
     )));
     v
+}
+
+fn update_recent_rules(cx: &mut App, change: impl FnOnce(&mut Rules)) {
+    settings::update(cx, |s| {
+        let mut rules = Rules::read(&s.recent_excluded_exts, &s.recent_paused_exts);
+        change(&mut rules);
+        (s.recent_excluded_exts, s.recent_paused_exts) = rules.values();
+    });
+}
+
+fn add_recent_extensions(window: &mut Window, cx: &mut App) {
+    let ok = crate::prompt::Button::new(t!("Ekle"), crate::prompt::Kind::Primary, |text, _, cx| {
+        let added = normalize_exts(&text.unwrap_or_default());
+        if added.is_empty() || added.split(';').any(|ext| ext.ends_with('.') || ext.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])) {
+            return Err(t!("Geçerli bir dosya uzantısı girin.").to_string());
+        }
+        let current = &cx.global::<Settings>().recent_excluded_exts;
+        if added.split(';').all(|ext| current.split(';').any(|e| e == ext)) {
+            return Err(t!("Bu uzantılar zaten listede.").to_string());
+        }
+        update_recent_rules(cx, |rules| rules.add(&added));
+        Ok(())
+    });
+    crate::prompt::show(
+        t!("Dosya uzantısı ekle"),
+        Some(t!("Uzantıları virgülle ayırın. Örnek: .lock, .tmp, .bak").to_string()),
+        Some((String::new(), ".lock, .bak".to_string())),
+        vec![ok, crate::prompt::Button::cancel()],
+        window,
+        cx,
+    );
+}
+
+fn recent_extension_rows(p: &Palette, enabled: bool, rules: &Rules) -> Vec<AnyElement> {
+    let help = if enabled {
+        t!("Açık olan uzantılar gizlenir. Kapalı olanlar listede kalır.")
+    } else {
+        t!("Ana filtre kapalı. Seçimleriniz saklanır.")
+    };
+    let mut rows = vec![sub(
+        p,
+        t!("Son kullanılanlarda gizlenecek uzantılar"),
+        Some(help),
+        button("hm-recent-add", p, t!("Ekle"), add_recent_extensions),
+    )];
+    for (i, (ext, on)) in rules.entries.iter().enumerate() {
+        let active = *on;
+        let change = ext.clone();
+        let remove = ext.clone();
+        let controls = h_flex().gap_3().items_center()
+            .child(switch(("hm-recent-toggle", i), p, active, move |_, cx| {
+                update_recent_rules(cx, |r| r.set_active(&change, !active));
+            }))
+            .child(icon_button(("hm-recent-remove", i), p, L::X, t!("Listeden kaldır"), move |_, cx| {
+                update_recent_rules(cx, |r| r.remove(&remove));
+            }));
+        let hint = if enabled && !active {
+            rules.covered_by(ext).map(|other| format!("{} {other}", t!("Şu uzantı nedeniyle hâlâ gizli")))
+        } else {
+            None
+        };
+        rows.push(sub(p, ext, hint.as_deref(), controls.into_any_element()));
+    }
+    rows
 }
 
 /// "iso, .PSD ;; insv" → ".iso;.psd;.insv": dots added, lowercase, no duplicates.
@@ -9310,6 +9477,8 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     // (Explorer's own icon on the taskbar starts Explorer itself, which the switches above may not catch: issue 4618)
     #[cfg(windows)]
     out.push(crate::taskbar_pin::row(p, cx));
+    #[cfg(windows)]
+    out.push(crate::explorer_entry::row(p, cx));
     // The one switch for the jobs that need administrator rights (off by default; crate::admin_helper): Windows asks once when it is
     // turned on, and again when it is turned off (the helper and its task are removed then). Shown once a feature uses it
     // (`admin_helper::OFFERED`), or in a debug build, or when it is on already.
