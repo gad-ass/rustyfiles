@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
 
-use crate::doc::{Block, Document, Image, Span};
+use crate::doc::{Block, Document, Image, Level, Span};
 use crate::text::decode_entities;
 
 /// The most one entry of a container is read as (a bomb of a file does not fill the memory).
@@ -157,7 +157,7 @@ fn merge_spans(spans: Vec<Span>) -> Vec<Span> {
             continue;
         }
         match out.last_mut() {
-            Some(l) if l.bold == s.bold && l.italic == s.italic && l.code == s.code && l.strike == s.strike && l.link == s.link && l.text != "\n" && s.text != "\n" => l.text.push_str(&s.text),
+            Some(l) if l.bold == s.bold && l.italic == s.italic && l.code == s.code && l.strike == s.strike && l.level == s.level && l.link == s.link && l.text != "\n" && s.text != "\n" => l.text.push_str(&s.text),
             _ => out.push(s),
         }
     }
@@ -511,12 +511,13 @@ struct Style {
     italic: bool,
     code: bool,
     strike: bool,
+    level: Level,
     link: Option<String>,
 }
 
 impl Style {
     fn span(&self, text: &str) -> Span {
-        Span { text: text.to_string(), bold: self.bold, italic: self.italic, code: self.code, strike: self.strike, link: self.link.clone() }
+        Span { text: text.to_string(), bold: self.bold, italic: self.italic, code: self.code, strike: self.strike, level: self.level, link: self.link.clone() }
     }
 }
 
@@ -561,6 +562,9 @@ fn md_inline(nodes: &[markdown::mdast::Node], style: &mut Style, cx: &mut MdCx) 
                     "i" | "em" => style.italic = !closing,
                     "code" | "kbd" | "tt" => style.code = !closing,
                     "s" | "strike" | "del" => style.strike = !closing,
+                    "sup" | "sub" if closing => style.level = Level::Line,
+                    "sup" => style.level = Level::Above,
+                    "sub" => style.level = Level::Below,
                     _ => {}
                 }
             }
@@ -1033,6 +1037,8 @@ fn html_run(nodes: &[Node], out: &mut Vec<Block>, cur: &mut Vec<Span>, style: &S
                 "i" | "em" | "cite" | "var" | "dfn" => s.italic = true,
                 "code" | "kbd" | "samp" | "tt" => s.code = true,
                 "s" | "strike" | "del" => s.strike = true,
+                "sup" => s.level = Level::Above,
+                "sub" => s.level = Level::Below,
                 "a" => {
                     // (a link to another chapter names a file inside the book, which the new file is not beside)
                     let inside = |h: &str| matches!(cx.pictures, Pictures::Zip { .. }) && !h.split(['/', '?', '#']).next().unwrap_or("").contains(':');
@@ -1557,6 +1563,11 @@ fn docx_runs(parent: roxmltree::Node<'_, '_>, style: &Style, spans: &mut Vec<Spa
                     s.bold |= on("b");
                     s.italic |= on("i");
                     s.strike |= on("strike") || on("dstrike");
+                    match rpr.children().find(|c| is_el(*c, "vertAlign")).and_then(|c| attr(c, "val")) {
+                        Some("superscript") => s.level = Level::Above,
+                        Some("subscript") => s.level = Level::Below,
+                        _ => {}
+                    }
                     hidden = on("vanish");
                     if let Some(f) = rpr.children().find(|c| is_el(*c, "rFonts")) {
                         let font = attr(f, "ascii").unwrap_or("").to_ascii_lowercase();
@@ -1798,7 +1809,7 @@ pub fn epub(bytes: &[u8]) -> anyhow::Result<Document> {
 struct OdtCx {
     zip: Zip,
     /// text style name → (bold, italic, code)
-    text_styles: HashMap<String, (bool, bool, bool, bool)>,
+    text_styles: HashMap<String, (bool, bool, bool, bool, Level)>,
     /// paragraph style names that are code
     code_styles: Vec<String>,
     /// (list style name, level from 1) → ordered
@@ -1830,13 +1841,24 @@ pub fn odt(bytes: &[u8]) -> anyhow::Result<Document> {
             let bold = props.and_then(|p| attr(p, "font-weight")).is_some_and(|v| v == "bold" || v.parse::<u32>().is_ok_and(|w| w >= 600));
             let italic = props.and_then(|p| attr(p, "font-style")).is_some_and(|v| v == "italic" || v == "oblique");
             let strike = props.and_then(|p| attr(p, "text-line-through-style")).is_some_and(|v| v != "none");
+            // (`super 58%`, `sub 58%`, or how far as a percentage: `33% 58%`, `-33% 58%`, and `0% 100%` for on the line)
+            let level = match props.and_then(|p| attr(p, "text-position")).and_then(|v| v.split_whitespace().next()) {
+                Some("super") => Level::Above,
+                Some("sub") => Level::Below,
+                Some(v) => match v.trim_end_matches('%').parse::<f32>() {
+                    Ok(p) if p > 0.0 => Level::Above,
+                    Ok(p) if p < 0.0 => Level::Below,
+                    _ => Level::Line,
+                },
+                None => Level::Line,
+            };
             let font = props.and_then(|p| attr(p, "font-name")).unwrap_or("").to_ascii_lowercase();
             let code = font.contains("mono") || font.contains("courier") || font.contains("consolas");
             let lname = name.to_ascii_lowercase();
             if attr(st, "family") == Some("paragraph") && (code || lname.contains("preformatted") || lname.contains("source")) {
                 cx.code_styles.push(name.clone());
             }
-            cx.text_styles.insert(name, (bold, italic, code, strike));
+            cx.text_styles.insert(name, (bold, italic, code, strike, level));
         }
         for ls in d.descendants().filter(|n| is_el(*n, "list-style")) {
             let name = attr(ls, "name").unwrap_or("").to_string();
@@ -1976,11 +1998,14 @@ fn odt_inline(parent: roxmltree::Node<'_, '_>, style: &Style, spans: &mut Vec<Sp
         match n.tag_name().name() {
             "span" => {
                 let mut s = style.clone();
-                if let Some(&(b, i, c, x)) = attr(n, "style-name").and_then(|name| cx.text_styles.get(name)) {
+                if let Some(&(b, i, c, x, level)) = attr(n, "style-name").and_then(|name| cx.text_styles.get(name)) {
                     s.bold |= b;
                     s.italic |= i;
                     s.code |= c;
                     s.strike |= x;
+                    if level != Level::Line {
+                        s.level = level;
+                    }
                 }
                 odt_inline(n, &s, spans, images, cx);
             }

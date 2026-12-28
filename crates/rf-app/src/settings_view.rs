@@ -5841,6 +5841,23 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         Some(t!("Önizleme PDF'leri DirectLook gibi kendisi çizer; kurulu PDF programının önizlemesi (araç çubuğu, araması) kullanılmaz")),
         sw("preview-pdf-own", p, s.preview_pdf_own, |s, v| s.preview_pdf_own = v),
     )));
+    v.push((ag(AppearanceGroup::Preview), card(
+        p,
+        L::FileText,
+        t!("Office dosyalarını rustyfiles okusun"),
+        Some(t!("Bu dosyalar Office önizlemesi yerine rustyfiles'ın okuduğu metinle hemen gösterilir; internetten indirilen dosyalar her zaman")),
+        dropdown(
+            "preview-office-reader",
+            p,
+            s.preview_office_reader,
+            vec![
+                (crate::settings::OfficeReader::Downloaded, t!("Yalnızca indirilenler").into()),
+                (crate::settings::OfficeReader::Sheets, t!("Excel dosyaları").into()),
+                (crate::settings::OfficeReader::All, t!("Tüm Office dosyaları").into()),
+            ],
+            |s, v| s.preview_office_reader = v,
+        ),
+    )));
     // Window › Windows' own icons (design 1.2.4, M22): the three switches for Windows' own pictures meet here; they were on the
     // Sidebar, Toolbar and right-click menu pages. The File Explorer look has them anyway: there they are dimmed and say so (they
     // were left out, and people did not find them again)
