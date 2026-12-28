@@ -6819,6 +6819,7 @@ dependencies = [
  "gpui",
  "log",
  "parking_lot 0.12.5",
+ "rf-convert",
  "rf-core",
  "rf-i18n",
  "rf-linux",

@@ -94,6 +94,13 @@ impl Opened {
         Ok(Opened { source: None, pixels: Pixels::Frames(frames), whole, drawn_at: None })
     }
 
+    /// See [`rf_convert::Frame::keep_middle`].
+    pub fn keep_middle(&mut self, size: (u32, u32)) {
+        if let Pixels::Frames(frames) = &mut self.pixels {
+            frames.iter_mut().for_each(|f| f.keep_middle(size));
+        }
+    }
+
     /// Whether [`Opened::open`] would read the same for these options: if not, the source has to be opened again.
     pub fn serves(&self, format: PictureFormat, options: &PictureOptions) -> bool {
         let deep = match self.pixels {

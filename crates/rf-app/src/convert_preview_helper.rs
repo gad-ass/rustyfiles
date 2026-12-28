@@ -6,7 +6,7 @@
 //! of a picture the converter takes.
 //!
 //! WHAT IT HOLDS. One picture, decoded: trying another quality or size does not read the file again, unless another program has written
-//! it since. Its memory goes when it ends.
+//! it since. And what became of it last: looking at another part of that does not make it again. Its memory goes when it ends.
 //!
 //! HOW MUCH IT TAKES. At most half of the processors, at a priority below normal: the file manager and whatever else is open go first.
 
@@ -14,7 +14,7 @@ use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
 
 use anyhow::{Context as _, ensure};
-use rf_convert::PictureFormat;
+use rf_convert::{PictureFormat, PictureOptions};
 use rf_win::convert::Opened;
 
 use crate::convert_preview::{Answer, Ask, Shown, Source, Target, read_ask, write_answer};
@@ -68,6 +68,15 @@ struct Held {
     source: Source,
     stamp: Option<Stamp>,
     opened: Opened,
+    made: Option<Made>,
+}
+
+/// What the picture became.
+struct Made {
+    to: Target,
+    bytes: u64,
+    /// The result read back; `None` when it cannot be shown here.
+    after: Option<Opened>,
 }
 
 /// When a file was written and how large it is.
@@ -88,11 +97,21 @@ fn shown(ask: &Ask, held: &mut Option<Held>) -> anyhow::Result<Shown> {
         // (the old one goes first: two large pictures at once are not needed)
         *held = None;
         ensure!(allowed(path), "not a picture that can be read");
-        *held = Some(Held { source: ask.source.clone(), stamp: now, opened: Opened::open(path, format, options)? });
+        *held = Some(Held { source: ask.source.clone(), stamp: now, opened: Opened::open(path, format, options)?, made: None });
     }
-    let before = &held.as_ref().context("no picture")?.opened;
-    let bytes = before.encode(format, options)?;
-    let after = Opened::of_bytes(&bytes).ok();
+    let Held { opened: before, made, .. } = held.as_mut().context("no picture")?;
+    if made.as_ref().is_none_or(|m| m.to != ask.to) {
+        *made = None;
+        let bytes = before.encode(format, options)?;
+        let mut after = Opened::of_bytes(&bytes).ok();
+        // An icon is a square with the picture in the middle of it: only the picture is compared, not what is above and below it.
+        if format == PictureFormat::Ico && let Some(after) = &mut after {
+            let side = after.size().0;
+            after.keep_middle(rf_convert::written_size(before.size(), format, &PictureOptions { max_side: Some(side), ..*options }));
+        }
+        *made = Some(Made { to: ask.to.clone(), bytes: bytes.len() as u64, after });
+    }
+    let Made { bytes, after, .. } = made.as_ref().context("no result")?;
     let from = before.size();
     let size = after.as_ref().map_or_else(|| rf_convert::written_size(from, format, options), Opened::size);
     let (part, (w, h)) = ask.view.cut(size);
@@ -103,13 +122,15 @@ fn shown(ask: &Ask, held: &mut Option<Held>) -> anyhow::Result<Shown> {
         (at, (f64::from(len) * scale).max(1.0).min(f64::from(source) - at))
     };
     let ((x, pw), (y, ph)) = (along(part[0], part[2], size.0, from.0), along(part[1], part[3], size.1, from.1));
-    Ok(Shown {
-        from,
-        size,
-        bytes: bytes.len() as u64,
-        before: before.cut([x, y, pw, ph], w, h)?,
-        after: after.map(|a| a.cut(part.map(f64::from), w, h)).transpose()?,
-    })
+    let before = before.cut([x, y, pw, ph], w, h)?;
+    let mut after = after.as_ref().map(|a| a.cut(part.map(f64::from), w, h)).transpose()?;
+    // Windows' AVIF codec gives every picture without its see-through parts, which are in the file: they are taken from the source.
+    if format == PictureFormat::Avif && let Some(after) = &mut after {
+        for (a, b) in after.data.chunks_exact_mut(4).zip(before.data.chunks_exact(4)) {
+            a[3] = b[3];
+        }
+    }
+    Ok(Shown { from, size, bytes: *bytes, before, after })
 }
 
 fn allowed(path: &Path) -> bool {
@@ -186,6 +207,18 @@ mod tests {
         let s = shown(&ask(&source, "webp", black, [0.5, 0.0, 0.5, 1.0]), &mut held).unwrap();
         assert_eq!((s.before.width, s.before.height), (50, 50));
         assert!(s.before.data.chunks_exact(4).skip(10).step_by(50).all(|p| p == [0, 0, 255, 255]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_icon_is_compared_without_the_empty_part_of_its_square() {
+        let dir = folder("icon");
+        let source = dir.join("wide.png");
+        image::RgbaImage::from_pixel(200, 100, image::Rgba([255, 0, 0, 255])).save(&source).unwrap();
+        let small = PictureOptions { max_side: Some(64), ..Default::default() };
+        let s = shown(&ask(&source, "ico", small, [0.0, 0.0, 1.0, 1.0]), &mut None).unwrap();
+        assert_eq!(s.size, (64, 32));
+        assert!(s.after.unwrap().data.chunks_exact(4).all(|p| p[3] == 255), "no see-through margin");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

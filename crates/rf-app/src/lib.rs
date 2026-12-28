@@ -26,14 +26,17 @@ mod admin_helper;
 mod torrent_choice;
 mod state_api;
 mod convert_audio;
-pub mod convert_preview;
+mod convert_preview;
 mod convert_preview_helper;
 mod convert_cli;
 mod copy_cli;
 mod convert_defaults;
+mod convert_pictures;
 mod convert_ring;
+mod convert_split;
 mod convert_table;
 mod convert_video;
+mod convert_window;
 #[cfg(windows)]
 mod convert_video_helper;
 #[cfg(windows)]

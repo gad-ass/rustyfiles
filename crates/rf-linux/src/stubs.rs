@@ -1764,6 +1764,11 @@ pub mod convert {
             Ok(Opened { source: None, frames: vec![still(image::load_from_memory(bytes)?)], whole: false })
         }
 
+        /// See [`rf_convert::Frame::keep_middle`].
+        pub fn keep_middle(&mut self, size: (u32, u32)) {
+            self.frames.iter_mut().for_each(|f| f.keep_middle(size));
+        }
+
         /// Whether [`Opened::open`] would read the same for these options: if not, the source has to be opened again.
         pub fn serves(&self, format: PictureFormat, options: &PictureOptions) -> bool {
             self.whole || !wants_animation(format, options)
