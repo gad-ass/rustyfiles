@@ -1485,6 +1485,14 @@ impl StartView {
         cx.notify();
     }
 
+    /// Left and Right belong to the panel and not to the search field: the power question, the letters, a cursor among the pinned apps or
+    /// the recommended entries.
+    fn takes_sideways(&self) -> bool {
+        matches!(self.power, PowerMenu::Confirming(_))
+            || self.alphabet.is_some()
+            || (self.query.trim().is_empty() && self.page == Page::Home && self.spot.is_some())
+    }
+
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = ev.keystroke.key.as_str();
         if !self.open() {
@@ -1939,6 +1947,15 @@ impl Render for StartView {
             .text_color(pal.text().hsla())
             .text_size(px(13.))
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| this.on_key(ev, window, cx)))
+            // The field binds Left and Right to its own caret, and a key that a binding took never reaches `capture_key_down`: with a pinned
+            // app picked by Down, the two moved the caret of the empty field and the cursor stayed where it was.
+            .capture_action(cx.listener(|this, edit: &rf_ui::input::Edit, window, cx| {
+                let rf_ui::input::Edit::Move { key: key @ ("left" | "right"), extend: false } = *edit else { return };
+                if this.takes_sideways() {
+                    let keystroke = gpui::Keystroke { key: key.into(), ..Default::default() };
+                    this.on_key(&KeyDownEvent { keystroke, is_held: false, prefer_character_input: false }, window, cx);
+                }
+            }))
             // a click anywhere in the panel leaves the keyboard in the field: typing goes there wherever the click was
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.focus_field(window, cx)))
             .children(wash)

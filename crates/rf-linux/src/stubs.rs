@@ -994,8 +994,8 @@ pub mod preview_host {
         pub position: f64,
         pub duration: f64,
     }
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum MediaEvent { Playing(bool), DoubleClick }
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum MediaEvent { Playing(bool), DoubleClick, Failed(std::path::PathBuf) }
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum HandlerLookup {
         Found(u32),
