@@ -472,6 +472,19 @@ fn theme_picture(theme: Option<PathBuf>, root: Option<RootKind>) -> Option<PathB
     theme.filter(|_| root.is_none())
 }
 
+/// Windows' own pictures for the roots and the folders: the Explorer look's, or the other look's with its switch on (issue 1211).
+fn windows_icons(cx: &App) -> bool {
+    let s = cx.global::<crate::settings::Settings>();
+    s.windows_file_explorer_theme || s.sidebar_windows_icons
+}
+
+/// Whether the tree's folders without an icon of their own show Windows' plain folder, as the file list does: with Windows' own
+/// icons on in the sidebar. `replaced`: a theme or an icon pack draws the folders, and the outline stands in until its picture has
+/// come. Pure.
+fn windows_folder(windows_icons: bool, replaced: bool) -> bool {
+    windows_icons && !replaced
+}
+
 /// Freedesktop names for tree roots, so a drive row is a disk or a CD rather than a folder.
 fn root_icon_names(kind: RootKind) -> &'static [&'static str] {
     match kind {
@@ -1123,6 +1136,21 @@ impl SidebarTree {
         }
     }
 
+    /// Windows' plain folder, when the rows show it ([`windows_folder`]). It is one picture for all of them, made once from a stand-in:
+    /// Windows is not asked about each folder. Asked for before a branch is opened too, or the first one opened showed the
+    /// outlines for a moment.
+    fn plain_folder(&self, cx: &mut Context<Self>) -> Option<std::sync::Arc<gpui::RenderImage>> {
+        let replaced = crate::themes::folder_icon_file(false).is_some()
+            || matches!(crate::settings::icon_theme(), crate::settings::IconThemePref::Freedesktop);
+        if !windows_folder(windows_icons(cx), replaced) {
+            return None;
+        }
+        let px = crate::workspace::sidebar_icon_px(cx.global::<crate::settings::Settings>()) as u32;
+        // (asked as the pinned folders above are: Windows' own 16 px drawing is a little larger than theirs)
+        let folder = rf_win::thumbs::stand_in(true, "");
+        self.images.update(cx, |c, cx| c.shell_icon_ui(&folder.to_string_lossy(), px, cx))
+    }
+
     fn render_row(&self, ix: usize, row: Row, frame: &Frame, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let Frame { mark, focused, now, aside } = *frame;
         let mut info = self.model.info(&row, now);
@@ -1166,11 +1194,10 @@ impl SidebarTree {
         let (dir, name) = (info.path.parent().unwrap_or_else(|| std::path::Path::new("")), info.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
         let e = rf_core::Entry::new(&name, rf_core::EntryKind::Dir, 0, 0, 0, 0x10 | 0x1);
         // The theme's picture comes first, before a pack and a folder's own icon, as it does in the file list.
-        let themed = theme_picture(crate::themes::folder_icon_file(false), root);
-        // (a hidden folder's is as faint as its outline would be)
-        let faint = hidden && themed.is_some();
+        let theme_file = theme_picture(crate::themes::folder_icon_file(false), root);
+        let themed = theme_file.is_some();
         // Pack lookup (including `desktop.ini`) runs on a worker. The shell call stays the native path when no pack is active.
-        let folder_picture = if let Some(file) = themed {
+        let folder_picture = if let Some(file) = theme_file {
             let px = crate::image_cache::ui_px(crate::workspace::sidebar_icon_px(cx.global::<crate::settings::Settings>()) as u32);
             self.images.update(cx, |c, cx| c.theme_icon(file, px, cx))
         } else if freedesktop {
@@ -1192,12 +1219,11 @@ impl SidebarTree {
             None
         };
         let tag_dot = info.path.parent().and_then(|_| crate::tags::first_color(info.path, cx));
-        // Windows' own pictures for the roots: the Explorer look's, or the other look's with its switch on (issue 1211)
-        let windows_icons = {
-            let s = cx.global::<crate::settings::Settings>();
-            s.windows_file_explorer_theme || s.sidebar_windows_icons
-        };
+        let windows_icons = windows_icons(cx);
         let icon_px = crate::workspace::sidebar_icon_px(cx.global::<crate::settings::Settings>());
+        let plain_folder = (folder_picture.is_none() && root.is_none()).then(|| self.plain_folder(cx)).flatten();
+        // (a hidden folder's is as faint as its outline would be)
+        let faint = hidden && (themed || plain_folder.is_some());
         let root_drive_icon = (windows_icons
             && matches!(root, Some(RootKind::Fixed | RootKind::Removable | RootKind::Network | RootKind::Optical)))
         .then(|| {
@@ -1290,7 +1316,7 @@ impl SidebarTree {
                     .relative()
                     .size(px(icon_px))
                     .flex_shrink_0()
-                    .child(match folder_picture.or(root_drive_icon) {
+                    .child(match folder_picture.or(plain_folder).or(root_drive_icon) {
                         // an animated pack icon plays only with an element id (scoped to this row's id)
                         Some(picture) if picture.frame_count() > 1 => img(picture).size(px(icon_px)).id("anim-icon").into_any_element(),
                         Some(picture) => img(picture).size(px(icon_px)).when(faint, |d| d.opacity(0.55)).into_any_element(),
@@ -1390,6 +1416,7 @@ impl SidebarTree {
 impl Render for SidebarTree {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::for_window(window);
+        self.plain_folder(cx);
         self.row_h = tree_row_h(cx.global::<crate::settings::Settings>());
         self.taller = self.taller_rows(f32::from(window.rem_size()), cx);
         let now = self.now();
@@ -1622,6 +1649,9 @@ impl Workspace {
         let key = norm(path);
         let view = self.side_tree.pins.get(&key)?.0.clone();
         let (open, can_open, slow) = view.read(cx).pin_state();
+        if can_open && !open {
+            view.update(cx, |t, cx| t.plain_folder(cx));
+        }
         let (pressed, tip) = (p.pressed, SharedString::from(key));
         let arrow = div()
             .id(SharedString::from(format!("sb-pin-arrow-{tip}")))
@@ -1926,6 +1956,14 @@ mod tests {
             assert_eq!(theme_picture(Some(file.clone()), Some(root)), None, "a root keeps its own icon");
         }
         assert_eq!(theme_picture(None, None), None);
+    }
+
+    #[test]
+    fn tree_folders_take_windows_picture_only_when_switched_on() {
+        use super::windows_folder;
+        assert!(windows_folder(true, false));
+        assert!(!windows_folder(false, false), "switched off: the outline stays");
+        assert!(!windows_folder(true, true), "a theme or an icon pack comes first");
     }
 
     /// A folder that is in several trees is shown in one: the one it was clicked in, else the pinned folder closest to it.
