@@ -1,0 +1,35 @@
+name: Fork tests
+
+# Only on this fork's ci/ branches: the whole workspace's tests on a clean runner before a pull request is opened or updated.
+on:
+  push:
+    branches: ["ci/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test
+      - name: Test
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --workspace --no-fail-fast 2>&1 | tee tests.txt
+      - name: Counts
+        if: always()
+        shell: bash
+        run: |
+          awk '/^test result:/ {p+=$4; f+=$6; i+=$8} END {print "passed " p ", failed " f ", ignored " i}' tests.txt | tee -a "$GITHUB_STEP_SUMMARY"
+          grep -E '^test .* FAILED$' tests.txt | sort -u | tee -a "$GITHUB_STEP_SUMMARY" || true
