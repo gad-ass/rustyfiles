@@ -572,6 +572,39 @@ fn list_stripe(p: &Palette, row_h: Pixels) -> Div {
     div().absolute().h(row_h - px(4.)).rounded(theme::RADIUS_SM).bg(p.stripe())
 }
 
+/// Whether the shading goes on below the last item (Settings › "Extend stripes to empty space", issue 7292).
+fn stripes_go_on(cx: &App) -> bool {
+    let s = cx.global::<crate::settings::Settings>();
+    s.alternating_rows && s.alternating_rows_fill
+}
+
+/// The tops of the shaded lines below the last one, for a last line from `top` that is `line` high, down to `end`. `odd`: the last line
+/// is a shaded one, so the first below it is not.
+fn stripe_tops(top: f32, line: f32, end: f32, odd: bool) -> Vec<f32> {
+    if line < 1. {
+        return Vec::new();
+    }
+    (if odd { 2 } else { 1 }..).step_by(2).map(|i| top + line * i as f32).take_while(|y| *y < end).collect()
+}
+
+/// The shaded lines of the empty space below a list (issue 7292), drawn by the last line: they are as wide as it is, stand where the next
+/// lines would and move with it as the list scrolls. The list cuts them off at its own edge. `gap`: what a stripe is lower than its line.
+fn stripes_below(p: &Palette, odd: bool, gap: f32) -> impl IntoElement {
+    let color = p.stripe();
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let end = f32::from(window.content_mask().bounds.bottom());
+            for y in stripe_tops(f32::from(bounds.top()), f32::from(bounds.size.height), end, odd) {
+                let stripe = Bounds::new(point(bounds.left(), px(y)), size(bounds.size.width, bounds.size.height - px(gap)));
+                window.paint_quad(fill(stripe, color).corner_radii(theme::RADIUS_SM));
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
 /// For a line of the List (`striped`: it is one of the shaded lines): whether it gets the stripe and the fill of its hovered tiles.
 /// A hovered tile is as dark as a hovered tile of a shaded line, on either line: the plain hover was the stripe's own shade, and a
 /// hovered tile on a plain line looked like a shaded one.
@@ -946,6 +979,15 @@ fn marquee_pitch(contents_h: Option<f32>, lines: usize, nominal: f32) -> f32 {
 
 #[cfg(test)]
 mod marquee_ctrl_tests {
+    #[test]
+    fn the_stripes_go_on_below_the_last_line_in_turn() {
+        // the last line from 100 to 130, the list down to 230
+        assert_eq!(super::stripe_tops(100., 30., 230., false), [130., 190.], "after a plain line the next one is shaded");
+        assert_eq!(super::stripe_tops(100., 30., 230., true), [160., 220.], "after a shaded line the next one is plain");
+        assert!(super::stripe_tops(210., 30., 230., false).is_empty(), "no room below");
+        assert!(super::stripe_tops(0., 0., 230., false).is_empty(), "not laid out yet");
+    }
+
     use super::{marquee_pitch, marquee_selection, tail_lines};
     use std::collections::HashSet;
 
@@ -1493,6 +1535,26 @@ struct SidewaysDrag;
 impl Render for ColumnGhost {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
+    }
+}
+
+/// The keys the shown preview knows, as it told (`ToApp::Keys`): empty unless "Preview keys work from the list" is on.
+pub static QUICK_LOOK_KEYS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Whether a plain key typed in the list is the preview's. Inside a name being typed it is a letter of that name.
+fn is_previews_key(key: &str, keys: &[String], typing: bool) -> bool {
+    !typing && keys.iter().any(|k| k == key)
+}
+
+#[cfg(test)]
+mod preview_key_tests {
+    #[test]
+    fn a_key_the_preview_knows_is_a_letter_inside_a_name() {
+        let film = ["k", "p", "j", "l", "q"].map(String::from);
+        assert!(super::is_previews_key("l", &film, false));
+        assert!(!super::is_previews_key("l", &film, true), "\"al\" is being typed");
+        assert!(!super::is_previews_key("a", &film, false), "not one of its keys: looks for a name");
+        assert!(!super::is_previews_key("l", &[], false), "a picture, or the switch is off");
     }
 }
 
@@ -3682,6 +3744,7 @@ impl FolderView {
         let hover_select = cx.global::<crate::settings::Settings>().select_on_hover;
         let ext = ExtDisplay::from_settings(cx.global::<crate::settings::Settings>());
         let alternating = cx.global::<crate::settings::Settings>().alternating_rows;
+        let go_on = stripes_go_on(cx);
         let heat_now = cx.global::<crate::settings::Settings>().heatmap.then(now_ms);
         let p = Palette::for_window(window);
         let row_icons = icons::RowIcons::new(cx.global::<crate::settings::Settings>(), p.dark, px(COL_ROW_H));
@@ -3760,6 +3823,7 @@ impl FolderView {
                     .when(selected, |d| d.bg(theme::selected_item(&p, cx)).child(theme::selection_pill(&p)))
                     // Settings → "Alternating row colors", as in Details
                     .when(!selected && alternating && vi % 2 == 1, |d| d.bg(p.stripe()))
+                    .when(go_on && vi + 1 == self.visible.len(), |d| d.child(stripes_below(&p, vi % 2 == 1, 0.)))
                     // the "Recent changes heatmap" (Sort and group menu), as in Details
                     .when_some(heat.filter(|_| !selected), |d, h| d.bg(h))
                     .when(!selected, |d| d.hover(|s| s.bg(if alternating { p.stripe_hover() } else { p.hover })))
@@ -3783,7 +3847,7 @@ impl FolderView {
                         // (the menu waits for the release, as in the other layouts, so that the right button can drag too: issue 4254)
                         cx.listener(move |this, ev: &MouseDownEvent, window, cx| this.on_row_right_down(vi, ev.position, window, cx)),
                     )
-                    .on_mouse_down(MouseButton::Middle, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.middle_open(vi, ev.modifiers.shift, ev.position, cx)))
+                    .on_mouse_down(MouseButton::Middle, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.middle_open(vi, ev.modifiers, ev.position, cx)))
                     .when_some(self.path_of(ei), |d, path| file_drop_target(d, path, is_dir, &p, Some(cx.entity().downgrade())))
                     .map(|d| file_drag_source(d, self.own_drag(ei), cx))
                     .on_hover(cx.listener(move |this, on: &bool, window, cx| {
@@ -7738,7 +7802,7 @@ impl FolderView {
         // last column's end or the view's right edge
         let alternating = cx.global::<crate::settings::Settings>().alternating_rows;
         let stripe_w = px(total.max(width) - 2. * LIST_PAD_LEFT);
-        let stripes: Vec<Div> = (1..rows.min(count))
+        let stripes: Vec<Div> = (1..if stripes_go_on(cx) && count > 0 { rows } else { rows.min(count) })
             .step_by(2)
             .filter(|_| alternating)
             .map(|line| list_stripe(&g.p, row_h).top(px(LIST_PAD_TOP) + row_h * line as f32).left(px(LIST_PAD_LEFT)).w(stripe_w))
@@ -7766,6 +7830,10 @@ impl FolderView {
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
                 let d = ev.delta.pixel_delta(window.line_height());
                 if d.x.abs() > px(0.5) || d.y.abs() < px(0.5) {
+                    return;
+                }
+                // (the wheel held and moved is a hand on the list: down is not sideways)
+                if rf_ui::wheel_pan::sending() {
                     return;
                 }
                 let base = this.scroll.0.borrow().base_handle.clone();
@@ -8080,6 +8148,7 @@ impl FolderView {
         let mut g = GridCellCtx { hover_select, p, tile_w, row_h, thumb_px, style, visual_px, ext, renamed, hover: p.hover, compare_marks, heat_now: cx.global::<crate::settings::Settings>().heatmap.then(now_ms), a11y: window.is_a11y_active() };
         // the row of tiles (by its first tile) that the lines above have drawn already
         let mut drawn = None;
+        let go_on = style == GridStyle::List && stripes_go_on(cx);
         for row in range {
             // (start, how many, the slice of the row) in the grouped Grid; a whole row of `cols` otherwise
             let (start, len, part) = match units.as_ref().map(|u| u.0.get(row).cloned()) {
@@ -8112,7 +8181,8 @@ impl FolderView {
                 .h(self.grid_row_h())
                 .gap(GRID_GAP)
                 .items_start()
-                .when(striped, |d| d.child(list_stripe(&p, row_h).top_0().left_0().right_0()));
+                .when(striped, |d| d.child(list_stripe(&p, row_h).top_0().left_0().right_0()))
+                .when(go_on && start + len >= self.visible.len(), |d| d.child(stripes_below(&p, (start / cols) % 2 == 1, 4.)));
             for c in 0..len {
                 let Some(cell) = self.grid_cell(start + c, part, &g, window, cx) else { break };
                 r = r.child(cell);
@@ -8733,7 +8803,7 @@ impl FolderView {
                 MouseButton::Right,
                 cx.listener(move |this, ev: &MouseDownEvent, window, cx| this.on_row_right_down(vi, ev.position, window, cx)),
             )
-            .on_mouse_down(MouseButton::Middle, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.middle_open(vi, ev.modifiers.shift, ev.position, cx)))
+            .on_mouse_down(MouseButton::Middle, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.middle_open(vi, ev.modifiers, ev.position, cx)))
             .when_some(self.path_of(ei), |d, path| file_drop_target(d, path, e.is_dir(), &p, Some(cx.entity().downgrade())))
             .map(|d| file_drag_source(d, self.own_drag(ei), cx))
             // Settings → "Select files and folders on hover"; in a sliced row the tile's fill follows the whole tile.
@@ -8872,7 +8942,7 @@ impl FolderView {
         let folderish = folderish || self.network_place_at(ei).is_some();
         match ctrl_double_action(self.ctrl_double_on(cx), ev.modifiers.control, double, self.picking, folderish) {
             CtrlDouble::NewTab => {
-                self.open_beside(vi, self.ctrl_double_to_other_pane(cx), ev.modifiers.shift, ev.position, cx);
+                self.open_beside(vi, self.ctrl_double_to_other_pane(cx), ev.modifiers, ev.position, cx);
                 return;
             }
             CtrlDouble::OpenEntry => {
@@ -9801,6 +9871,19 @@ impl FolderView {
         let now = Instant::now();
         if ev.keystroke.key == "space" {
             self.space_key_at = Some(now);
+        }
+        // A key of the preview on the screen (a video's K, J, L): it goes there and the keyboard stays here
+        if !m.shift && !altgr && QUICK_LOOK_OPEN.load(Ordering::Relaxed) {
+            let typing = !self.typeahead.0.is_empty() && now.duration_since(self.typeahead.1) <= TYPEAHEAD_PAUSE;
+            let theirs = is_previews_key(&ev.keystroke.key, &QUICK_LOOK_KEYS.lock().unwrap_or_else(|e| e.into_inner()), typing);
+            if theirs {
+                // (held down, a key is one press)
+                if !ev.is_held {
+                    crate::look::ipc::send_key(&ev.keystroke.key);
+                }
+                cx.stop_propagation();
+                return;
+            }
         }
         // Settings → "tc_keys", Total Commander's keys: Space marks or unmarks the item under the cursor (it stays), * marks all or
         // none, F3 is the preview (Space's, upstream). The list has the keyboard here, so a text box never gets these; a name being
@@ -10875,12 +10958,13 @@ impl FolderView {
     }
 
     /// A middle click on a file opens the convert ring around the pointer for it, or for the selection when the file is part of it
-    /// (the user, 2026-12-10: "mouse orta tık mı yapsak?"). `at` in window coordinates. False when the converter has nothing for them.
-    fn open_ring_by_click(&mut self, ei: u32, at: Point<Pixels>, cx: &mut Context<Self>) -> bool {
+    /// (the user, 2026-12-10: "mouse orta tık mı yapsak?"). `at` in window coordinates. False when the converter has nothing for them,
+    /// and when another click is chosen for it in Settings.
+    fn open_ring_by_click(&mut self, ei: u32, keys: Modifiers, at: Point<Pixels>, cx: &mut Context<Self>) -> bool {
         use crate::convert_ring as cr;
         let menu = &cx.global::<crate::settings::Settings>().menu;
         // (the ring has its own switch and the context menu Convert switch only hides the menu row so it must not stop the ring: issue 4056)
-        if !menu.convert_ring || self.ring.open.is_some() {
+        if !menu.convert_ring || !menu.convert_ring_click.is(keys.control, keys.shift, keys.alt) || self.ring.open.is_some() {
             return false;
         }
         let paths = if self.selected.contains(&ei) { self.selection_paths() } else { self.path_of(ei).into_iter().collect() };
@@ -10982,8 +11066,8 @@ impl FolderView {
     /// A wheel click on a folder opens it in a new tab, in front or behind as Settings › "Always switch to a folder opened in a new tab" says;
     /// with Shift held, the other way this once, as in browsers: a key that turns the choice
     /// round for one click.
-    fn middle_open(&mut self, vi: usize, shift: bool, at: Point<Pixels>, cx: &mut Context<Self>) {
-        self.open_beside(vi, false, shift, at, cx);
+    fn middle_open(&mut self, vi: usize, keys: Modifiers, at: Point<Pixels>, cx: &mut Context<Self>) {
+        self.open_beside(vi, false, keys, at, cx);
     }
 
     /// Whether Ctrl+double-click on a folder goes to the other pane (`ctrl_double_other_pane`) and not to a new tab.
@@ -10997,12 +11081,12 @@ impl FolderView {
     }
 
     /// Opens the item at `vi` in the other pane of a split tab (`other_pane`), or in a new tab.
-    fn open_beside(&mut self, vi: usize, other_pane: bool, shift: bool, at: Point<Pixels>, cx: &mut Context<Self>) {
+    fn open_beside(&mut self, vi: usize, other_pane: bool, keys: Modifiers, at: Point<Pixels>, cx: &mut Context<Self>) {
         let Some(&ei) = self.visible.get(vi) else {
             self.middle_item_hit = true;
             return;
         };
-        let front = cx.global::<crate::settings::Settings>().focus_new_tab != shift;
+        let front = cx.global::<crate::settings::Settings>().focus_new_tab != keys.shift;
         let tab: fn(Location) -> FolderEvent = match (other_pane, front) {
             (true, _) => FolderEvent::OpenInOtherPane,
             (false, true) => FolderEvent::OpenInFrontTab,
@@ -11034,7 +11118,7 @@ impl FolderView {
                 }
             })
             .detach();
-        } else if self.open_ring_by_click(ei, at, cx) {
+        } else if self.open_ring_by_click(ei, keys, at, cx) {
             // a file: its convert ring (the wheel's own auto-scroll is not started under it)
             cx.stop_propagation();
         } else {
@@ -12304,6 +12388,7 @@ impl FolderView {
             self.name_targets.clear();
         }
         let alternating = prefs.alternating_rows;
+        let go_on = stripes_go_on(cx);
         let grid_lines = prefs.grid_lines;
         let size_step = prefs.size_column_unit.step();
         let single_click = prefs.single_click;
@@ -12366,6 +12451,8 @@ impl FolderView {
                                 .child(crate::i18n::td(&label))
                                 .child(div().text_color(p.text_tertiary).child(format!("{n}")))
                                 .child(div().flex_1().h(px(1.)).bg(p.divider))
+                                // (the last group is folded)
+                                .when(go_on && r + 1 == total, |d| d.relative().child(stripes_below(&p, false, 0.)))
                                 .into_any_element(),
                         );
                         continue;
@@ -12588,6 +12675,7 @@ impl FolderView {
                 // (any hovered row takes the stripe's hover: the plain hover was the stripe's own shade, a hovered plain row looked
                 // like a striped one)
                 .when(!selected && alternating && vi % 2 == 1, |d| d.bg(p.stripe()))
+                .when(go_on && r + 1 == total, |d| d.child(stripes_below(&p, vi % 2 == 1, 0.)))
                 // the "Recent changes heatmap" (Sort and group menu): over the stripe, under the hover
                 .when_some(heat.filter(|_| !selected), |d, h| d.bg(h))
                 .when(!selected, |d| d.hover(|s| s.bg(if alternating { p.stripe_hover() } else { p.hover })))
@@ -12641,7 +12729,7 @@ impl FolderView {
                         window.focus(&this.focus, cx);
                         this.up(cx);
                     } else if !names_only || hit_name {
-                        this.middle_open(vi, ev.modifiers.shift, ev.position, cx);
+                        this.middle_open(vi, ev.modifiers, ev.position, cx);
                     }
                 }))
                 .child(
@@ -13238,7 +13326,8 @@ impl FolderView {
                                         // (a wheel set to one screen at a time: a page is the width and the height of the list)
                                     };
                                     let dx = if x != 0. { x } else if ev.modifiers.shift { y } else { 0. };
-                                    if dx == 0. {
+                                    // (the wheel held and moved down says a trace of sideways, see `rf_ui::wheel_pan`)
+                                    if dx.abs() < 0.01 {
                                         return;
                                     }
                                     let used = side
@@ -13246,7 +13335,7 @@ impl FolderView {
                                             if v.view_mode != ViewMode::Details || v.sideways_most(cx) < 1. {
                                                 return false;
                                             }
-                                            let to = v.h_off - dx;
+                                            let to = v.h_off + crate::rtl::scrolled_along(dx, ev.modifiers.shift, gpui::layout_rtl());
                                             v.scroll_sideways_to(to, cx);
                                             true
                                         })
@@ -14061,7 +14150,7 @@ impl FolderView {
                     .on_click(cx.listener(move |this, _, _, cx| this.navigate(Location::Tag(id), cx)))
                     .on_mouse_down(MouseButton::Right, move |_: &MouseDownEvent, window, cx| {
                         cx.stop_propagation();
-                        if let Some(items) = crate::tags::sidebar_menu(id, &cx.global::<crate::tags::Tags>().0) {
+                        if let Some(items) = crate::tags::place_menu(id, cx) {
                             crate::fluent_menu::show_context(crate::fluent_menu::Menu { quick: Vec::new(), items }, window.mouse_position(), window, cx);
                         }
                     }),
@@ -15980,6 +16069,7 @@ fn static_column(
                 // Settings → "Alternating row colors", as in Details; the folder on the path is as dark as a hovered row, so that it
                 // still stands out from the shaded rows
                 let alternating = cx.global::<crate::settings::Settings>().alternating_rows;
+                let go_on = stripes_go_on(cx);
                 let single_click = cx.global::<crate::settings::Settings>().single_click;
                 let hover = if alternating { pal.stripe_hover() } else { pal.hover };
                 let row_icons = icons::RowIcons::new(cx.global::<crate::settings::Settings>(), pal.dark, px(COL_ROW_H));
@@ -16009,6 +16099,7 @@ fn static_column(
                             .when(on, |d| d.bg(hover))
                             .when(on && !crate::settings::explorer_metrics(), |d| d.font_weight(FontWeight::MEDIUM))
                             .when(!on && alternating && i % 2 == 1, |d| d.bg(pal.stripe()))
+                            .when(go_on && i + 1 == n, |d| d.relative().child(stripes_below(&pal, i % 2 == 1, 0.)))
                             .when(!on, |d| d.hover(|s| s.bg(hover)).text_color(pal.text_secondary))
                             .child(row_icons.render(&images, Some(&dir), e, None, cx))
                             .children(view.update(cx, |v, cx| v.side_sync_icon(&dir, e, &pal, cx)))
@@ -17088,6 +17179,12 @@ fn autoscroll_layer(anchor: Point<Pixels>, p: &Palette, cx: &mut Context<FolderV
                 if moved && a.began.elapsed() > Duration::from_millis(350) {
                     this.end_autoscroll(cx);
                 }
+            }
+        }))
+        // the wheel pressed again and moved, not clicked (Settings: it moves the list): the hand has it from here
+        .on_scroll(cx.listener(|this, _: &ScrollEvent, _, cx| {
+            if rf_ui::wheel_pan::sending() {
+                this.end_autoscroll(cx);
             }
         }))
         .child(mark)

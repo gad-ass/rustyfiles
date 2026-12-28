@@ -1164,7 +1164,7 @@ impl MiddleIsland {
             let (now, before) = (rf_win::dock::iconwatch::generation(hwnd), self.icon_seen.get(&hwnd).copied().unwrap_or(0));
             let mut known = now;
             if now != before {
-                let key = format!("app:{}", a.key);
+                let key = app_icon_key(items, a);
                 super::icons::forget_shared(&key);
                 if self.icons.mark_stale_key(&key) {
                     any = true;
@@ -1948,6 +1948,17 @@ fn item_icons(item: &DockItem) -> Option<Vec<IconSource>> {
     }
 }
 
+/// The key `a`'s icon is kept under: the app's own. Two pins can be one program started in two ways (VALORANT and League of Legends are
+/// both the Riot Client, with other arguments): they have one key between them, and the Dock drew the first one's picture for both
+/// (Discord, 2026-12-28). Such pins are told apart by what starts them.
+fn app_icon_key(items: &[DockItem], a: &rf_win::dock::DockApp) -> String {
+    let same = items.iter().filter(|i| matches!(i, DockItem::App(b) if b.key == a.key)).count();
+    match &a.launch {
+        Some(launch) if same > 1 => format!("app:{} {launch:?}", a.key),
+        _ => format!("app:{}", a.key),
+    }
+}
+
 /// The icon key and sources of every item, in the items' order. Worked out when the items change: the Downloads folder's place is a
 /// call to the shell, and a key is a string, neither of which belongs in a frame. An app's key is the app's own: two apps can share
 /// their first source and still show different pictures - every WeChat mini program sets its own logo on a window of the same runtime
@@ -1958,7 +1969,7 @@ fn icon_sources(items: &[DockItem]) -> Vec<Option<(String, Vec<IconSource>)>> {
     items
         .iter()
         .map(|i| match i {
-            DockItem::App(a) => Some((format!("app:{}", a.key), a.icon_chain())),
+            DockItem::App(a) => Some((app_icon_key(items, a), a.icon_chain())),
             _ => item_icons(i).and_then(|srcs| srcs.first().map(|first| (plan::icon_key(first), srcs.clone()))),
         })
         .collect()
@@ -3457,6 +3468,27 @@ mod tests {
         // the same app with its windows in another order keeps its key: a cached picture is not asked for again
         let reordered = model::merge(&[], vec![("tencent.wmpf.wxa_1".to_string(), vec![task(2, "tencent.wmpf.wxa_1"), task(1, "tencent.wmpf.wxa_1")])], 0);
         assert_eq!(keys(&reordered)[0].0, got[0].0);
+    }
+
+    /// Two pinned games of one launcher: the pins had their own icons in dock-pins.json, and the Dock showed one of them twice.
+    #[test]
+    fn two_pins_of_one_program_each_have_their_own_icon() {
+        use rf_win::dock::{IconSource, Launch, PinnedApp};
+        use std::path::PathBuf;
+        let pin = |name: &str| PinnedApp {
+            name: name.into(),
+            aumid: None,
+            exe: Some(r"c:\riot games\riot client\riotclientservices.exe".into()),
+            launch: Launch::Link(PathBuf::from(format!(r"C:\pins\{name}.lnk"))),
+            icon: IconSource::Resource { file: PathBuf::from(format!(r"C:\icons\{name}.ico")), index: 0 },
+        };
+        let keys = |pins: &[PinnedApp]| -> Vec<String> { icon_sources(&model::merge(pins, Vec::new(), 0)).into_iter().flatten().map(|(k, _)| k).filter(|k| k.starts_with("app:")).collect() };
+        let both = keys(&[pin("League"), pin("Valorant")]);
+        assert_eq!(both.len(), 2);
+        assert_ne!(both[0], both[1]);
+        // dragged to the other place each keeps its picture, and a program pinned once is kept under its own key as before
+        assert_eq!(keys(&[pin("Valorant"), pin("League")]), [both[1].clone(), both[0].clone()]);
+        assert_eq!(keys(&[pin("League")]), [r"app:c:\riot games\riot client\riotclientservices.exe"]);
     }
 
     /// Win+1 .. Win+9 count the apps only, as Windows' taskbar counts its buttons.

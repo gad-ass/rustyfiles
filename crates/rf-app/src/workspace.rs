@@ -112,6 +112,24 @@ struct DriveDrag {
     apart: bool,
 }
 
+/// Payload while a tag of the sidebar is dragged onto the bookmarks bar (issue 2549).
+#[derive(Clone)]
+struct TagDrag {
+    bookmark: crate::bookmarks::Bookmark,
+    title: SharedString,
+    color: Hsla,
+}
+
+impl Render for TagDrag {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let p = Palette::for_window(window);
+        h_flex().gap_2().px_3().py_1p5().rounded(theme::RADIUS).bg(p.card_bg).border_1().border_color(p.accent)
+            .text_sm().text_color(p.text).shadow_md()
+            .child(div().size(px(10.)).flex_shrink_0().rounded_full().bg(self.color))
+            .child(self.title.clone())
+    }
+}
+
 /// Payload while a tab is dragged (reordering or detaching).
 #[derive(Clone)]
 struct TabDrag {
@@ -2842,6 +2860,10 @@ fn route_ipc_step(msg: String, cx: &mut App) -> RouteStep {
             crate::settings_view::open_page(crate::settings_view::Page::Look, cx);
             return RouteStep::Done(show_settings(cx));
         }
+        Some(crate::look::ipc::ToApp::Keys(keys)) => {
+            *crate::folder_view::QUICK_LOOK_KEYS.lock().unwrap_or_else(|e| e.into_inner()) = keys;
+            return RouteStep::Done(true);
+        }
         None => {}
     }
     // `rustyfiles --settings=<page>` while rustyfiles runs (the Dock's "Dock settings", its control centre)
@@ -3151,6 +3173,12 @@ fn same_place(a: &Location, b: &Location, this_pc_opens_home: bool) -> bool {
 /// `pages_in_new_tab`.
 fn click_opens_tab(on: bool, dialog: bool, front: &Location, to: &Location, this_pc_opens_home: bool) -> bool {
     on && !dialog && !one_tab_per_window(to) && !same_place(front, to, this_pc_opens_home)
+}
+
+/// Whether Ctrl+click on a place of the sidebar may open it in the other pane of a split tab and not in a new tab: the setting `on` is
+/// the one for Ctrl+double-click in the list. The pages a window has once keep their tab.
+fn ctrl_click_goes_across(on: bool, to: &Location) -> bool {
+    on && !one_tab_per_window(to)
 }
 
 fn should_reuse_tab(loc: &Location, reuse_existing_tab: bool) -> bool {
@@ -4738,6 +4766,24 @@ impl Workspace {
             return;
         }
         self.open_tab_as_set(loc, shift, window, cx);
+    }
+
+    /// Ctrl+click on a place of the sidebar or of its folder tree: a new tab, or with `ctrl_double_other_pane` on the pane of a split tab
+    /// that is not in use. The pane in use stays the one it was, as from the file list.
+    fn open_place_beside(&mut self, loc: Location, shift: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let on = cx.global::<crate::settings::Settings>().ctrl_double_other_pane;
+        let Some(other) = self.other_pane(self.active_tab()).filter(|_| ctrl_click_goes_across(on, &loc)) else {
+            self.open_place_tab(loc, shift, window, cx);
+            return;
+        };
+        self.narrow_sidebar_open = false;
+        // (a pinned folder of a network share has no path before the share is connected, issue 6358)
+        #[cfg(target_os = "linux")]
+        if self.open_pinned_address(&loc, Some(FolderEvent::OpenInOtherPane), window, cx) {
+            return;
+        }
+        other.update(cx, |v, cx| v.open_place(loc, cx));
+        cx.notify();
     }
 
     /// [`click_opens_tab`] for this window as it is now.
@@ -7319,6 +7365,10 @@ impl Workspace {
             .track_scroll(&self.tab_scroll)
             .when(wheel_switches_tabs, |d| {
                 d.on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
+                    // (the wheel held and moved takes the strip along, it does not go from tab to tab)
+                    if rf_ui::wheel_pan::sending() {
+                        return;
+                    }
                     let dy = match ev.delta {
                         ScrollDelta::Lines(p) => rf_win::appvolume::notches_of_lines(p.y, rf_win::appvolume::wheel_lines()) * TAB_WHEEL_STEP,
                         ScrollDelta::Pixels(p) => f32::from(p.y),
@@ -8777,13 +8827,26 @@ impl Workspace {
             // where no terminal can start. (Made here, on the interface's thread, as `show_native_menu` makes its rows.)
             const TERMINAL: u32 = 1;
             const TERMINAL_ADMIN: u32 = 2;
+            const PIN: u32 = 3;
             let row = |id: u32, label: &str| rf_win::ctxmenu::ExtraItem { id, label: label.to_string(), enabled: true };
-            let extra = if crate::ctx_menu::can_open_terminal(&path) {
+            let mut extra = if crate::ctx_menu::can_open_terminal(&path) {
                 let (open, admin) = crate::ctx_menu::terminal_labels();
                 vec![row(TERMINAL, open), row(TERMINAL_ADMIN, admin)]
             } else {
                 Vec::new()
             };
+            // Our sidebar's pin too: Windows' menu knows only its own Quick access, so with this menu always on a pinned folder could
+            // not be taken off the sidebar again (issue 7404).
+            let pinned = network_pin::pin_of(&self.current_pins(cx), &path).is_some();
+            extra.push(row(PIN, if pinned { t!("Kenar çubuğundan kaldır") } else { t!("Kenar çubuğuna sabitle") }));
+            let (chosen, pin_chosen) = futures::channel::oneshot::channel();
+            let folder = path.clone();
+            cx.spawn(async move |this, cx| {
+                if pin_chosen.await.is_ok() {
+                    let _ = this.update(cx, |ws, cx| ws.set_pinned(folder, !pinned, cx));
+                }
+            })
+            .detach();
             let p2 = path.clone();
             rf_win::sta::run(move |owner| {
                 #[cfg(windows)]
@@ -8799,6 +8862,9 @@ impl Workspace {
                 match rf_win::ctxmenu::show_for_one(owner, &p2, pos, true, &extra) {
                     Ok(rf_win::ctxmenu::MenuOutcome::Custom(TERMINAL)) => crate::ctx_menu::open_terminal(p2.clone()),
                     Ok(rf_win::ctxmenu::MenuOutcome::Custom(TERMINAL_ADMIN)) => crate::ctx_menu::open_terminal_admin(p2.clone()),
+                    Ok(rf_win::ctxmenu::MenuOutcome::Custom(PIN)) => {
+                        let _ = chosen.send(());
+                    }
                     Ok(_) => {}
                     Err(e) => log::warn!("sidebar menu: {e:#}"),
                 }
@@ -11314,14 +11380,17 @@ impl Workspace {
                         .child(Icon::new(L::Eject).size(icon::SM).text_color(p.text_tertiary)),
                 )
             })
-            // Ctrl: in a new tab, as in Explorer, the folder tree and the bookmarks bar (issue 5400); a plain click too with the setting
+            // Ctrl: in a new tab, as in Explorer, the folder tree and the bookmarks bar (issue 5400), or in the other pane with the
+            // setting for it; a plain click too in a new tab with the setting
             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                 let on = cx.global::<crate::settings::Settings>().sidebar_in_new_tab;
-                if !ev.modifiers().control && !this.click_opens_tab(on, &target, cx) {
+                let ctrl = ev.modifiers().control;
+                if !ctrl && !this.click_opens_tab(on, &target, cx) {
                     this.navigate(target.clone(), window, cx);
                 } else if ev.click_count() < 2 {
                     // (not for the second click of a double click: the first one's tab is enough)
-                    this.open_place_tab(target.clone(), ev.modifiers().shift, window, cx);
+                    let open = if ctrl { Self::open_place_beside } else { Self::open_place_tab };
+                    open(this, target.clone(), ev.modifiers().shift, window, cx);
                 }
             }))
             .when(recycle_icon_watch, |d| {
@@ -11369,7 +11438,7 @@ impl Workspace {
             .when_some(if let Location::Tag(id) = target3 { Some(id) } else { None }, |d, id| {
                 d.on_mouse_down(MouseButton::Right, move |_: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
-                    if let Some(items) = crate::tags::sidebar_menu(id, &cx.global::<crate::tags::Tags>().0) {
+                    if let Some(items) = crate::tags::place_menu(id, cx) {
                         crate::fluent_menu::show_context(crate::fluent_menu::Menu { quick: Vec::new(), items }, window.mouse_position(), window, cx);
                     }
                 })
@@ -12300,14 +12369,18 @@ impl Workspace {
             col = col.child(self.sidebar_fold_with(header(t!("Etiketler")), t!("Etiketler"), "tags", folded("tags"), rail, add, p, cx));
         }
         let tag_defs = if folded("tags") { Vec::new() } else { tag_defs };
+        let has_bar = self.has_bookmarks_bar(cx);
         for d in tag_defs {
             let loc = Location::Tag(d.id);
             let active = cur == loc;
-            col = col.child(self.sidebar_item(
+            let color = crate::tags::color(d.color);
+            let name = crate::i18n::td(&d.name);
+            let drag = TagDrag { bookmark: crate::bookmarks::Bookmark::for_tag(&d), title: name.clone().into(), color };
+            let item = self.sidebar_item(
                 ("sb-tag", d.id as usize).into(),
                 L::Tag,
-                crate::tags::color(d.color),
-                crate::i18n::td(&d.name),
+                color,
+                name,
                 loc,
                 active,
                 false,
@@ -12315,7 +12388,15 @@ impl Workspace {
                 p,
                 cx,
                 &[],
-            ));
+            );
+            col = col.child(
+                div()
+                    .id(("sb-tag-wrap", d.id as usize))
+                    .when(explorer_look, |d| d.flex_shrink_0())
+                    // onto the bookmarks bar, where it becomes a bookmark (issue 2549)
+                    .when(has_bar, |d| d.on_drag(drag, |d: &TagDrag, _, _, cx| cx.new(|_| d.clone())))
+                    .child(item),
+            );
         }
         col = col.child(div().h(px(if extra_compact { 4. } else { 8. })).when(explorer_look, |d| d.flex_shrink_0()));
         // HyperDownload and the Recycle Bin: at the bottom above Settings, in the list under the tags, or the Recycle Bin pinned
@@ -18520,6 +18601,17 @@ mod picker_single_pane_tests {
         assert!(super::click_opens_tab(true, false, &here, &Location::Home, false));
         for page in [Location::Settings, Location::RecycleBin, Location::Downloads, Location::WhatsNew] {
             assert!(!super::click_opens_tab(true, false, &here, &page, false));
+        }
+    }
+
+    #[test]
+    fn ctrl_click_in_the_sidebar_goes_across_only_with_the_setting_and_for_a_folder() {
+        let folder = Location::Path(PathBuf::from(r"D:\Work"));
+        assert!(super::ctrl_click_goes_across(true, &folder));
+        assert!(super::ctrl_click_goes_across(true, &Location::Home));
+        assert!(!super::ctrl_click_goes_across(false, &folder), "the setting is off: a new tab");
+        for page in [Location::Settings, Location::RecycleBin, Location::Downloads, Location::WhatsNew] {
+            assert!(!super::ctrl_click_goes_across(true, &page), "a page the window has once");
         }
     }
 

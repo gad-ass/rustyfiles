@@ -1946,6 +1946,13 @@ impl CcView {
         div().h(px(cc_model::DETAIL_ROW_H)).flex_shrink_0().px(px(8.)).flex().items_center().text_sm().text_color(look.pal.text_secondary().hsla()).child(div().truncate().child(text)).into_any_element()
     }
 
+    /// [`Self::detail_line`] for a sentence: two rows tall (`detail_rows` counts them), wrapped. On one line the end was cut off, and in
+    /// Polish that was the part that says what the permission is for (issue 3543).
+    fn detail_note(&self, text: &'static str, look: &Look) -> AnyElement {
+        let words = div().flex_1().min_w_0().line_clamp(2).child(text);
+        div().h(px(2.0 * cc_model::DETAIL_ROW_H)).flex_shrink_0().px(px(8.)).flex().items_center().text_sm().text_color(look.pal.text_secondary().hsla()).child(words).into_any_element()
+    }
+
     /// The last row of a detail: the way to Windows' own page for it.
     fn detail_link(&self, id: &'static str, text: &'static str, uri: &'static str, look: &Look, cx: &mut Context<Self>) -> AnyElement {
         self.detail_row((id, 0), Some(L::Settings), text.to_string(), None, None, look, Some(Rc::new(move |this, _, cx| this.open_settings(uri, cx))), cx)
@@ -2096,7 +2103,7 @@ impl CcView {
             RadioPower::Off => rows.push(self.detail_line(t!("Wi-Fi kapalı"), look)),
             RadioPower::On if w.listing == Listing::Denied => {
                 // (the names of the networks in range are location data to Windows: with location off it does not give them)
-                rows.push(self.detail_line(t!("Ağları listelemek için Windows'ta konum izni gerekiyor"), look));
+                rows.push(self.detail_note(t!("Ağları listelemek için Windows'ta konum izni gerekiyor"), look));
                 rows.push(self.detail_link("cc-wifi-location", t!("Konum ayarları"), "ms-settings:privacy-location", look, cx));
             }
             RadioPower::On if w.networks.is_empty() => rows.push(self.detail_line(t!("Ağlar aranıyor…"), look)),
