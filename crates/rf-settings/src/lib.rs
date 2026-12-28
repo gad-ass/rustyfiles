@@ -505,6 +505,23 @@ pub enum DockSearch {
 /// The task buttons' title size in the One bar unless the user chose another (`Settings::dock_window_title_size`).
 pub const DOCK_WINDOW_TITLE_SIZE: u8 = 12;
 
+/// How another look of the one bar takes the place of the present one. On a dock at the side "left" is the top and "right" the bottom.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DockBarChange {
+    /// All of the bar at once: the present look fades into the new one.
+    #[default]
+    Fade,
+    FromLeft,
+    FromRight,
+    /// From the icons to both ends.
+    FromMiddle,
+    /// From both ends to the icons.
+    ToMiddle,
+    /// No animation.
+    Off,
+}
+
 /// The edge on which the dock is placed. Older settings keep the bottom dock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -2383,6 +2400,8 @@ pub struct Settings {
     pub dock_reserve: bool,
     /// Backdrop strip behind the Dock in the reserved screen band while a maximised window is on that monitor.
     pub dock_maximized_backdrop: DockMaximizedBackdrop,
+    /// The way another look chosen for the one bar comes in.
+    pub dock_bar_change: DockBarChange,
     /// Keep the chosen backdrop bar active even without a maximised window (still hidden in full screen and while tucked; issue 984).
     pub dock_backdrop_always: bool,
     /// The look the one bar had when it was last turned off, so that turning it on again gives it back (`Off`: none yet, the merged glass).
@@ -3443,6 +3462,7 @@ impl Default for Settings {
             dock_enabled: false,
             dock_reserve: true,
             dock_maximized_backdrop: DockMaximizedBackdrop::Off,
+            dock_bar_change: DockBarChange::Fade,
             dock_backdrop_always: false,
             dock_bar_before: DockMaximizedBackdrop::Off,
             dock_unified: false,

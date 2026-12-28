@@ -8,6 +8,8 @@
 //!   with smooth opacity fade (zero per-frame window resizes or DWM Acrylic stalls).
 //! * `Solid`: seamless opaque theme-matched bar expanding smoothly behind the floating islands with hardware alpha fade.
 //!
+//! Another look chosen while the bar stands comes in over the present one with a soft front (`Change`): the bar never goes.
+//!
 //! Animations are paced by hardware DWM VSync (`DwmFlush`) while a transition is in flight (0% idle CPU when settled), nothing runs
 //! while the setting is `Off`, and right-clicking anywhere on an active backdrop opens the Dock's own menu (`island_menu`).
 
@@ -20,9 +22,10 @@ use rf_win::dock::band_backdrop::{
     self, Spec, Style, blur_under_weights, merge_bar_frame, morph_rect, pill_wipe_effects, to_local_shape, unified_frame,
 };
 use rf_win::dock::layout::{DockEdge, Rect};
-use rf_win::glass::GlassEffects;
+use rf_win::glass::{GlassEffects, Sweep};
 
 use super::host::{self, MonId};
+use crate::settings::DockBarChange;
 
 const MERGE_MS: u64 = 520;
 const ARM_TIMEOUT_MS: u64 = 220;
@@ -101,6 +104,165 @@ struct MonAnim {
     /// whole again at once instead of merging back while the islands already show (issue 2916).
     fullscreen_hidden: bool,
     last: MonInput,
+    /// Which bar of this monitor is the present one (`Spec::turn`).
+    turn: u32,
+    /// The look the bar had, while the present one takes its place.
+    change: Option<Change>,
+}
+
+/// One look of the whole bar taking another's place. The new bar comes in over the old one with a soft front, from the side chosen in
+/// Settings, and the old one goes when it is covered: there is a bar under the icons all the time.
+#[derive(Clone, Copy, Debug)]
+struct Change {
+    from: MonInput,
+    how: DockBarChange,
+    since: Instant,
+    /// When the front set out (`None`: the new glass has not shown its first picture yet, or the islands are still going).
+    runs: Option<Instant>,
+}
+
+const CHANGE_MS: f32 = 800.0;
+/// How wide the soft front is, as a share of the bar.
+const CHANGE_SOFT: f32 = 0.05;
+/// The islands on a solid bar are glass over it. While glass and a solid bar are both there the islands cannot see the solid one
+/// (`band_backdrop::keep_the_later_on_top`), so they go before that and come back after it, each in this time.
+const ISLANDS_MS: f32 = 120.0;
+/// Until the engine has drawn the islands' last step.
+const ISLANDS_REST_MS: f32 = 40.0;
+/// Until the engine has the solid bar in its picture again and has drawn from it: glass that is not in front gets 20 pictures a second.
+const PICTURE_MS: f32 = 120.0;
+
+fn ms_since(at: Instant, now: Instant) -> f32 {
+    now.saturating_duration_since(at).as_secs_f32() * 1000.0
+}
+
+impl Change {
+    /// How long the front is on its way.
+    fn takes(&self) -> f32 {
+        if self.how == DockBarChange::Off { 0.0 } else { CHANGE_MS }
+    }
+
+    /// The islands' glass is still going from the solid bar. Until it is gone the new bar is not made: it takes the solid one out of the
+    /// picture the islands show, and they would light up in the colours of the desktop.
+    fn islands_going(&self, now: Instant) -> bool {
+        self.from.style == Style::Solid && ms_since(self.since, now) < ISLANDS_MS + ISLANDS_REST_MS
+    }
+
+    /// 0 to 1: how far the front is.
+    fn way(&self, now: Instant) -> f32 {
+        self.runs.map_or(0.0, |r| if self.takes() > 0.0 { (ms_since(r, now) / self.takes()).clamp(0.0, 1.0) } else { 1.0 })
+    }
+
+    fn over(&self, to: &MonInput, now: Instant) -> bool {
+        self.runs.is_some_and(|r| ms_since(r, now) >= self.takes() + if to.style == Style::Solid { PICTURE_MS + ISLANDS_MS } else { 0.0 })
+    }
+
+    /// The front, in the band's own px.
+    fn sweep(&self, to: &MonInput, now: Instant) -> Sweep {
+        let vertical = matches!(to.edge, DockEdge::Left | DockEdge::Right);
+        let long = if vertical { to.band.height() } else { to.band.width() } as f32;
+        let soft = long * CHANGE_SOFT;
+        let t = self.way(now);
+        // off at once, and a long soft landing
+        let gone = (1.0 - (-10.0 * t).exp2()) / (1.0 - (-10.0f32).exp2());
+        // from `at` outwards, to the end that is further away
+        let out = |at: f32| {
+            let front = (at.max(long - at) + soft) * gone;
+            Sweep { from: at, clear: front, full: front - soft, vertical }
+        };
+        let middle = to.middle_glass.map_or(long * 0.5, |m| {
+            if vertical { (m.top + m.bottom) as f32 * 0.5 - to.band.top as f32 } else { (m.left + m.right) as f32 * 0.5 - to.band.left as f32 }
+        });
+        match self.how {
+            DockBarChange::FromLeft => out(0.0),
+            DockBarChange::FromRight => out(long),
+            DockBarChange::FromMiddle => out(middle),
+            DockBarChange::ToMiddle => {
+                let far = middle.max(long - middle);
+                let front = far - (far + soft) * gone;
+                Sweep { from: middle, clear: front, full: front + soft, vertical }
+            }
+            // a front so wide that the whole bar is at one place of it
+            DockBarChange::Fade | DockBarChange::Off => {
+                const WIDE: f32 = 1e6;
+                Sweep { from: 0.0, clear: -t * WIDE, full: (1.0 - t) * WIDE, vertical }
+            }
+        }
+    }
+}
+
+/// Keeps a change of the look going, or begins one: `true` while there are two looks, and then nothing else happens to the bar. Only a
+/// whole bar at rest is changed so; one that is still coming or going takes the other look as before.
+fn change_the_look(entry: &mut MonAnim, inp: MonInput, how: DockBarChange, animations_on: bool, new_glass_ready: impl FnOnce() -> bool, now: Instant) -> bool {
+    if let Some(c) = &mut entry.change {
+        // (a third look waits: it begins when this one is there)
+        let inp = MonInput { style: entry.style, use_glass: entry.last.use_glass, dark: entry.last.dark, solid_theme: entry.last.solid_theme, ..inp };
+        if !inp.wanted || inp.sliding || c.over(&inp, now) {
+            entry.change = None;
+            return false;
+        }
+        if c.runs.is_none() && !c.islands_going(now) {
+            let plain = inp.style == Style::Solid || !inp.use_glass;
+            if plain || new_glass_ready() || ms_since(c.since, now) >= ARM_TIMEOUT_MS as f32 + ISLANDS_MS + ISLANDS_REST_MS {
+                c.runs = Some(now);
+            }
+        }
+        entry.last = inp;
+        return true;
+    }
+    let whole = entry.progress >= 0.999 && entry.target >= 0.999 && entry.arming_since.is_none() && entry.disarming.is_none();
+    if !(whole && animations_on && inp.wanted && !inp.sliding && !inp.read_pending && entry.pending_style.is_none() && inp.style != entry.style) {
+        return false;
+    }
+    entry.change = Some(Change { from: entry.last, how, since: now, runs: None });
+    entry.turn = entry.turn.wrapping_add(1);
+    entry.style = inp.style;
+    entry.last = inp;
+    true
+}
+
+/// What the three islands show over a whole bar of this look: their glass, whether an island without glass leaves its fill out, and the
+/// tone it is held at.
+fn islands_over(inp: &MonInput) -> (GlassEffects, bool, Option<bool>) {
+    match inp.style {
+        Style::MergeBar if inp.use_glass => (AWAY, false, None),
+        Style::MergeBar => (GlassEffects::default(), true, None),
+        Style::Blur if inp.use_glass => {
+            (GlassEffects { blur_under: 1.0, blur_under_dark: if inp.dark { 1.0 } else { 0.0 }, ..Default::default() }, false, Some(inp.dark))
+        }
+        _ => (GlassEffects::default(), false, None),
+    }
+}
+
+/// Nothing of the island's own glass.
+const AWAY: GlassEffects =
+    GlassEffects { rim_edges: [1.0; 4], clip_rect: Some([0.0; 4]), opacity: 1.0, acrylic: 0.0, blur_under: 0.0, blur_under_dark: 0.0, sweep: None };
+
+/// One island (its window `win`) while the front passes it: its old glass goes with the old bar, its new one comes with the new bar.
+fn island_on_the_way(c: &Change, to: &MonInput, win: Option<Rect>, now: Instant) -> (GlassEffects, bool, Option<bool>) {
+    let (old, new) = (islands_over(&c.from), islands_over(to));
+    let Some(win) = win else { return new };
+    let sweep = c.sweep(to, now);
+    let sweep = sweep.moved(if sweep.vertical { win.top - to.band.top } else { win.left - to.band.left } as f32);
+    let cover = sweep.at(if sweep.vertical { win.height() } else { win.width() } as f32 * 0.5);
+    let (_, handed, tone) = if cover > 0.5 { new } else { old };
+    let on_solid = |i: &MonInput| i.style == Style::Solid;
+    let fx = if c.runs.is_none() && on_solid(&c.from) {
+        GlassEffects { opacity: 1.0 - (ms_since(c.since, now) / ISLANDS_MS).clamp(0.0, 1.0), ..old.0 }
+    } else if on_solid(to) && c.way(now) >= 1.0 {
+        GlassEffects { opacity: ((ms_since(c.runs.unwrap_or(now), now) - c.takes() - PICTURE_MS) / ISLANDS_MS).clamp(0.0, 1.0), ..new.0 }
+    } else {
+        match (old.0 != AWAY && !on_solid(&c.from), new.0 != AWAY && !on_solid(to)) {
+            (true, true) => {
+                let blur_under = old.0.blur_under + (new.0.blur_under - old.0.blur_under) * cover;
+                GlassEffects { blur_under, ..if cover > 0.5 { new.0 } else { old.0 } }
+            }
+            (true, false) => GlassEffects { sweep: Some(sweep.turned()), ..old.0 },
+            (false, true) => GlassEffects { sweep: Some(sweep), ..new.0 },
+            (false, false) => AWAY,
+        }
+    };
+    (fx, handed, tone)
 }
 
 impl MonAnim {
@@ -118,6 +280,8 @@ impl MonAnim {
             disarming: None,
             fullscreen_hidden: false,
             last: input,
+            turn: 0,
+            change: None,
         }
     }
 
@@ -126,7 +290,7 @@ impl MonAnim {
     }
 
     fn is_animating(&self) -> bool {
-        self.arming_since.is_some() || self.disarming.is_some() || self.pending_style.is_some() || (self.progress - self.target).abs() > 0.001
+        self.change.is_some() || self.arming_since.is_some() || self.disarming.is_some() || self.pending_style.is_some() || (self.progress - self.target).abs() > 0.001
     }
 
     fn uses_glass_surface(&self) -> bool {
@@ -221,6 +385,7 @@ fn should_hide_immediately(
 
 fn hide_immediately(entry: &mut MonAnim, inp: MonInput) {
     let next_style = entry.pending_style.take().unwrap_or(inp.style);
+    entry.change = None;
     entry.style = next_style;
     entry.progress = 0.0;
     entry.from = 0.0;
@@ -399,6 +564,7 @@ pub(super) fn refresh(cx: &mut App) {
     super::host::sync_plain(cx);
     let inputs = host::backdrop_inputs(cx);
     let animations_on = crate::settings::animations();
+    let how = cx.try_global::<crate::settings::Settings>().map_or_else(DockBarChange::default, |s| s.dock_bar_change);
     let now = Instant::now();
 
     let step = 'step: {
@@ -452,6 +618,10 @@ pub(super) fn refresh(cx: &mut App) {
                         continue;
                     }
 
+                    let (mon, turn) = (entry.mon.0, entry.turn);
+                    if change_the_look(entry, inp, how, animations_on, || band_backdrop::glass_ready(mon, turn), now) {
+                        continue;
+                    }
                     let (next_style, pending) = resolve_style_change(entry.style, inp.style, entry.is_active(), animations_on);
                     if next_style != entry.style {
                         entry.style = next_style;
@@ -578,6 +748,8 @@ pub(super) fn refresh(cx: &mut App) {
 
                     specs.push(Spec {
                         mon: m.mon.0,
+                        turn: 0,
+                        sweep: None,
                         rect: win_rect,
                         edge: inp.edge,
                         style: m.style,
@@ -622,6 +794,8 @@ pub(super) fn refresh(cx: &mut App) {
                     }
                     specs.push(Spec {
                         mon: m.mon.0,
+                        turn: 0,
+                        sweep: None,
                         rect: win_rect,
                         edge: inp.edge,
                         style: m.style,
@@ -644,6 +818,8 @@ pub(super) fn refresh(cx: &mut App) {
                     let alpha = smooth_alpha(m.progress, 0.35);
                     specs.push(Spec {
                         mon: m.mon.0,
+                        turn: 0,
+                        sweep: None,
                         rect: win_rect,
                         edge: inp.edge,
                         style: m.style,
@@ -657,6 +833,32 @@ pub(super) fn refresh(cx: &mut App) {
                         behind_hwnd: inp.behind_hwnd,
                     });
                 }
+            }
+
+            let mine = |s: &&mut Spec| s.mon == m.mon.0;
+            if let Some(new) = specs.last_mut().filter(mine) {
+                new.turn = m.turn;
+            }
+            if let (Some(c), Some(new)) = (&m.change, specs.last_mut().filter(mine)) {
+                let old = Spec {
+                    turn: m.turn.wrapping_sub(1),
+                    style: c.from.style,
+                    dark: c.from.dark,
+                    use_glass: c.from.use_glass,
+                    solid_theme: c.from.solid_theme,
+                    ..*new
+                };
+                if c.islands_going(now) {
+                    *new = old;
+                } else if c.way(now) < 1.0 {
+                    new.sweep = Some(c.sweep(&inp, now));
+                    let top = specs.len() - 1;
+                    specs.insert(top, old);
+                }
+                let [l, mid, r] = [inp.left_win, inp.middle_win, inp.right_win].map(|w| island_on_the_way(c, &inp, w, now));
+                (l_fx, m_fx, r_fx) = (l.0, mid.0, r.0);
+                handover = (l.1, mid.1, r.1);
+                tone_locks = [l.2, mid.2, r.2];
             }
 
             effects.push((m.mon, l_fx, m_fx, r_fx, tone_locks));
@@ -720,7 +922,7 @@ fn advance_mon(entry: &mut MonAnim, live_inp: Option<MonInput>, want: f32, anima
         if entry.target <= 0.5 {
             entry.arming_since = None;
         } else {
-            let ready = band_backdrop::glass_ready(entry.mon.0)
+            let ready = band_backdrop::glass_ready(entry.mon.0, entry.turn)
                 || now.saturating_duration_since(since).as_millis() as u64 >= ARM_TIMEOUT_MS;
             if ready {
                 entry.arming_since = None;
@@ -840,12 +1042,12 @@ pub(super) fn stop(cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     use rf_win::dock::layout::{DockEdge, Rect};
 
     use super::{
-        DisarmState, LifecycleAction, MonAnim, MonInput, StopAction, Style, blur_island_tone_lock, hide_immediately,
+        Change, DisarmState, DockBarChange, GlassEffects, LifecycleAction, MonAnim, MonInput, StopAction, Style, blur_island_tone_lock, change_the_look, hide_immediately, island_on_the_way,
         lifecycle_action, reconcile_stop_state, resolve_style_change, should_hide_immediately, smooth_alpha,
         stand_whole_after_fullscreen,
     };
@@ -879,6 +1081,106 @@ mod tests {
             unified: false,
             pill: None,
         }
+    }
+
+    /// Another look for a whole bar comes in over the present one; a bar that is not whole, or stands without animations, changes as before.
+    #[test]
+    fn a_whole_bar_keeps_standing_while_its_look_changes() {
+        let now = Instant::now();
+        let at = |ms: u64| now + Duration::from_millis(ms);
+        let bar = |style| MonAnim { progress: 1.0, from: 1.0, target: 1.0, ..MonAnim::new(sample_input(style, true, false), now) };
+        let (merged, blur, solid) =
+            (sample_input(Style::MergeBar, true, false), sample_input(Style::Blur, true, false), MonInput { use_glass: false, ..sample_input(Style::Solid, true, false) });
+
+        assert!(!change_the_look(&mut bar(Style::MergeBar), merged, DockBarChange::FromLeft, true, || true, now), "the same look");
+        assert!(!change_the_look(&mut bar(Style::MergeBar), blur, DockBarChange::FromLeft, false, || true, now), "no animations");
+        assert!(!change_the_look(&mut MonAnim { progress: 0.5, ..bar(Style::MergeBar) }, blur, DockBarChange::FromLeft, true, || true, now), "still coming");
+        assert!(!change_the_look(&mut bar(Style::MergeBar), MonInput { wanted: false, ..blur }, DockBarChange::FromLeft, true, || true, now), "going");
+
+        // glass: the front waits for its first picture, then the bar has two looks until the front is over
+        let mut e = bar(Style::MergeBar);
+        assert!(change_the_look(&mut e, blur, DockBarChange::FromLeft, true, || false, now));
+        assert_eq!((e.style, e.turn, e.progress), (Style::Blur, 1, 1.0));
+        assert!(change_the_look(&mut e, blur, DockBarChange::FromLeft, true, || false, at(50)) && e.change.unwrap().runs.is_none());
+        assert!(change_the_look(&mut e, blur, DockBarChange::FromLeft, true, || true, at(60)) && e.change.unwrap().runs == Some(at(60)));
+        // a third look in the middle of it waits its turn
+        assert!(change_the_look(&mut e, solid, DockBarChange::FromLeft, true, || true, at(300)) && e.style == Style::Blur && e.last.use_glass);
+        assert!(!change_the_look(&mut e, solid, DockBarChange::FromLeft, true, || true, at(60 + 800)) && e.change.is_none());
+        assert!(change_the_look(&mut e, solid, DockBarChange::FromLeft, true, || true, at(870)) && e.style == Style::Solid && e.turn == 2);
+        // glass that never shows a picture does not hold the change up for ever
+        let mut e = bar(Style::MergeBar);
+        change_the_look(&mut e, blur, DockBarChange::FromLeft, true, || false, now);
+        assert!(change_the_look(&mut e, blur, DockBarChange::FromLeft, true, || false, at(400)) && e.change.unwrap().runs.is_some());
+        // the dock goes: no change any more
+        let mut e = bar(Style::MergeBar);
+        change_the_look(&mut e, blur, DockBarChange::FromLeft, true, || true, now);
+        hide_immediately(&mut e, MonInput { fullscreen: true, ..blur });
+        assert!(e.change.is_none() && e.style == Style::Blur && e.progress == 0.0);
+    }
+
+    /// Every way in Settings covers nothing before it sets out and all of the bar at the end, and it comes from where it says.
+    #[test]
+    fn the_new_look_comes_the_way_that_is_chosen() {
+        let now = Instant::now();
+        let to = sample_input(Style::Blur, true, false);
+        let shows = |how, ms: u64, x: f32| {
+            let c = Change { from: sample_input(Style::MergeBar, true, false), how, since: now, runs: Some(now) };
+            c.sweep(&to, now + Duration::from_millis(ms)).at(x)
+        };
+        let (left, middle, right) = (1.0, 1280.0, 2559.0);
+        for how in [DockBarChange::FromLeft, DockBarChange::FromRight, DockBarChange::FromMiddle, DockBarChange::ToMiddle, DockBarChange::Fade] {
+            for x in [left, 700.0, middle, 1900.0, right] {
+                assert!(shows(how, 0, x) < 0.001 && shows(how, 800, x) > 0.999, "{how:?} at {x}");
+            }
+            // (early on)
+            let at = [left, middle, right].map(|x| shows(how, 60, x));
+            match how {
+                DockBarChange::FromLeft => assert_eq!((at[0], at[2]), (1.0, 0.0)),
+                DockBarChange::FromRight => assert_eq!((at[0], at[2]), (0.0, 1.0)),
+                DockBarChange::FromMiddle => assert_eq!(at, [0.0, 1.0, 0.0]),
+                DockBarChange::ToMiddle => assert_eq!(at, [1.0, 0.0, 1.0]),
+                _ => assert!(at[0] > 0.0 && at[0] < 0.1 && (at[0] - at[2]).abs() < 0.01, "all of it alike: {at:?}"),
+            }
+        }
+        // no animation: the new look is there as soon as its glass has a picture
+        let c = Change { from: to, how: DockBarChange::Off, since: now, runs: Some(now) };
+        assert!(c.way(now) == 1.0 && c.over(&to, now));
+    }
+
+    /// The islands go and come with the front that passes them, and are away while the solid bar is out of the glass's picture.
+    #[test]
+    fn the_islands_change_with_the_front() {
+        let now = Instant::now();
+        let at = |ms: u64| now + Duration::from_millis(ms);
+        let (merged, blur, solid) =
+            (sample_input(Style::MergeBar, true, false), sample_input(Style::Blur, true, false), MonInput { use_glass: false, ..sample_input(Style::Solid, true, false) });
+        let win = merged.middle_win;
+        let change = |from, runs| Change { from, how: DockBarChange::FromLeft, since: now, runs };
+
+        // merged glass -> blur: nothing of the island at first, all of it at the end, the front across it between
+        let c = change(merged, Some(now));
+        let shows = |fx: GlassEffects, x: f32| if fx.clip_rect == Some([0.0; 4]) { 0.0 } else { fx.opacity * fx.sweep.map_or(1.0, |s| s.at(x)) };
+        let (fx, _, tone) = island_on_the_way(&c, &blur, win, now);
+        assert!(shows(fx, 0.0) == 0.0 && shows(fx, 760.0) == 0.0 && tone.is_none());
+        let (fx, ..) = island_on_the_way(&c, &blur, win, at(80));
+        assert!(shows(fx, 0.0) > shows(fx, 760.0), "from the left");
+        let (fx, _, tone) = island_on_the_way(&c, &blur, win, at(800));
+        assert!(shows(fx, 0.0) == 1.0 && shows(fx, 760.0) == 1.0 && fx.blur_under == 1.0 && tone == Some(true));
+        // and back: what comes with the one goes with the other
+        let c = change(blur, Some(now));
+        assert_eq!(shows(island_on_the_way(&c, &merged, win, now).0, 0.0), 1.0);
+        assert_eq!(shows(island_on_the_way(&c, &merged, win, at(800)).0, 760.0), 0.0);
+
+        // from the solid bar the islands fade before the new bar is made, and to it they come back after the old one is gone
+        let c = change(solid, None);
+        assert!(c.islands_going(at(150)) && !c.islands_going(at(160)));
+        assert_eq!(island_on_the_way(&c, &blur, win, now).0.opacity, 1.0);
+        assert_eq!(island_on_the_way(&c, &blur, win, at(120)).0.opacity, 0.0);
+        let c = change(merged, Some(now));
+        assert_eq!(shows(island_on_the_way(&c, &solid, win, at(790)).0, 0.0), 0.0);
+        assert_eq!(island_on_the_way(&c, &solid, win, at(920)).0.opacity, 0.0);
+        assert_eq!(island_on_the_way(&c, &solid, win, at(1040)).0.opacity, 1.0);
+        assert!(!c.over(&solid, at(800)) && c.over(&solid, at(1041)) && c.over(&blur, at(800)));
     }
 
     #[test]

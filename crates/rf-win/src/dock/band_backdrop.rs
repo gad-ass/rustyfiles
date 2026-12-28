@@ -39,7 +39,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-use crate::glass::{GlassEffects, GlassOptions, GlassState};
+use crate::glass::{GlassEffects, GlassOptions, GlassState, Sweep};
 
 use super::island;
 use super::layout::{DockEdge, Rect};
@@ -79,6 +79,10 @@ enum SurfaceKind {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Spec {
     pub mon: u32,
+    /// Which of the monitor's bars this is. There are two only while one look takes the other's place, the later one on top.
+    pub turn: u32,
+    /// The soft front this bar comes in with (window-local device px).
+    pub sweep: Option<Sweep>,
     pub rect: Rect,
     pub edge: DockEdge,
     pub style: Style,
@@ -466,8 +470,8 @@ pub fn lowest_island(hwnds: &[isize]) -> isize {
 
 /// Returns whether the HyperGlass backdrop window on `mon` is attached and has presented its first frame (`GlassState::Running`),
 /// or `true` when it already failed (so fallback can proceed without hanging).
-pub fn glass_ready(mon: u32) -> bool {
-    let hwnd = list().iter().find(|w| w.mon == mon && w.kind == SurfaceKind::Glass).map(|w| w.hwnd);
+pub fn glass_ready(mon: u32, turn: u32) -> bool {
+    let hwnd = list().iter().find(|w| w.mon == mon && w.spec.turn == turn && w.kind == SurfaceKind::Glass).map(|w| w.hwnd);
     match hwnd {
         Some(h) => matches!(crate::glass::state(h), GlassState::Running | GlassState::Failed(_)),
         None => false,
@@ -499,23 +503,21 @@ pub fn render_solid_pixels(width: usize, height: usize, edge: DockEdge, dark: bo
     render_solid_pixels_themed(width, height, edge, dark, None)
 }
 
-/// Moves an existing backdrop window to `(left, top)` preserving its exact size (used during autohide slides).
+/// Moves a monitor's backdrop windows to `(left, top)` preserving their exact size (used during autohide slides).
 pub fn move_monitor_pos(mon: u32, left: i32, top: i32) {
-    let hwnd = {
-        let mut wins = list();
-        let Some(w) = wins.iter_mut().find(|w| w.mon == mon) else { return };
-        let rw = w.spec.rect.width();
-        let rh = w.spec.rect.height();
-        let next = Rect::from_xywh(left, top, rw, rh);
-        if w.spec.rect == next {
-            return;
+    // (two of them only where the dock slides away in the middle of a change of the look)
+    let mut moved = Vec::new();
+    for w in list().iter_mut().filter(|w| w.mon == mon) {
+        let next = Rect::from_xywh(left, top, w.spec.rect.width(), w.spec.rect.height());
+        if w.spec.rect != next {
+            w.spec.rect = next;
+            moved.push(w.hwnd);
         }
-        w.spec.rect = next;
-        w.hwnd
-    };
-    let h = hwnd_of(hwnd);
-    unsafe {
-        let _ = SetWindowPos(h, None, left, top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    }
+    for hwnd in moved {
+        unsafe {
+            let _ = SetWindowPos(hwnd_of(hwnd), None, left, top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        }
     }
 }
 
@@ -702,6 +704,7 @@ fn glass_effects_for(spec: Spec) -> GlassEffects {
         rim_edges: spec.rim_edges,
         clip_rect: None,
         opacity: spec.alpha,
+        sweep: spec.sweep,
         acrylic: if spec.style == Style::Blur { 1.0 } else { 0.0 },
         ..GlassEffects::default()
     }
@@ -715,6 +718,12 @@ fn destroy_win(w: Win) {
         crate::glass::detach(w.hwnd);
     }
     let _ = unsafe { DestroyWindow(h) };
+    let mut kept = KEPT_OUT.lock().unwrap_or_else(|p| p.into_inner());
+    if kept.contains(&w.hwnd) {
+        crate::glass::exclude_from_capture(w.hwnd, false);
+        kept.retain(|k| *k != w.hwnd);
+    }
+    drop(kept);
     list().retain(|x| x.hwnd != w.hwnd);
 }
 
@@ -724,7 +733,7 @@ pub fn sync(want: &[Spec]) {
 
     let mut keep = Vec::new();
     for w in have {
-        let still = want.iter().find(|s| s.mon == w.mon);
+        let still = want.iter().find(|s| s.mon == w.mon && s.turn == w.spec.turn);
         let glass_failed = w.kind == SurfaceKind::Glass && matches!(crate::glass::state(w.hwnd), GlassState::Failed(_));
         if glass_failed && !glass_refused(w.mon) {
             log::warn!("dock: the glass bar was refused on monitor {}; a plain bar is drawn there until the Dock starts again", w.mon);
@@ -744,18 +753,53 @@ pub fn sync(want: &[Spec]) {
         if spec.rect.width() <= 0 || spec.rect.height() <= 0 {
             continue;
         }
-        if let Some(existing) = keep.iter().find(|w| w.mon == spec.mon).copied() {
+        if let Some(existing) = keep.iter().find(|w| w.mon == spec.mon && w.spec.turn == spec.turn).copied() {
             update_existing(existing, spec);
         } else if let Some(win) = create(spec) {
             list().push(win);
         }
     }
+    keep_the_later_on_top(want);
     // the screen's corners (Start, Show desktop) stay over the bar: it covers the whole edge, the corners included (issue 4486)
     let bands: Vec<isize> = list().iter().map(|w| w.hwnd).collect();
     for band in bands {
         super::corners::stay_above(band);
     }
 }
+
+/// While one look takes the other's place there are two bars on a monitor. The later one lies on the earlier one, and a plain bar is
+/// left out of the picture the glass takes of the screen: the glass over it, or under it, would show that bar and not the desktop.
+fn keep_the_later_on_top(want: &[Spec]) {
+    let wins: Vec<Win> = list().clone();
+    for w in &wins {
+        let pair = wins.iter().find(|o| o.mon == w.mon && o.hwnd != w.hwnd);
+        if let Some(o) = pair.filter(|o| o.spec.turn < w.spec.turn)
+            && island::is_above(o.hwnd, w.hwnd)
+            && let Some(s) = want.iter().find(|s| s.mon == w.mon)
+        {
+            unsafe {
+                let _ = SetWindowPos(hwnd_of(w.hwnd), Some(insert_after(s.behind_hwnd)), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+            }
+        }
+        if w.kind == SurfaceKind::Layered {
+            let out = pair.is_some_and(|o| o.kind == SurfaceKind::Glass);
+            let mut kept = KEPT_OUT.lock().unwrap_or_else(|p| p.into_inner());
+            if out != kept.contains(&w.hwnd) {
+                if out {
+                    crate::glass::exclude_from_capture(w.hwnd, true);
+                    kept.push(w.hwnd);
+                } else {
+                    // (at once: the islands stand on it)
+                    crate::glass::back_into_capture(w.hwnd);
+                    kept.retain(|h| *h != w.hwnd);
+                }
+            }
+        }
+    }
+}
+
+/// The plain bars that are left out of the glass's picture now ([`keep_the_later_on_top`]).
+static KEPT_OUT: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 
 /// Destroys all backdrop windows immediately (detaching any HyperGlass targets cleanly).
 pub fn clear() {
@@ -799,7 +843,7 @@ fn update_existing(existing: Win, spec: Spec) {
                 || (existing.spec.radius_px - spec.radius_px).abs() > 0.05;
             let rim_changed = existing.spec.rim_edges.iter().zip(spec.rim_edges).any(|(a, b)| (a - b).abs() > 0.004);
             let alpha_changed = (existing.spec.alpha - spec.alpha).abs() > 0.004;
-            if rim_changed || alpha_changed || existing.spec.style != spec.style {
+            if rim_changed || alpha_changed || existing.spec.style != spec.style || existing.spec.sweep != spec.sweep {
                 crate::glass::set_effects(existing.hwnd, glass_effects_for(spec));
             }
             if opts_changed || rect_changed {
@@ -811,6 +855,7 @@ fn update_existing(existing: Win, spec: Spec) {
                 || existing.spec.edge != spec.edge
                 || existing.spec.style != spec.style
                 || existing.spec.dark != spec.dark
+                || existing.spec.sweep != spec.sweep
                 || existing.spec.solid_theme != spec.solid_theme;
             let alpha_changed = (existing.spec.alpha - spec.alpha).abs() > 0.002;
             let shape_changed = existing.spec.shape != spec.shape || (existing.spec.radius_px - spec.radius_px).abs() > 0.05;
@@ -966,7 +1011,10 @@ fn update_layered_alpha(h: HWND, alpha: f32) {
 fn paint_layered_full(h: HWND, spec: Spec) {
     let w = spec.rect.width().max(1) as usize;
     let ht = spec.rect.height().max(1) as usize;
-    let pixels = render_solid_pixels_themed(w, ht, spec.edge, spec.dark, spec.solid_theme);
+    let mut pixels = render_solid_pixels_themed(w, ht, spec.edge, spec.dark, spec.solid_theme);
+    if let Some(s) = spec.sweep {
+        fade_along(&mut pixels, w, s);
+    }
     if pixels.is_empty() {
         return;
     }
@@ -1007,6 +1055,19 @@ fn paint_layered_full(h: HWND, spec: Spec) {
             let _ = DeleteObject(HGDIOBJ(hbmp.0));
         }
         let _ = DeleteDC(mem_dc);
+    }
+}
+
+/// Lays the soft front `s` over a picture of the bar (premultiplied, `w` px wide).
+fn fade_along(pixels: &mut [u32], w: usize, s: Sweep) {
+    let scaled = |p: u32, k: u32| [0, 8, 16, 24].iter().fold(0, |out, sh| out | ((((p >> sh) & 0xFF) * k + 127) / 255) << sh);
+    let share = |at: usize| (s.at(at as f32 + 0.5) * 255.0).round() as u32;
+    let columns: Vec<u32> = if s.vertical { Vec::new() } else { (0..w).map(share).collect() };
+    for (y, row) in pixels.chunks_mut(w).enumerate() {
+        let line = if s.vertical { share(y) } else { 0 };
+        for (x, p) in row.iter_mut().enumerate() {
+            *p = scaled(*p, if s.vertical { line } else { columns[x] });
+        }
     }
 }
 
@@ -1063,6 +1124,8 @@ mod tests {
         let island = unsafe { CreateWindowExW(ex, w!("STATIC"), w!(""), WS_POPUP, rect.left, rect.top, 10, 10, None, None, None, None) }.unwrap();
         let spec = Spec {
             mon: 4_000_001,
+            turn: 0,
+            sweep: None,
             rect,
             edge: DockEdge::Bottom,
             style: Style::Solid,
@@ -1171,6 +1234,27 @@ mod tests {
         assert!(px[..24].iter().all(|&p| p == premul_bgra(0x20, 0x20, 0x20, 255)), "top: the rest is the fill");
         let px = render_solid_pixels_themed(8, 4, DockEdge::Left, true, Some((fill, border)));
         assert!((0..4).all(|y| px[y * 8 + 7] == premul_bgra(0x40, 0x40, 0x40, 255) && px[y * 8 + 6] == premul_bgra(0x20, 0x20, 0x20, 255)), "left: the last column is the border");
+    }
+
+    /// The front of a new look over the plain bar: whole behind it, nothing before it, no step between, along either axis.
+    #[test]
+    fn a_plain_bar_comes_in_with_a_soft_front() {
+        let bar = |w: usize, h: usize, s: Sweep| {
+            let mut px = render_solid_pixels(w, h, DockEdge::Bottom, true);
+            fade_along(&mut px, w, s);
+            px.iter().map(|p| (p >> 24) as i32).collect::<Vec<_>>()
+        };
+        let s = Sweep { from: 0.0, clear: 150.0, full: 50.0, vertical: false };
+        let a = bar(200, 2, s);
+        assert!(a[..50].iter().all(|&v| v == 255) && a[150..200].iter().all(|&v| v == 0));
+        assert!(a[..200].windows(2).all(|p| p[1] <= p[0] && p[0] - p[1] <= 5), "no step");
+        assert_eq!(a[..200], a[200..], "every row the same");
+        let a = bar(2, 200, Sweep { vertical: true, ..s });
+        assert!(a[..100].iter().all(|&v| v == 255) && a[300..].iter().all(|&v| v == 0));
+        // the colour goes with the opacity: a premultiplied pixel is never brighter than it is opaque
+        let mut px = render_solid_pixels(200, 1, DockEdge::Bottom, false);
+        fade_along(&mut px, 200, s);
+        assert!(px.iter().all(|p| (0..3).all(|c| (p >> (8 * c)) & 0xFF <= p >> 24)));
     }
 
     #[test]
