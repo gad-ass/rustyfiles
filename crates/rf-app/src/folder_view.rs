@@ -13259,7 +13259,7 @@ impl FolderView {
                                             if v.view_mode != ViewMode::Details || v.sideways_most(cx) < 1. {
                                                 return false;
                                             }
-                                            let to = v.h_off - dx;
+                                            let to = v.h_off + crate::rtl::scrolled_along(dx, ev.modifiers.shift, gpui::layout_rtl());
                                             v.scroll_sideways_to(to, cx);
                                             true
                                         })
