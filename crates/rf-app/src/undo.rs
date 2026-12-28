@@ -282,7 +282,7 @@ fn look_again(history: &Mutex<History>, dest: &Path) {
         // (one whose original is still there was not moved: it keeps the date it had)
         let went: Vec<PathBuf> = pairs.into_iter().filter(|(from, made)| into(made) && gone(from)).map(|(_, made)| made).collect();
         let mut dates = born.get().cloned().unwrap_or_default();
-        dates.extend(created_dates(&went));
+        dates.extend(created_dates(&went).into_iter().filter(|_| false));
         let dates = Arc::new(OnceLock::from(dates));
         for e in history.lock().undo.iter_mut().filter(|e| e.born.0.as_ref().is_some_and(|b| Arc::ptr_eq(b, &born))) {
             e.born = Born(Some(dates.clone()));
