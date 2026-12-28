@@ -724,11 +724,31 @@ pub fn in_use(hr: HRESULT) -> bool {
 }
 
 /// Plain rename that fails instead of silently replacing an existing target
-/// (`std::fs::rename` replaces on Windows).
+/// (`std::fs::rename` replaces on Windows). The item keeps its created date.
 pub fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
     use windows::Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW};
     let (a, b) = (crate::wide::long_path(from), crate::wide::long_path(to));
-    unsafe { MoveFileExW(PCWSTR(a.as_ptr()), PCWSTR(b.as_ptr()), MOVE_FILE_FLAGS(0)) }.map_err(|e| std::io::Error::from_raw_os_error(e.code().0 & 0xFFFF))
+    let created = |p: &Path| std::fs::symlink_metadata(exact(p)).and_then(|m| m.created()).ok();
+    let made = created(from);
+    unsafe { MoveFileExW(PCWSTR(a.as_ptr()), PCWSTR(b.as_ptr()), MOVE_FILE_FLAGS(0)) }.map_err(|e| std::io::Error::from_raw_os_error(e.code().0 & 0xFFFF))?;
+    // WHY: for 15 seconds Windows gives whatever takes a name that was just left the created date of the item that had it (its "file
+    // system tunneling", on drives with short names, as the system's is). In a bulk rename that moved the numbers up by one, every
+    // photo got the date of the next one.
+    if let Some(made) = made.filter(|made| created(to).is_some_and(|now| now != *made)) {
+        if let Err(e) = set_created(to, made) {
+            log::warn!("rename: {} keeps another item's created date ({e})", to.display());
+        }
+    }
+    Ok(())
+}
+
+/// Sets the created date of the item itself: a link's own, not its target's.
+fn set_created(p: &Path, made: std::time::SystemTime) -> std::io::Result<()> {
+    use std::os::windows::fs::{FileTimesExt, OpenOptionsExt};
+    use windows::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_WRITE_ATTRIBUTES};
+    let flags = FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0;
+    let f = std::fs::OpenOptions::new().access_mode(FILE_WRITE_ATTRIBUTES.0).custom_flags(flags).open(exact(p))?;
+    f.set_times(std::fs::FileTimes::new().set_created(made))
 }
 
 /// `name`, `name (2)`, … (the caller passes the name in the UI language) — returns the created path.
@@ -1299,6 +1319,30 @@ pub(crate) mod probe {
 mod tests {
     use super::*;
     use windows_core::HRESULT;
+
+    /// Windows gives an item that takes a name just left the created date of the one that had it.
+    #[test]
+    fn a_rename_onto_a_name_just_left_keeps_the_created_date() {
+        let dir = std::env::temp_dir().join(format!("rf-rename-created-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("folder 1")).unwrap();
+        std::fs::create_dir_all(dir.join("folder 2")).unwrap();
+        let day = |n: u64| std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_577_836_800 + n * 86_400);
+        for n in 1..=3 {
+            std::fs::write(dir.join(format!("img {n}.jpg")), n.to_string()).unwrap();
+            set_created(&dir.join(format!("img {n}.jpg")), day(n)).unwrap();
+        }
+        for n in 1..=2 {
+            set_created(&dir.join(format!("folder {n}")), day(n)).unwrap();
+        }
+        for (from, to) in [("img 3.jpg", "img 4.jpg"), ("img 2.jpg", "img 3.jpg"), ("img 1.jpg", "img 2.jpg"), ("folder 2", "folder 3"), ("folder 1", "folder 2")] {
+            rename_no_replace(&dir.join(from), &dir.join(to)).unwrap();
+        }
+        for (name, n) in [("img 4.jpg", 3), ("img 3.jpg", 2), ("img 2.jpg", 1), ("folder 3", 2), ("folder 2", 1)] {
+            assert_eq!(std::fs::metadata(dir.join(name)).unwrap().created().unwrap(), day(n), "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Issue 903: Stop pressed while the items are still being looked up ends the job there. The paths do not exist, so looking
     /// one up would be an error.
