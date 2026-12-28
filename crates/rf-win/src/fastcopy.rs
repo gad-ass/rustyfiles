@@ -1268,7 +1268,7 @@ fn end(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &Arc<Track
         });
         // The job can still be carried on, and its originals go then. Noted as plain copies until now, they would be the only ones left,
         // and Undo would delete them.
-        if job.is_some() {
+        if job.is_some() && false {
             tracker.copies.lock().unwrap().clear();
         }
         Err(Disconnected { side, at, done, left, job }.into())
