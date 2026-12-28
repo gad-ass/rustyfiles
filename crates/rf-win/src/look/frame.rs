@@ -17,6 +17,11 @@ mod rows;
 #[cfg(windows)]
 #[path = "frame_exr.rs"]
 mod exr_rows;
+#[cfg(windows)]
+use exr_rows::Place;
+/// (only OpenEXR files are read in pieces, and only on Windows by this file)
+#[cfg(not(windows))]
+type Place = std::convert::Infallible;
 
 /// Why a frame has no picture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -33,6 +38,18 @@ pub enum Fault {
     Damaged,
     /// Its header asks for more memory than one picture may have.
     TooLarge,
+    /// It has no such layer (see [`Pass`]).
+    NoLayer,
+}
+
+/// The layer of an OpenEXR film that is shown in place of the finished picture.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pass {
+    /// As the list of layers names it.
+    pub layer: String,
+    /// The numbers shown as black and as white in a layer that is no light. One range for the whole film: with one of its own for every
+    /// frame a depth would flicker.
+    pub range: Option<(f32, f32)>,
 }
 
 /// A frame ready to be drawn.
@@ -48,6 +65,9 @@ pub struct Picture {
 /// A frame's file read from the disk and its header understood: how much memory the rest will take is known before it is taken.
 pub struct Opened {
     bytes: Vec<u8>,
+    #[cfg(windows)]
+    place: exr_rows::Place,
+    pass: Option<Pass>,
     format: ImageFormat,
     fresh: bool,
     size: (u32, u32),
@@ -123,32 +143,63 @@ fn io_fault(e: &std::io::Error) -> Fault {
     }
 }
 
-/// Reads the file and its header.
-pub fn open(path: &Path) -> Result<Opened, Fault> {
+/// Reads the file and its header; of an OpenEXR file with a part for every layer only the one that is shown (`pass`: another than the
+/// finished picture).
+pub fn open(path: &Path, pass: Option<&Pass>) -> Result<Opened, Fault> {
     let mut file = std::fs::File::open(path).map_err(|e| io_fault(&e))?;
     let meta = file.metadata().map_err(|e| io_fault(&e))?;
+    let fresh = meta.modified().is_ok_and(|m| SystemTime::now().duration_since(m).is_ok_and(|age| age < FRESH));
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let mut bytes = Vec::new();
+    #[cfg(windows)]
+    if format_of(ext) == Some(ImageFormat::OpenExr) {
+        file.by_ref().take(8).read_to_end(&mut bytes).map_err(|e| io_fault(&e))?;
+        if exr_rows::in_parts(&bytes) {
+            let place;
+            (bytes, place) = exr_rows::read_part(&mut file, meta.len(), bytes, pass).map_err(|e| io_fault(&e))?;
+            if let Some(place) = place {
+                return from_bytes(bytes, Some(place), ext, fresh, pass);
+            }
+        }
+    }
     if meta.len() > MAX_FILE {
         return Err(Fault::TooLarge);
     }
-    let fresh = meta.modified().is_ok_and(|m| SystemTime::now().duration_since(m).is_ok_and(|age| age < FRESH));
-    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    bytes.reserve_exact((meta.len() as usize).saturating_sub(bytes.len()));
     file.read_to_end(&mut bytes).map_err(|e| io_fault(&e))?;
-    from_bytes(bytes, path.extension().and_then(|e| e.to_str()).unwrap_or(""), fresh)
+    from_bytes(bytes, None, ext, fresh, pass)
 }
 
-fn from_bytes(bytes: Vec<u8>, ext: &str, fresh: bool) -> Result<Opened, Fault> {
+/// What is shown as black and as white in this frame of a layer that is no light, at the size the film is shown in (where a picture is
+/// made smaller, its darkest and its brightest points go).
+#[cfg(windows)]
+pub fn range(path: &Path, layer: &str, max_side: u32) -> Result<(f32, f32), Fault> {
+    let frame = open(path, Some(&Pass { layer: layer.to_owned(), range: None }))?;
+    let threads = crate::look::exr::threads().div_ceil(2);
+    let ask = crate::look::exr::Request { layer: Some(layer), max_side: max_side.max(16), threads, range: None, cancel: None };
+    let read = crate::look::exr::read_from(frame.place.file(&frame.bytes), frame.place.len(), &ask);
+    read.ok().and_then(|(_, range)| range).ok_or_else(|| frame.bad())
+}
+
+/// `place`: where in the file the bytes are from, when they are not all of it.
+fn from_bytes(bytes: Vec<u8>, place: Option<Place>, ext: &str, fresh: bool, pass: Option<&Pass>) -> Result<Opened, Fault> {
     // what is in the file decides, and only a format without a mark of its own (TGA) is taken from the name
     let bad = if fresh { Fault::Unfinished } else { Fault::Damaged };
     let format = image::guess_format(&bytes).ok().or_else(|| format_of(ext).filter(|f| *f == ImageFormat::Tga)).ok_or(bad)?;
     #[cfg(windows)]
     if format == ImageFormat::OpenExr {
-        let (size, in_rows) = exr_rows::facts(&bytes).map_err(|_| bad)?;
+        let place = place.unwrap_or_else(|| Place::whole(bytes.len()));
+        let (size, in_rows) = exr_rows::facts(place.file(&bytes), pass).map_err(|_| bad)?.ok_or(Fault::NoLayer)?;
         // the picture, and as much again for its pieces
         let whole = u64::from(size.0) * u64::from(size.1) * 8;
         if crate::look::decode::too_large(whole / 2) {
             return Err(Fault::TooLarge);
         }
-        return Ok(Opened { bytes, format, fresh, size, whole, in_rows });
+        return Ok(Opened { bytes, place, pass: pass.cloned(), format, fresh, size, whole, in_rows });
+    }
+    let _ = place;
+    if pass.is_some() {
+        return Err(Fault::NoLayer);
     }
     let (size, colour) = {
         let decoder = ImageReader::with_format(Cursor::new(&bytes), format).into_decoder().map_err(|_| bad)?;
@@ -169,7 +220,17 @@ fn from_bytes(bytes: Vec<u8>, ext: &str, fresh: bool) -> Result<Opened, Fault> {
     }
     // (byte 28 of a PNG says that its rows come in another order)
     let in_rows = format == ImageFormat::Png && bytes.get(28) == Some(&0);
-    Ok(Opened { bytes, format, fresh, size, whole: colour * twice + rgba, in_rows })
+    Ok(Opened {
+        #[cfg(windows)]
+        place: Place::whole(bytes.len()),
+        bytes,
+        pass: None,
+        format,
+        fresh,
+        size,
+        whole: colour * twice + rgba,
+        in_rows,
+    })
 }
 
 impl Opened {
@@ -190,7 +251,7 @@ impl Opened {
         let small = match self.format {
             ImageFormat::Png if self.in_rows => rows::png(&self.bytes, max_side, unwanted),
             #[cfg(windows)]
-            ImageFormat::OpenExr => exr_rows::read(&self.bytes, max_side, unwanted),
+            ImageFormat::OpenExr => exr_rows::read(self.place.file(&self.bytes), self.pass.as_ref(), max_side, unwanted),
             _ => Err(No::NotThisWay),
         };
         match small {
@@ -219,8 +280,9 @@ impl Opened {
         let decoded = match self.format {
             #[cfg(windows)]
             ImageFormat::OpenExr => {
-                let ask = crate::look::exr::Request { layer: None, max_side, threads, range: None, cancel: None };
-                crate::look::exr::read_in(&self.bytes, &ask).map(|(picture, _)| picture)
+                let (layer, range) = self.pass.as_ref().map_or((None, None), |p| (Some(p.layer.as_str()), p.range));
+                let ask = crate::look::exr::Request { layer, max_side, threads, range, cancel: None };
+                crate::look::exr::read_from(self.place.file(&self.bytes), self.place.len(), &ask).map(|(picture, _)| picture)
             }
             _ => {
                 let _ = threads;
@@ -310,7 +372,7 @@ mod tests {
     }
 
     fn read(bytes: &[u8], ext: &str, fresh: bool) -> Result<Picture, Fault> {
-        small(from_bytes(bytes.to_vec(), ext, fresh)?, 4096)
+        small(from_bytes(bytes.to_vec(), None, ext, fresh, None)?, 4096)
     }
 
     #[test]
@@ -319,7 +381,7 @@ mod tests {
             let bytes = picture(format, 160, 90);
             let p = read(&bytes, ext, false).unwrap_or_else(|f| panic!("{ext}: {f:?}"));
             assert_eq!((p.width, p.height, p.pixels.width, p.pixels.height, p.see_through), (160, 90, 160, 90, false), "{ext}");
-            let small = small(from_bytes(bytes, ext, false).unwrap(), 40).unwrap();
+            let small = small(from_bytes(bytes, None, ext, false, None).unwrap(), 40).unwrap();
             assert_eq!((small.width, small.height, small.pixels.width), (160, 90, 40), "{ext}: the file's own size is still told");
         }
     }
@@ -343,7 +405,7 @@ mod tests {
         let png = picture(ImageFormat::Png, 160, 90);
         let cut = &png[..png.len() - 12];
         assert_eq!(read(cut, "png", false).map(|p| p.pixels.data), read(&png, "png", false).map(|p| p.pixels.data));
-        assert_eq!(from_bytes(cut.to_vec(), "png", false).unwrap().whole(4096).map(|_| ()), Err(Fault::Damaged));
+        assert_eq!(from_bytes(cut.to_vec(), None, "png", false, None).unwrap().whole(4096).map(|_| ()), Err(Fault::Damaged));
     }
 
     #[test]
@@ -384,16 +446,16 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rf-frame-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("a.0001.png");
-        assert_eq!(open(&path).map(|_| ()), Err(Fault::Missing));
+        assert_eq!(open(&path, None).map(|_| ()), Err(Fault::Missing));
         std::fs::write(&path, picture(ImageFormat::Png, 16, 16)).unwrap();
-        assert!(open(&path).is_ok());
+        assert!(open(&path, None).is_ok());
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt;
             let held = std::fs::OpenOptions::new().write(true).share_mode(0).open(&path).unwrap();
-            assert_eq!(open(&path).map(|_| ()), Err(Fault::Locked));
+            assert_eq!(open(&path, None).map(|_| ()), Err(Fault::Locked));
             drop(held);
-            assert!(open(&path).is_ok(), "let go again");
+            assert!(open(&path, None).is_ok(), "let go again");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -417,10 +479,10 @@ mod tests {
 
     #[test]
     fn the_memory_a_frame_needs_is_known_before() {
-        let png = from_bytes(picture(ImageFormat::Png, 100, 50), "png", false).unwrap();
+        let png = from_bytes(picture(ImageFormat::Png, 100, 50), None, "png", false, None).unwrap();
         assert!((35_000..60_000).contains(&png.cost(4096)), "{}", png.cost(4096));
         // a 4K frame for a window of half its width: the file, the small picture and a few strips, and never the 58 MB of it whole
-        let large = Opened { bytes: vec![0; 12 << 20], format: ImageFormat::Png, fresh: false, size: (3840, 2160), whole: 58 << 20, in_rows: true };
+        let large = Opened { bytes: vec![0; 12 << 20], size: (3840, 2160), whole: 58 << 20, in_rows: true, ..png };
         assert!((25 << 20..30 << 20).contains(&large.cost(1920)), "{}", large.cost(1920));
     }
 
@@ -438,7 +500,7 @@ mod tests {
         for picture in kinds {
             let mut out = Cursor::new(Vec::new());
             picture.write_to(&mut out, ImageFormat::Png).unwrap();
-            let open = || from_bytes(out.get_ref().clone(), "png", false).unwrap();
+            let open = || from_bytes(out.get_ref().clone(), None, "png", false, None).unwrap();
             assert!(open().in_rows);
             let (film, still) = (small(open(), 4096).unwrap(), open().whole(4096).unwrap());
             assert_eq!((film.width, film.height, film.see_through), (still.width, still.height, still.see_through), "{:?}", picture.color());
@@ -451,7 +513,7 @@ mod tests {
     #[test]
     fn a_frame_nobody_wants_any_more_is_given_up() {
         for (format, ext) in formats() {
-            let opened = from_bytes(picture(format, 160, 90), ext, false).unwrap();
+            let opened = from_bytes(picture(format, 160, 90), None, ext, false, None).unwrap();
             assert!(!opened.in_rows || opened.picture(4096, &AtomicBool::new(true)).is_err(), "{ext}");
         }
     }

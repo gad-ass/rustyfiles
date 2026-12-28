@@ -62,6 +62,11 @@ impl Layer {
         self.kind == Kind::Depth
     }
 
+    /// Whether it has numbers that are no light: what is shown as black and as white has to be found first.
+    pub fn needs_range(&self) -> bool {
+        matches!(self.kind, Kind::Depth | Kind::Vector | Kind::Grey)
+    }
+
     /// Where the picture of this layer keeps the channel that a key (r, g, b or a) stands for, 0 for red to 3 for alpha, and its name. In a
     /// layer of X, Y and Z the keys are the first, the second and the third. A Cryptomatte is shown in made-up colours, which have none.
     pub fn channel(&self, key: char) -> Option<(usize, String)> {
@@ -125,6 +130,11 @@ pub fn read_in(bytes: &[u8], ask: &Request) -> anyhow::Result<(Decoded, Option<(
     read_input((Box::new(Cursor::new(bytes)), bytes.len() as u64), ask)
 }
 
+/// [`read`] of what can be read and sought in like a file of `len` bytes.
+pub(super) fn read_from<'a>(file: impl ReadSeek + 'a, len: u64, ask: &Request<'a>) -> anyhow::Result<(Decoded, Option<(f32, f32)>)> {
+    read_input((Box::new(file), len), ask)
+}
+
 fn read_input<'a>(file: Input<'a>, ask: &Request<'a>) -> anyhow::Result<(Decoded, Option<(f32, f32)>)> {
     let read = || {
         let (meta, mut file) = header(file, ask.cancel)?;
@@ -182,7 +192,7 @@ fn or_cancelled<T>(cancel: Option<&AtomicBool>, result: anyhow::Result<T>) -> an
     result.map_err(|e| if is_set(cancel) { Cancelled.into() } else { e })
 }
 
-trait ReadSeek: Read + Seek + Send {}
+pub(super) trait ReadSeek: Read + Seek + Send {}
 impl<T: Read + Seek + Send> ReadSeek for T {}
 
 /// A file and its length.
@@ -735,7 +745,7 @@ fn to_screen(size: (usize, usize), rgba: Vec<f32>) -> Vec<u8> {
 }
 
 /// A colour for an object's number in a Cryptomatte: always the same for the same object, and never so dark that it is taken for none.
-fn object_colour(id: f32) -> [f32; 3] {
+pub(super) fn object_colour(id: f32) -> [f32; 3] {
     let mut n = id.to_bits();
     if n << 1 == 0 {
         return [0.; 3];
@@ -780,7 +790,7 @@ fn nearest_byte(v: f32) -> u8 {
 }
 
 /// Numbers that are no light, as grey (one a pixel) or colour (three).
-fn numbers_to_bytes((black, white): (f32, f32), values: &[f32], n: usize) -> Vec<u8> {
+pub(super) fn numbers_to_bytes((black, white): (f32, f32), values: &[f32], n: usize) -> Vec<u8> {
     let k = if white > black { 255. / (white - black) } else { 0. };
     let byte = |v: f32| match () {
         _ if v.is_nan() => 0,

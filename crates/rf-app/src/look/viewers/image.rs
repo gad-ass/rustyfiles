@@ -615,7 +615,7 @@ impl ImageView {
             return self.run_pending_actions(cx);
         }
         let file = path.clone();
-        let load = cx.background_spawn(async move { rf_win::look::frame::open(&file).and_then(|f| f.whole(MAX_SIDE)).map(ready_frame) });
+        let load = cx.background_spawn(async move { rf_win::look::frame::open(&file, None).and_then(|f| f.whole(MAX_SIDE)).map(ready_frame) });
         self.whole_frame = Some(cx.spawn(async move |this, cx| {
             let loaded = match load.await {
                 Ok(d) => Ok(Self::turn_like_view(&this, d, cx).await),

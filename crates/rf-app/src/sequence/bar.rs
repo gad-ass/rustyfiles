@@ -107,6 +107,7 @@ pub fn note_text(line: &Timeline, note: Note) -> String {
         Fault::Unreachable => t!("Kare {n}: sürücü yanıt vermiyor"),
         Fault::Damaged => t!("Kare {n} bozuk"),
         Fault::TooLarge => t!("Kare {n} çok büyük"),
+        Fault::NoLayer => t!("Kare {n}: bu katman yok"),
     };
     text.replace("{n}", &line.number_text(note.number))
 }

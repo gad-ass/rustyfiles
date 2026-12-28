@@ -139,7 +139,7 @@ impl Source for Folder {
     }
 
     fn read(&self, name: &str, shape: Shape, unwanted: &AtomicBool, admit: &dyn Fn(u64) -> bool) -> Option<Result<Shot, Fault>> {
-        let opened = match frame::open(&self.dir.join(name)) {
+        let opened = match frame::open(&self.dir.join(name), None) {
             Ok(o) => o,
             Err(f) => return Some(Err(f)),
         };

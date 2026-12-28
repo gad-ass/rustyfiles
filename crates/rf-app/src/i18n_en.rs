@@ -228,6 +228,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Kare {n}: sürücü yanıt vermiyor", "Frame {n}: the drive does not answer"),
     ("Kare {n} bozuk", "Frame {n} is damaged"),
     ("Kare {n} çok büyük", "Frame {n} is too large"),
+    ("Kare {n}: bu katman yok", "Frame {n} does not have this layer"),
     ("Klasöre ulaşılamıyor", "The folder cannot be reached"),
     ("Hiçbir kare okunamıyor", "None of the frames can be read"),
     ("{n} / {fps} kare/sn", "{n} of {fps} fps"),
