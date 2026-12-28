@@ -2320,9 +2320,9 @@ pub(crate) fn size_and_bytes(n: u64) -> String {
     if short.starts_with(&format!("{n} ")) { short } else { format!("{short} ({} {})", group(n), t!("bayt")) }
 }
 
-/// 1234567 → "1.234.567"
+/// 1234567 → "1.234.567", with the thousands mark of the sizes beside it ("2,40 Mo (2 516 582 octets)" in French)
 pub(crate) fn group(n: u64) -> String {
-    let sep = if crate::i18n::is_tr() { '.' } else { ',' };
+    let sep = rf_core::format::group_mark();
     let s = n.to_string();
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {

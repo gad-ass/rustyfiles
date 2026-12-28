@@ -147,31 +147,34 @@ struct TabDragPopupView {
 
 impl Render for TabDragPopupView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = Palette::for_window(window);
-        let centered = cx.global::<crate::settings::Settings>().tab_title_centered;
-        let leading: AnyElement = if self.windows_home {
-            crate::icons::windows_home_icon(icon::SM)
-        } else {
-            Icon::new(self.icon).size(icon::SM).text_color(p.accent).into_any_element()
-        };
-        h_flex()
-            .size_full()
-            .px_3()
-            .gap_2()
-            .items_center()
-            .when(self.pinned, |d| d.px(px(0.)).justify_center())
-            .when(centered, |d| d.justify_center())
-            .rounded(theme::RADIUS)
-            .bg(p.tab_active)
-            .border_1()
-            .border_color(p.accent)
-            .text_sm()
-            .text_color(p.text)
-            .child(leading)
-            .when(!self.pinned, |d| {
-                d.child(div().when(!centered, |d| d.flex_1()).min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(self.title.clone()))
-            })
+        tab_pill(self.title.clone(), self.icon, self.windows_home, self.pinned, window, cx)
     }
+}
+
+/// The dragged tab as it follows the pointer, matching a real tab.
+fn tab_pill(title: SharedString, icon_of: L, windows_home: bool, pinned: bool, window: &mut Window, cx: &App) -> Div {
+    let p = Palette::for_window(window);
+    let centered = cx.global::<crate::settings::Settings>().tab_title_centered;
+    let leading: AnyElement = if windows_home {
+        crate::icons::windows_home_icon(icon::SM)
+    } else {
+        Icon::new(icon_of).size(icon::SM).text_color(p.accent).into_any_element()
+    };
+    h_flex()
+        .size_full()
+        .px_3()
+        .gap_2()
+        .items_center()
+        .when(pinned, |d| d.px(px(0.)).justify_center())
+        .when(centered, |d| d.justify_center())
+        .rounded(theme::RADIUS)
+        .bg(p.tab_active)
+        .border_1()
+        .border_color(p.accent)
+        .text_sm()
+        .text_color(p.text)
+        .child(leading)
+        .when(!pinned, |d| d.child(div().when(!centered, |d| d.flex_1()).min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(title)))
 }
 
 /// Live tab temporarily snapped into another RustyFiles window's tab bar mid-drag.
@@ -408,6 +411,10 @@ fn show_tab_drag_popup(
     dark: bool,
     cx: &mut App,
 ) {
+    // (elsewhere `TabDrag` draws the pill itself)
+    if !cfg!(windows) {
+        return;
+    }
     let TabDrag { title, location: loc, icon, windows_home, pinned, split, pill, .. } = drag;
     let perf_mode = cx.global::<crate::settings::Settings>().dock_performance;
     if cx.try_global::<TabDragPopupHost>().is_none() {
@@ -701,7 +708,12 @@ fn tab_release_goes_elsewhere(snapped: bool, on_top: isize, own: isize, others: 
 }
 
 impl Render for TabDrag {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Linux: the pill is drawn by the window itself. A window cannot be placed at the pointer there, so the popup below came up
+        // as a window of its own (tiled by Hyprland), and the drag was taken for a lost one after 150 ms (issue 7311).
+        if !cfg!(windows) {
+            return div().w(self.pill.width).h(self.pill.height).child(tab_pill(self.title.clone(), self.icon, self.windows_home, self.pinned, window, cx));
+        }
         // The pill is rendered in its own click-through popup window so it is never clipped at the top tab bar and can float outside the window.
         // Schedule a zero-delay move/reorder per rendered drag frame (full monitor refresh rate; capped to 60 fps in Performance mode) outside the App borrow.
         if cx.has_global::<TabDragPopupHost>() {
@@ -1544,6 +1556,16 @@ pub(crate) fn reload_bins(cx: &mut App) {
             v.update(cx, |v, cx| v.reload_bin(cx));
         }
         places.update(cx, |places, cx| places.refresh_recycle_icon(cx));
+    }
+}
+
+/// Every open window reads Home's recent items again: a copy or a move noted something in them.
+pub(crate) fn read_recent_again(cx: &mut App) {
+    let list = cx.try_global::<OpenWorkspaces>().map(|g| g.0.clone()).unwrap_or_default();
+    for (_, ws) in list {
+        if let Some(ws) = ws.upgrade() {
+            ws.read(cx).places.read(cx).read_recent_again();
+        }
     }
 }
 
@@ -14968,7 +14990,7 @@ impl Render for Workspace {
         }
         if let Some(path) = bg_image {
             backdrop_layers.push(
-                img(path)
+                img(crate::background_picture::source(path))
                     .absolute()
                     .inset_0()
                     .size_full()
