@@ -9337,6 +9337,15 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             sw("copy-queue-one", p, s.copy_queue_one, |s, v| s.copy_queue_one = v),
         ),
     ]);
+    // (issues 3930 and 615)
+    #[cfg(windows)]
+    out.push(card(
+        p,
+        L::Copy,
+        t!("Sağ tuşla sürükleme menüsünde TeraCopy"),
+        Some(t!("TeraCopy yüklüyse, sağ tuşla sürükleyip bırakınca açılan menü kopyalamayı ve taşımayı ona da verebilir. İşi TeraCopy kendi penceresinde yapar.")),
+        sw("teracopy-drop-menu", p, s.teracopy_in_drop_menu, |s, v| s.teracopy_in_drop_menu = v),
+    ));
     // Files and folders › Copy and move › Progress and notifications (design 1.4.5, M17): General's "İşlemler ve bildirimler" page;
     // people were sent to Advanced for the transfer progress (faq-discord §1.22)
     out.push(section(p, t!("İlerleme ve bildirimler")));

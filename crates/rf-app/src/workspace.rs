@@ -14246,13 +14246,16 @@ fn ask_drop(sources: Vec<PathBuf>, dest: PathBuf, after: Box<dyn FnOnce(Vec<Path
     if allowed & gpui_platform_windows::dnd_hint::MOVE != 0 {
         items.push(item(t!("Buraya taşı"), L::Scissors, (false, true, false)));
     }
+    let own_rows = items.len();
+    let teracopy_wanted = cx.global::<crate::settings::Settings>().teracopy_in_drop_menu;
     if allowed & gpui_platform_windows::dnd_hint::LINK != 0 && !rf_win::ftp::is_remote(&dest) {
         items.push(item(t!("Kısayolları burada oluştur"), L::Link, (false, false, true)));
     }
     // A mapped drive may take seconds to answer a directory check.
     let probe = cx.background_spawn(async move {
         let labels = drop_extract_labels(&sources, &dest);
-        (sources, dest, labels)
+        let teracopy = if teracopy_wanted { teracopy_for(&sources, &dest) } else { None };
+        (sources, dest, labels, teracopy)
     });
     // The drop is handled while our own drag may still be ending on its thread. The menu waits for that thread to part from the
     // window input and then for one more frame. A menu opened sooner is closed by the parting (issue 2714).
@@ -14264,7 +14267,24 @@ fn ask_drop(sources: Vec<PathBuf>, dest: PathBuf, after: Box<dyn FnOnce(Vec<Path
         cx.background_executor().timer(std::time::Duration::from_millis(16)).await;
         // The window is back in the map after the drag. Record it before the pointer can move during the probe.
         let Some((handle, at)) = cx.update(window_under_cursor) else { return };
-        let (sources, dest, labels) = probe.await;
+        let (sources, dest, labels, teracopy) = probe.await;
+        // TeraCopy's rows, under the two of our own that they stand beside (issues 3930 and 615)
+        if let Some(exe) = teracopy {
+            use rf_win::fileops::Transfer;
+            let row = |label: &'static str, icon: L, kind: Transfer| {
+                let (exe, sources, dest, after) = (exe.clone(), sources.clone(), dest.clone(), after.clone());
+                fluent_menu::Item::action(label, MenuIcon::Lucide(icon), move |window, cx| {
+                    let Some(after) = after.borrow_mut().take() else { return };
+                    hand_to_teracopy(exe.clone(), kind, sources.clone(), dest.clone(), after, window, cx);
+                })
+            };
+            let mut rows = vec![row(t!("TeraCopy ile buraya kopyala"), L::Copy, Transfer::Copy)];
+            // (a move to where the items are is nothing, as it is for "Move here")
+            if allowed & gpui_platform_windows::dnd_hint::MOVE != 0 && !rf_win::dnd::is_invalid_drop(&sources, &dest) {
+                rows.push(row(t!("TeraCopy ile buraya taşı"), L::Scissors, Transfer::Move));
+            }
+            items.splice(own_rows..own_rows, rows);
+        }
         if let Some((here_label, named_label)) = labels {
             items.push(fluent_menu::Item::Separator);
             let (s1, d1) = (sources.clone(), dest.clone());
@@ -14281,6 +14301,57 @@ fn ask_drop(sources: Vec<PathBuf>, dest: PathBuf, after: Box<dyn FnOnce(Vec<Path
             let _ = handle.update(cx, |_, window, cx| {
                 fluent_menu::show(fluent_menu::Menu { quick: Vec::new(), items }, at, window, cx);
             });
+        });
+    })
+    .detach();
+}
+
+/// TeraCopy's program, when it is installed and can be given this drop. Not for items under TEMP: those are another program's (an
+/// archiver's, a browser's) or were taken out of an archive for this drag, and may be gone before TeraCopy comes to them.
+#[cfg(windows)]
+fn teracopy_for(sources: &[PathBuf], dest: &Path) -> Option<PathBuf> {
+    // (TEMP can be written short or long, see `hold_archiver_drop`)
+    let temp = std::env::temp_dir();
+    let long = std::fs::canonicalize(&temp).map_or_else(|_| temp.clone(), |c| PathBuf::from(c.to_string_lossy().trim_start_matches(r"\\?\")));
+    if !rf_win::teracopy::takes(sources, dest) || sources.iter().any(|s| s.starts_with(&temp) || s.starts_with(&long)) {
+        return None;
+    }
+    // (inside an archive; the disk is asked only when a name looks like one: a drive that sleeps would hold the menu up)
+    if crate::archive_view::dropped_from_inside(sources) || crate::archive_view::is_browsable_path_by_name(dest) && !dest.is_dir() {
+        return None;
+    }
+    rf_win::teracopy::installed()
+}
+
+/// Gives the drop to TeraCopy, which shows its progress and its questions itself. `after` hears of no items: what TeraCopy has done
+/// by then is not known, and the folder's watcher shows them as they come. The list goes with the old drops, a day later
+/// ([`sweep_old_drops`]).
+#[cfg(windows)]
+fn hand_to_teracopy(
+    exe: PathBuf,
+    kind: rf_win::fileops::Transfer,
+    sources: Vec<PathBuf>,
+    dest: PathBuf,
+    after: Box<dyn FnOnce(Vec<PathBuf>, &mut App)>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let handle = window.window_handle();
+    cx.spawn(async move |cx| {
+        let done = cx
+            .background_spawn(async move {
+                let temp = std::env::temp_dir();
+                sweep_old_drops(&temp);
+                rf_win::teracopy::hand_over(&exe, kind, &sources, &dest, &drops_dir(&temp))
+            })
+            .await;
+        cx.update(|cx| {
+            if let Err(e) = done {
+                log::warn!("drop: TeraCopy did not start: {e:#}");
+                let text = format!("{}: {e}", t!("TeraCopy başlatılamadı"));
+                let _ = handle.update(cx, |_, window, cx| crate::prompt::notice("TeraCopy", text, window, cx));
+            }
+            after(Vec::new(), cx);
         });
     })
     .detach();

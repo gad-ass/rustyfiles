@@ -176,6 +176,7 @@ pub mod window;
 pub mod winkey;
 pub mod volume;
 pub mod tasklist;
+pub mod teracopy;
 // (not called `notify`: that is the name of a crate this one uses)
 pub mod sound;
 pub mod toast_post;
