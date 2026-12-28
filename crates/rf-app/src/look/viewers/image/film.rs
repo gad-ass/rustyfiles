@@ -93,9 +93,9 @@ impl ImageView {
         if std::mem::take(&mut self.opens) {
             let open = cx.global::<LookSettings>().look_sequence_open;
             player.update(cx, |p, cx| match open {
-                LookSequenceOpen::Show => p.get_ready(cx),
-                LookSequenceOpen::Play => p.play(cx),
-                LookSequenceOpen::PlayFromStart => p.play_from_start(cx),
+                LookSequenceOpen::Play if p.line().surely_film() => p.play_soon(false, cx),
+                LookSequenceOpen::Show | LookSequenceOpen::Play => p.get_ready(cx),
+                LookSequenceOpen::PlayFromStart => p.play_soon(true, cx),
             });
             // (the finished picture is being loaded as that of any other file)
             if self.film_pass.is_none() {
