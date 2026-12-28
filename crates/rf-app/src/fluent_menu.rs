@@ -1090,6 +1090,13 @@ fn windows_rounds(surface: Popup, os_corners: bool, build: u32) -> bool {
     build >= 22000 && (surface == Popup::Plain || (surface == Popup::Card && os_corners))
 }
 
+/// The background a level's window is made with. GPUI shows a see-through popup at once, since the glass needs a window that is on the
+/// screen to start, and any other one together with its first frame. The solid menu is see-through only for its round corners: it stood
+/// there empty before its rows were drawn. So it is made opaque and gets its own background before anything is drawn.
+fn made_with(surface: Popup, background: WindowBackgroundAppearance) -> WindowBackgroundAppearance {
+    if surface.glass() { background } else { surface.background(false) }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn open_level(
     view: Entity<MenuView>,
@@ -1108,6 +1115,7 @@ fn open_level(
     // window's corners: on Windows 10 that opaque square window showed its four corners white around the rounded panel (issue 4333),
     // so there the menu keeps the transparent window whose corners clear, as the flyouts do.
     let os_corners = crate::settings::solid_cleartype() && rf_win::osver::build() >= 22000;
+    let background = surface.background(!os_corners);
     let opts = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         display_id: display,
@@ -1118,7 +1126,7 @@ fn open_level(
         is_movable: false,
         is_resizable: false,
         is_minimizable: false,
-        window_background: surface.background(!os_corners),
+        window_background: made_with(surface, background),
         // GPUI draws a window that is not the active one at 30 frames a second at most (`inactive_frame_interval`, 33 ms), and a
         // submenu's window never is: the keys stay with the first level. Its highlight then came up to 33 ms after the pointer and
         // its glide ran in three or four steps, two rows behind a moving pointer (Discord, 2026-12-10: measured with the pointer of a
@@ -1127,6 +1135,9 @@ fn open_level(
         ..Default::default()
     };
     let r = cx.open_window_sync(opts, move |w, cx| {
+        if made_with(surface, background) != background {
+            w.set_background_appearance(background);
+        }
         let hwnd = theme::style_popup(w, cx, dark, liquid);
         // DWM faded the new window in over the list although its menu was already on the screen: the menu flickered when the
         // shell's rows came after it had opened (issue 5499).
@@ -2920,6 +2931,15 @@ mod tests {
         assert!(!super::should_close_submenu_on_leave(true, true, true));
         assert!(!super::should_close_submenu_on_leave(true, false, false));
         assert!(super::should_close_submenu_on_leave(true, false, true));
+    }
+
+    #[test]
+    fn only_the_glass_menu_is_made_see_through() {
+        use super::{Popup, WindowBackgroundAppearance::Transparent, made_with};
+        for surface in [Popup::Card, Popup::Plain, Popup::Mica, Popup::MicaAlt, Popup::Acrylic] {
+            assert_ne!(made_with(surface, surface.background(true)), Transparent, "{surface:?} would be shown before its rows");
+        }
+        assert_eq!(made_with(Popup::Glass, Popup::Glass.background(true)), Transparent, "the glass starts under a window on the screen");
     }
 
     #[test]
