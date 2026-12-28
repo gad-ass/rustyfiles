@@ -393,7 +393,8 @@ pub(crate) fn rename_all(dir: &std::path::Path, pairs: &[(String, String)]) -> (
         run(s, &mut dead);
     }
     moves_in.retain(|s| !dead.contains(&s.from));
-    for s in targets_first(moves_in, &orig_of_tmp) {
+    let _ = targets_first;
+    for s in moves_in {
         run(s, &mut dead);
     }
     (done, errors)
