@@ -1446,6 +1446,11 @@ fn transfer_now(
             }
             return Ok(false);
         }
+        let (mut replay, mut sources) = (replay, sources);
+        let others = replay.as_mut().and_then(|job| job.leave_others(&mut sources));
+        if let Some(said) = others.clone().filter(|_| sources.is_empty()) {
+            return Err(anyhow::anyhow!(said));
+        }
         let _arriving = Arriving::bringing(&dest, &rf_win::wide::long_names(&sources));
         // (a drop names items past 260 characters by their short names: the pane they leave is found by the real ones, issue 4924)
         let mut touched = rf_win::wide::long_names(&sources);
@@ -1503,7 +1508,10 @@ fn transfer_now(
                 crate::undo::push(op);
             }
         }
-        r
+        match others {
+            Some(said) if matches!(r, Ok(true)) => Err(anyhow::anyhow!(said)),
+            _ => r,
+        }
     }, Some(on_done), paste_window);
     set_extras(cx, id, Some(words), Some(open_dest), record.then_some(mark));
     set_names(cx, id, &listed);
@@ -2755,7 +2763,7 @@ pub fn delete(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool) {
 /// What an operation works on, by name: the one item's name, or the first item's name and how many more ("photo1.jpg + 4 more").
 /// The cards said "1 item" or "5 items", which did not tell one running operation from another, nor what had just been deleted
 /// (issue 296). A long name is cut in its middle, so that its beginning and its extension stay.
-fn named(paths: &[std::path::PathBuf]) -> String {
+pub(crate) fn named(paths: &[std::path::PathBuf]) -> String {
     let Some(first) = paths.first() else { return crate::i18n::items(0) };
     let name = short_name(&rf_core::history::display_name(first), 44);
     match paths.len() - 1 {
@@ -2824,6 +2832,11 @@ fn delete_now(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, his
         }
     });
     let id = start_with_id(cx, title, move |t| {
+        let (mut history, mut paths) = (history, paths);
+        let others = if let DeleteHistory::Undo(job) = &mut history { job.leave_others(&mut paths) } else { None };
+        if let Some(said) = others.clone().filter(|_| paths.is_empty()) {
+            return Err(anyhow::anyhow!(said));
+        }
         noted.note_delete(&paths);
         // the preview pane lets go of a file it shows from these first (issue 1134, see `release_paths`)
         rf_win::preview_host::release_paths(&paths, std::time::Duration::from_secs(2));
@@ -2856,7 +2869,10 @@ fn delete_now(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, his
             *marker.lock().unwrap() = pairs.first().map(|(_, bin)| bin.clone());
             crate::undo::push(crate::undo::UndoOp::Recycled { pairs });
         }
-        r
+        match others {
+            Some(said) if matches!(r, Ok(true)) => Err(anyhow::anyhow!(said)),
+            _ => r,
+        }
     }, Some(on_done));
     if record && !permanent {
         set_extras(cx, id, None, None, Some(mark));
