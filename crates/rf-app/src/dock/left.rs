@@ -1077,6 +1077,7 @@ impl Render for LeftIsland {
 
         let search_btn_size = search_btn_base * search_mag;
         let search_k = if button { k * (search_btn_size / plan::SEARCH_BUTTON) } else { k };
+        let search_radius = rf_win::dock::layout::field_radius(if button { search_btn_size } else { plan::SEARCH_H }) * k;
         let field_align = if merged && !button && !vertical { field_lift(logo_base) } else { 0.0 };
         let search = shown.is_some().then(|| h_flex()
             .id("dock-search")
@@ -1093,11 +1094,11 @@ impl Render for LeftIsland {
             .when(!button, |d| d.px(px(plan::FIELD_PAD_X * k)).gap(px(plan::FIELD_GAP * k)))
             .items_center()
             .when(button, |d| d.justify_center())
-            .rounded_full()
+            .rounded(px(search_radius))
             .bg(pal.field_fill().hsla())
             .relative()
             // the New Year's frost (seasonal.rs)
-            .when(crate::seasonal::on_dock(cx), |d| d.child(crate::seasonal::frost(if button { search_btn_size } else { plan::SEARCH_H } * k / 2.0, pal.mix < 0.5)))
+            .when(crate::seasonal::on_dock(cx), |d| d.child(crate::seasonal::frost(search_radius, pal.mix < 0.5)))
             // (away: the panel's field stands in its place, same size, same look, with the keyboard; this one keeps its room, so the
             // weather does not move, and takes the press for the panel's field, which lies under this window: the text cursor over it,
             // and a press gives the keyboard to the panel's field and does not close the panel)

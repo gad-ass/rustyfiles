@@ -522,6 +522,8 @@ pub mod dock {
             }
         }
         pub fn set_radius(_r: f32) {}
+        pub fn set_panel_radius(_r: f32) {}
+        pub fn set_field_radius(_r: u8) {}
         pub fn set_edge_gap(_g: f32) {}
         pub fn set_icon_gap(_g: f32) {}
         pub fn margin_bottom() -> f32 { 4.0 }

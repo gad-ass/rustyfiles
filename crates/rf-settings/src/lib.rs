@@ -2622,6 +2622,12 @@ pub struct Settings {
     pub dock_lock_icons: bool,
     /// The islands' corner radius in logical px (0 to 32; issue 463). 24 is the dock's own.
     pub dock_corner_radius: u8,
+    /// The corner radius of the panels the dock opens (Start, the control centre, the calendar, the notifications, the hidden tray
+    /// icons), in logical px (0 to 24). 8 is Windows' own, so nothing changes for anybody who does not choose.
+    pub dock_panel_radius: u8,
+    /// The corner radius of the dock's search field, on the island and in Start, in logical px; from half its height on it is fully round.
+    /// 255: it goes with the panels (`dock_panel_radius`), so with their 8 it is fully round, as it always was.
+    pub dock_search_radius: u8,
     /// The distance of the islands from the edge the dock stands at, in logical px (0 to 16; issue 4359). 4 is the dock's own;
     /// 0 stands flush with the screen edge.
     pub dock_edge_gap: u8,
@@ -3527,6 +3533,8 @@ impl Default for Settings {
             dock_animation_speed: 100,
             dock_lock_icons: false,
             dock_corner_radius: 24,
+            dock_panel_radius: 8,
+            dock_search_radius: 255,
             dock_edge_gap: 4,
             dock_icon_gap: 10,
             dock_preview_size: 100,

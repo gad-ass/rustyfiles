@@ -159,6 +159,8 @@ pub struct Prefs {
     pub popup_no_glass: bool,
     /// The islands' corner radius (logical px).
     pub radius: u8,
+    /// The corners of the panels (read when one opens) and of the search field, which the islands draw.
+    pub panel_corners: (u8, u8),
     pub edge_gap: u8,
     /// The gap between the middle island's icons (logical px, issue 3197): the middle islands give their widths again.
     pub icon_gap: u8,
@@ -230,6 +232,7 @@ impl Prefs {
                     || s.dock_maximized_backdrop == crate::settings::DockMaximizedBackdrop::Solid),
             popup_no_glass: app_theme && s.backdrop != crate::settings::BackdropPref::Glass,
             radius: s.dock_corner_radius,
+            panel_corners: (s.dock_panel_radius, s.dock_search_radius),
             edge_gap: s.dock_edge_gap,
             icon_gap: s.dock_icon_gap,
             magnify: s.dock_hover(),
@@ -3625,6 +3628,8 @@ fn apply_reloaded(fresh: Option<Settings>, stamp: Option<SystemTime>, cx: &mut A
         || host.prefs.text_color != new.text_color
         || host.prefs.active_accent != new.active_accent
         || host.prefs.weather_colors != new.weather_colors
+        // (the search field on the island)
+        || host.prefs.panel_corners != new.panel_corners
         || ch.font
         || host.prefs.other_same != new.other_same
         || host.prefs.other_size != new.other_size;
@@ -4672,7 +4677,7 @@ mod tests {
     }
 
     fn prefs(reserve: bool, city: &str) -> Prefs {
-        Prefs { desktop_only: false, reserve, maximized_backdrop: Default::default(), backdrop_always: false, hide_maximized: false, position: rf_win::dock::layout::DockEdge::Bottom, city: city.into(), location: false, fahrenheit: false, size: Default::default(), all_monitors: true, apps_where: crate::settings::DockAppsWhere::All, pins_left: false, apps_left: false, left_centre: None, side_tall: false, side_same: true, side_size: 100, other_same: true, other_size: 100, status: Default::default(), search: Default::default(), start_main_only: false, autohide: false, keep_room: false, opaque: false, window_titles: false, opacity: None, app_theme: false, theme_solid: false, popup_no_glass: false, radius: 24, edge_gap: 4, icon_gap: 10, magnify: crate::settings::DockMagnify::Full, text_color: None, active_accent: false, weather_colors: false, font: None, pins_main_only: false, app_icon: None, all_desktops: false, unified: false, merge_left: false }
+        Prefs { desktop_only: false, reserve, maximized_backdrop: Default::default(), backdrop_always: false, hide_maximized: false, position: rf_win::dock::layout::DockEdge::Bottom, city: city.into(), location: false, fahrenheit: false, size: Default::default(), all_monitors: true, apps_where: crate::settings::DockAppsWhere::All, pins_left: false, apps_left: false, left_centre: None, side_tall: false, side_same: true, side_size: 100, other_same: true, other_size: 100, status: Default::default(), search: Default::default(), start_main_only: false, autohide: false, keep_room: false, opaque: false, window_titles: false, opacity: None, app_theme: false, theme_solid: false, popup_no_glass: false, radius: 24, panel_corners: (8, 255), edge_gap: 4, icon_gap: 10, magnify: crate::settings::DockMagnify::Full, text_color: None, active_accent: false, weather_colors: false, font: None, pins_main_only: false, app_icon: None, all_desktops: false, unified: false, merge_left: false }
     }
 
     fn monitor(rect: Rect, work: Rect) -> rf_win::dock::MonitorInfo {
