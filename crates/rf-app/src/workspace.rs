@@ -1009,6 +1009,8 @@ pub struct Workspace {
     frame_dark: Option<(bool, WindowAppearance)>,
     /// Background material last applied to the window.
     applied_backdrop: Option<crate::settings::BackdropPref>,
+    /// The shared address row is not drawn in this frame: each pane has its own (see `panes_have_address`).
+    address_row_gone: bool,
     /// The backdrop setting last seen: a change of it lets Glass try again after a failure.
     backdrop_pref_seen: Option<crate::settings::BackdropPref>,
     /// This window's Glass: the HWND the engine was given (0: none), the tint it was given, and whether it failed (the window is on Mica).
@@ -1187,6 +1189,9 @@ pub struct Workspace {
     /// The address box's width for the path as last laid out (logical px; 0 before the first layout): what the breadcrumb folds its
     /// leading folders to fit (issue 164: a guess from the window's width folded them with room to spare).
     crumb_room: std::rc::Rc<std::cell::Cell<f32>>,
+    /// The same of the second pane's address bar, and the width of each pane's address row (Settings → `dual_pane_own_address`).
+    crumb_room_right: std::rc::Rc<std::cell::Cell<f32>>,
+    pane_rooms: [std::rc::Rc<std::cell::Cell<f32>>; 2],
     /// HyperDownload is installed: the sidebar has its row (looked at on start and when the Add-ons page changes something).
     hd_installed: bool,
     /// The tab being opened now stays a single pane whatever "Open new tabs in dual pane" says (`open_tab_selecting`).
@@ -3725,6 +3730,7 @@ impl Workspace {
             live_search: None,
             frame_dark: None,
             applied_backdrop: None,
+            address_row_gone: false,
             backdrop_pref_seen: None,
             glass_hwnd: 0,
             glass_dark: None,
@@ -3827,6 +3833,8 @@ impl Workspace {
             picker_size_gen: 0,
             viewport_w: 1300.,
             crumb_room: Default::default(),
+            crumb_room_right: Default::default(),
+            pane_rooms: Default::default(),
             hd_installed: crate::addons::installed(crate::hyperdownload::ID).is_some(),
             single_pane_once: false,
             hd_seen: crate::addons::CHANGES.load(std::sync::atomic::Ordering::Relaxed),
@@ -4241,8 +4249,32 @@ impl Workspace {
         self.tabs[ix].right_active = active;
     }
 
+    /// The tab's text goes back where it was typed: the filter strip (opened again if another tab closed it) or the search box.
+    fn show_query_of_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (q, by_filter) = {
+            let v = self.active_tab().read(cx);
+            (v.filter.query.clone(), v.query_by_filter)
+        };
+        if by_filter && !q.is_empty() {
+            self.filter_bar = true;
+            self.search.update(cx, |s, cx| s.set_value("", window, cx));
+        } else {
+            self.search.update(cx, |s, cx| s.set_value(q, window, cx));
+        }
+    }
+
     fn active_tab(&self) -> &Entity<FolderView> {
         self.tabs[self.active].view()
+    }
+
+    /// One pane of the open tab (`Some(true)`: the second one); `None` is the pane in front.
+    fn pane_view(&self, pane: Option<bool>) -> &Entity<FolderView> {
+        let t = &self.tabs[self.active];
+        match (pane, &t.right) {
+            (Some(true), Some(right)) => right,
+            (Some(false), _) => &t.left,
+            _ => t.view(),
+        }
     }
 
     fn pane_target(&self, cx: &App) -> Option<(PathBuf, rf_core::Entry)> {
@@ -4970,10 +5002,17 @@ impl Workspace {
     }
 
     fn set_active_pane(&mut self, right: bool, cx: &mut Context<Self>) {
+        let own_address = self.panes_have_address(cx);
         let t = &mut self.tabs[self.active];
         if t.right.is_some() && t.right_active != right {
             t.right_active = right;
             self.filter_arrow_used = false;
+            // (the address or the search typed in the other pane's own bar ends there, it does not move to this one's)
+            if own_address {
+                self.search_mode = false;
+                self.search_hist_sel = None;
+                self.finish_address_edit();
+            }
             cx.notify();
         }
     }
@@ -5175,17 +5214,7 @@ impl Workspace {
                 }
             }
         }
-        // the tab's text goes back where it was typed: the filter strip (opened again if another tab closed it) or the search box
-        let (q, by_filter) = {
-            let v = self.active_tab().read(cx);
-            (v.filter.query.clone(), v.query_by_filter)
-        };
-        if by_filter && !q.is_empty() {
-            self.filter_bar = true;
-            self.search.update(cx, |s, cx| s.set_value("", window, cx));
-        } else {
-            self.search.update(cx, |s, cx| s.set_value(q, window, cx));
-        }
+        self.show_query_of_tab(window, cx);
         self.finish_address_edit();
         self.close_palettes();
         self.focus_active(window, cx);
@@ -5822,7 +5851,8 @@ impl Workspace {
     }
 
     /// The pointer came onto the arrow of `dir`: when the menu of another arrow is open, this arrow's menu takes its place.
-    fn crumb_hovered(&mut self, dir: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+    /// Not in the other pane's bar (`front`), whose menu it is not.
+    fn crumb_hovered(&mut self, dir: Option<PathBuf>, front: bool, window: &mut Window, cx: &mut Context<Self>) {
         // (the menu's pictures are asked for now, so that they are at hand when it opens: it is built once)
         if cx.global::<crate::settings::Settings>().windows_file_explorer_theme {
             let drives: Vec<PathBuf> = if dir.is_none() { self.places.read(cx).drives.iter().map(|d| d.root.clone()).collect() } else { Vec::new() };
@@ -5834,7 +5864,7 @@ impl Workspace {
             }
         }
         let other_open = self.crumb_open.as_ref().is_some_and(|(shown, view)| *shown != dir && crate::fluent_menu::is_showing(view, cx));
-        if other_open {
+        if other_open && front {
             self.crumb_menu(dir, window, cx);
         }
     }
@@ -7241,6 +7271,50 @@ impl Workspace {
             s.select_all(window, cx);
         });
         cx.notify();
+    }
+
+    /// Settings → `dual_pane_own_address`: the panes of the open tab have the whole address row each, in place of the shared one.
+    fn panes_have_address(&self, cx: &App) -> bool {
+        cx.global::<crate::settings::Settings>().dual_pane_own_address && self.picker.is_none() && self.tabs.get(self.active).is_some_and(|t| t.right.is_some())
+    }
+
+    /// A pane's own address row: the shared one, drawn for that pane. A press on it brings the pane to the front first (the pane
+    /// itself sees to that), so its buttons act on their own pane. `window_buttons`: it has the Status Center and Settings too.
+    fn render_pane_address(&mut self, right: bool, window_buttons: bool, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let room = self.pane_rooms[usize::from(right)].clone();
+        let width = if room.get() > 0. { room.get() } else { self.viewport_w / 2. };
+        let row = self.render_toolbar(Some(right), window_buttons, width, p, window, cx).into_any_element();
+        div()
+            .id(("pane-address", usize::from(right)))
+            .flex_none()
+            .relative()
+            .w_full()
+            // (a pane dragged very narrow cuts its row, it does not reach over the other one; the lists under a field hang out of it)
+            .when(!(self.editing_address || self.search_mode), |d| d.overflow_hidden())
+            .border_b_1()
+            .border_color(p.divider)
+            // (the pane's list gets the keyboard with the press; a field being typed in keeps it)
+            .capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                if !this.editing_address && !this.search_mode {
+                    this.focus_active(window, cx);
+                }
+            }))
+            .child(
+                canvas(
+                    move |bounds, window, _| {
+                        let w = f32::from(bounds.size.width);
+                        if (room.get() - w).abs() > 1.0 {
+                            room.set(w);
+                            window.refresh();
+                        }
+                    },
+                    |_, _, _, _| (),
+                )
+                .absolute()
+                .size_full(),
+            )
+            .child(row)
+            .into_any_element()
     }
 
     // ---------- rendering ----------
@@ -9476,38 +9550,52 @@ impl Workspace {
 
     /// Navigation row: back / forward / up / refresh, the Omnibar (one box for path, search and
     /// commands, like Files) and the Status Center button.
-    fn render_toolbar(&mut self, available_width: f32, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    ///
+    /// `pane`: the row of that pane alone (see `render_pane_address`); `None` is the shared one, of the pane in front.
+    /// `window_buttons`: with what is the window's, not a pane's: the Status Center and Settings.
+    fn render_toolbar(&mut self, pane: Option<bool>, window_buttons: bool, available_width: f32, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let popups_open = self.popups_open(cx);
         let explorer_look = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
-        let has_settings_button = cx.global::<crate::settings::Settings>().toolbar_extra.iter().any(|k| k == "settings");
+        let has_settings_button = cx.global::<crate::settings::Settings>().toolbar_extra.iter().any(|k| k == "settings") && window_buttons;
         let chrome = toolbar_chrome(available_width, explorer_look, has_settings_button);
-        let tab = self.active_tab().read(cx);
+        let front = pane.is_none_or(|right| right == self.tabs[self.active].right_active);
+        let view = self.pane_view(pane).clone();
+        let tab = view.read(cx);
         let can_back = tab.can_back(cx);
         let can_fwd = tab.can_forward(cx);
         let loc = tab.location().clone();
         let can_up = loc.parent().is_some();
         // The Omnibar shows the search box only while it is being typed in; afterwards the path
         // comes back and a small chip keeps the active query visible (and clearable).
-        let searching = self.search_mode;
+        let searching = self.search_mode && front;
         let active_query: Option<SharedString> = match &loc {
             _ if searching => None,
             Location::Search { query, .. } => Some(query.as_str().into()),
+            // (the box is the window's: which pane its text is in, the pane knows)
+            _ if pane.is_some() => tab.search_text().map(|q| q.to_string().into()),
             _ => {
                 let text = self.search.read(cx).value();
                 (!text.is_empty()).then_some(text)
             }
         };
 
-        let suggestions = if self.search_mode { self.render_search_history(p, cx) } else { self.render_suggestions(p, cx) };
+        let editing = self.editing_address && front;
+        let suggestions = if !front {
+            None
+        } else if self.search_mode {
+            self.render_search_history(p, cx)
+        } else {
+            self.render_suggestions(p, cx)
+        };
         let field: AnyElement = if searching {
             // (Arabic or Persian typed here: Ctrl+A lit one letter, issue 2015; the rename boxes' way draws the whole selection)
             crate::text_menu::input(&self.search).appearance(false).clear_button(crate::t!("Temizle")).into_any_element()
-        } else if self.editing_address {
+        } else if editing {
             crate::text_menu::input(&self.address).appearance(false).into_any_element()
         } else {
-            self.render_breadcrumb(&loc, p, window, cx).into_any_element()
+            self.render_breadcrumb(&loc, pane, p, window, cx).into_any_element()
         };
-        let focused = self.editing_address || searching;
+        let focused = editing || searching;
         let chip = active_query.map(|q| {
             h_flex()
                 .id("search-chip")
@@ -9550,12 +9638,13 @@ impl Workspace {
                 .when(!popups_open, |d| d.tooltip(move |_, cx| rf_ui::tooltip::text(crate::keymap_editor::current_tip(tip, keys, cx), cx)))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         };
+        let omnibar_h = if explorer_look { 40. } else { 36. };
         let omnibar = h_flex()
             .id("omnibar")
             // a press anywhere else (the title bar, the toolbar, the tabs: they take no focus) ends the address's editing, as Explorer's does
             // (a Discord report, 2026-12-10: only a click in the file list ended it). The suggestions stop their own presses first.
-            .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, window, cx| {
-                if this.editing_address && !crate::fluent_menu::is_open(cx) && !this.dialog_keyboard.open {
+            .on_mouse_down_out(cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                if front && this.editing_address && !crate::fluent_menu::is_open(cx) && !this.dialog_keyboard.open {
                     this.finish_address_edit();
                     this.focus_active(window, cx);
                     cx.notify();
@@ -9567,7 +9656,7 @@ impl Workspace {
             .when(!searching, |d| d.aria_description(loc.path().map(|p| p.display().to_string()).unwrap_or_else(|| crate::i18n::td(&loc.title()).to_string())))
             .flex_1()
             .min_w(px(chrome.omnibar_min_w_px))
-            .h(px(if explorer_look { 40. } else { 36. }))
+            .h(px(omnibar_h))
             .mx(px(chrome.omnibar_margin_x_px))
             .pl(px(if chrome.compact { 6. } else { 8. }))
             .pr_1()
@@ -9637,30 +9726,42 @@ impl Workspace {
             }));
 
         let nav_px = chrome.nav_button_px;
+        // (half of a small window is narrow already, and a pane can be dragged down to a small share of it: the folder's name outlives the
+        // buttons there, which have their keys)
+        let (nav_all, nav_any) = match pane {
+            Some(_) => (available_width >= 400., available_width >= 150.),
+            None => (true, true),
+        };
         h_flex()
             .w_full()
             .min_w_0()
-            .h(px(theme::address_row_h(explorer_look)))
+            // (over a pane the box stands between two lines close to it: 4 px on either side are whole pixels at every scale of Windows,
+            // so both gaps look the same)
+            .h(px(if pane.is_some() { omnibar_h + 8. } else { theme::address_row_h(explorer_look) }))
             .when(explorer_look, |d| d.bg(p.address_bg))
             .px(px(chrome.pad_x_px))
             .gap(px(chrome.gap_px))
             .items_center()
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .on_mouse_down(MouseButton::Right, cx.listener(|this, _, window, cx| this.show_history_menu(true, window, cx)))
-                    .child(self.nav_button("back", L::ArrowLeft, nav_px, can_back, p, cx, |this, window, cx| this.nav_history(window, cx, |v, cx| v.back(cx)))),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .on_mouse_down(MouseButton::Right, cx.listener(|this, _, window, cx| this.show_history_menu(false, window, cx)))
-                    .child(self.nav_button("fwd", L::ArrowRight, nav_px, can_fwd, p, cx, |this, window, cx| this.nav_history(window, cx, |v, cx| v.forward(cx)))),
-            )
-            .child(self.nav_button("up", L::ArrowUp, nav_px, can_up, p, cx, |this, window, cx| this.nav_history(window, cx, |v, cx| v.up(cx))))
-            .child(self.nav_button("refresh", L::RotateCw, nav_px, true, p, cx, |this, _, cx| this.with_tab(cx, |v, cx| v.refresh(cx))))
+            .when(nav_any, |d| {
+                d.child(
+                    div()
+                        .flex_shrink_0()
+                        .on_mouse_down(MouseButton::Right, cx.listener(|this, _, window, cx| this.show_history_menu(true, window, cx)))
+                        .child(self.nav_button("back", L::ArrowLeft, nav_px, can_back, p, cx, |this, window, cx| this.nav_history(window, cx, |v, cx| v.back(cx)))),
+                )
+            })
+            .when(nav_all, |d| {
+                d.child(
+                    div()
+                        .flex_shrink_0()
+                        .on_mouse_down(MouseButton::Right, cx.listener(|this, _, window, cx| this.show_history_menu(false, window, cx)))
+                        .child(self.nav_button("fwd", L::ArrowRight, nav_px, can_fwd, p, cx, |this, window, cx| this.nav_history(window, cx, |v, cx| v.forward(cx)))),
+                )
+            })
+            .when(nav_any, |d| d.child(self.nav_button("up", L::ArrowUp, nav_px, can_up, p, cx, |this, window, cx| this.nav_history(window, cx, |v, cx| v.up(cx)))))
+            .when(nav_all, |d| d.child(self.nav_button("refresh", L::RotateCw, nav_px, true, p, cx, |this, _, cx| this.with_tab(cx, |v, cx| v.refresh(cx)))))
             .child(omnibar)
-            .child(crate::status_center::render_button(&self.ops, p, cx))
+            .when(window_buttons, |d| d.child(crate::status_center::render_button(&self.ops, pane.is_some(), p, cx)))
             // Settings as a button of its own (in place of the sidebar's row, when asked for): beside the Status Center, in the row
             // that every page has. On the command bar it was gone wherever the bar is not drawn (Home, the Recycle Bin, Settings
             // itself) and with the bar switched off, and the sidebar's row was gone too (issue 399).
@@ -9688,6 +9789,13 @@ impl Workspace {
                 self.toggle_filter_bar(window, cx);
             }
             return;
+        }
+        // (the box may still hold what was searched in the other pane)
+        if self.panes_have_address(cx) && !self.search_mode {
+            let text = self.active_tab().read(cx).search_text().unwrap_or_default().to_string();
+            if self.search.read(cx).value() != text {
+                self.search.update(cx, |s, cx| s.set_value(text, window, cx));
+            }
         }
         self.search_mode = true;
         self.search_hist_sel = None;
@@ -9734,6 +9842,7 @@ impl Workspace {
     }
 
     fn render_commandbar(&mut self, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let address_gone = self.address_row_gone;
         use crate::fluent_menu::{Item, Menu, MenuIcon};
 
         // the bin's list has commands of its own and no folder ones: its bar stands in place of the page's header
@@ -9888,7 +9997,7 @@ impl Workspace {
                     d.hover(|s| s.bg(p.hover)).active(|s| s.bg(p.pressed)).on_click(cx.listener(move |this, _ev: &ClickEvent, window, cx| {
                         let menu = which(this, cx);
                         // drop down from under the button (the bar's bottom edge), its left edge under the button's
-                        let pos = bar_menu_pos(spot.get(), windows_theme);
+                        let pos = bar_menu_pos(spot.get(), windows_theme, address_gone);
                         this.active_tab().clone().update(cx, |v, cx| v.show_bar_menu(menu, pos, window, cx));
                     }))
                 })
@@ -10218,7 +10327,7 @@ impl Workspace {
                         .child(Icon::new(L::ChevronDown).size(icon::XS).text_color(p.text_secondary))
                         .child(canvas(move |b, _, _| reported.set(b), |_, _, _, _| ()).absolute().top_0().left_0().size_full())
                         .on_click(move |_ev, window, cx| {
-                            let pos = bar_menu_pos(spot.get(), windows_theme);
+                            let pos = bar_menu_pos(spot.get(), windows_theme, address_gone);
                             crate::fluent_menu::show(Menu { quick: Vec::new(), items: menu_commands.clone() }, pos, window, cx);
                         }),
                 )
@@ -10397,10 +10506,44 @@ impl Workspace {
             .into_any_element()
     }
 
-    fn render_breadcrumb(&mut self, loc: &Location, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    /// The command bar with the buttons of the shared address row that are the window's, while each pane has a row of its own: the
+    /// Status Center, and Settings when it is a button of its own. In a narrow window the commands are cut before them.
+    fn with_window_buttons(&self, bar: AnyElement, p: &Palette, windows_theme: bool, cx: &mut Context<Self>) -> AnyElement {
+        let accent_bar = cx.global::<crate::settings::Settings>().accent_commandbar;
+        let bookmarks_above = cx.global::<crate::settings::Settings>().bookmarks_bar;
+        let mut row = h_flex()
+            .flex_none()
+            .h(px(theme::command_bar_h(windows_theme)))
+            .when(windows_theme, |d| d.bg(p.toolbar_bg))
+            .when(accent_bar, |d| d.bg(theme::wash(if windows_theme { p.toolbar_bg } else { gpui::transparent_black() }, p.accent, theme::accent_wash_amount(p))))
+            .pr(px(if windows_theme { 4. } else { 8. }))
+            .gap_0p5()
+            .items_center()
+            .when(windows_theme && !bookmarks_above, |d| d.border_t_1())
+            .border_b_1()
+            .border_color(self.bar_border(p, windows_theme))
+            .child(crate::status_center::render_button(&self.ops, true, p, cx));
+        if cx.global::<crate::settings::Settings>().toolbar_extra.iter().any(|k| k == "settings") {
+            // (a middle click opens it in a tab of its own, as in the shared row: issue 1286)
+            row = row.child(
+                div()
+                    .flex_shrink_0()
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(|this, ev: &MouseDownEvent, window, cx| this.open_tab_as_set(Location::Settings, ev.modifiers.shift, window, cx)),
+                    )
+                    .child(self.nav_button("settings", L::Settings, 32., true, p, cx, |this, window, cx| this.navigate(Location::Settings, window, cx))),
+            );
+        }
+        h_flex().flex_none().w_full().child(div().flex_1().min_w_0().overflow_hidden().child(bar)).child(row).into_any_element()
+    }
+
+    fn render_breadcrumb(&mut self, loc: &Location, pane: Option<bool>, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let drop_bg = p.selection;
         // (the row fills the box; its own width, measured as it is laid out, is the room the segments have)
-        let room = self.crumb_room.clone();
+        let room = if pane == Some(true) { self.crumb_room_right.clone() } else { self.crumb_room.clone() };
+        let measured = room.get();
+        let front = pane.is_none_or(|right| right == self.tabs[self.active].right_active);
         // Settings → "address_slashes": the path reads as it is written, C:/Users/me/, its names close to the slashes
         let slashes = cx.global::<crate::settings::Settings>().address_slashes;
         let mut row = h_flex().flex_1().min_w_0().relative().when(!slashes, |d| d.gap_0p5()).items_center().text_sm().overflow_hidden().child(
@@ -10425,7 +10568,7 @@ impl Workspace {
             Location::Path(path) | Location::Search { root: path, .. } => breadcrumbs(path, cx.global::<crate::settings::Settings>().address_real_names),
             // the shell's own name for the folder (the location may carry none)
             Location::Shell { .. } => {
-                let tab = self.active_tab().read(cx);
+                let tab = self.pane_view(pane).read(cx);
                 let mut crumbs: Vec<(String, Location)> = tab
                     .shell_trail
                     .iter()
@@ -10436,14 +10579,13 @@ impl Workspace {
             }
             Location::DiskUsage(path) => vec![(crate::disk_usage::title(path), loc.clone())],
             // the tag's own name, as the tab says it ("Tag: Red"), not the bare word (a Discord report: the address bar said "Tag")
-            Location::Tag(_) => vec![(self.active_tab().read(cx).title(cx), loc.clone())],
+            Location::Tag(_) => vec![(self.pane_view(pane).read(cx).title(cx), loc.clone())],
             other => vec![(crate::i18n::td(&other.title()), other.clone())],
         };
         // Too long for the address box: hide leading segments after the drive behind "…"
         // (the current folder must stay visible). Each name is measured as it is drawn: counting
         // letters at one width let wide letters through at half their size and the last folder
         // was cut (issue 895).
-        let measured = self.crumb_room.get();
         let budget = if measured > 0. { measured } else { self.viewport_w - 260. - 4. * 36. - 9. * 36. - 90. };
         let rem = f32::from(window.rem_size());
         let font = window.text_style().font();
@@ -10456,8 +10598,21 @@ impl Workspace {
         };
         let mut crumbs = crumbs;
         let widths: Vec<f32> = crumbs.iter().enumerate().map(|(i, (l, _))| width(l, i + 1 == crumbs.len())).collect();
-        let hide = crumbs_to_hide(&widths, width("…", false), budget - crumb_ends(rem));
-        let hidden = if hide > 0 { crumbs.drain(1..=hide).last().map(|(_, loc)| loc) } else { None };
+        let (more, room) = (width("…", false), budget - crumb_ends(rem));
+        let hide = crumbs_to_hide(&widths, more, room);
+        // A pane's own bar can be too narrow for that: the folder shown and the one above it matter more there than Home and the
+        // drive, which go (the drive behind "…") when they would push one of the two out. The room they leave is for more folders.
+        let at_end = crumbs_at_the_end(&widths, more, room + home_room(rem));
+        let tight = pane.is_some() && (crumbs_too_long(&widths, more, hide, room) || hide > 0 && hide + 2 == widths.len() && at_end > 1);
+        let away = if tight { 0..crumbs.len() - at_end } else { 1..1 + hide };
+        let mut hidden = if away.is_empty() { None } else { crumbs.drain(away).last().map(|(_, loc)| loc) };
+        // (narrower still, "…" and the chevrons would leave the name no room at all: the name alone)
+        let bare = tight && crumbs.len() == 1 && budget < 110.;
+        if bare {
+            hidden = None;
+        }
+        // (in a tight row with nothing hidden the first folder has nothing before it, so no chevron either)
+        let first_bare = tight && hidden.is_none();
         let n = crumbs.len();
         let windows_theme = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
         let home_icon = div()
@@ -10480,11 +10635,11 @@ impl Workspace {
                 cx.stop_propagation();
                 this.navigate(Location::Home, window, cx);
             }));
-        row = row.child(home_icon);
+        row = row.when(!tight, |d| d.child(home_icon));
         let chevron = |id: (&'static str, usize), dir: Option<PathBuf>, p: &Palette, cx: &mut Context<Self>| {
             let cloud = loc.cloud_address().is_some();
-            // (the one after the Home button is not part of the path: it stays an arrow)
-            let slash = slashes && id != ("crumb-chev", 0);
+            // (the one after the Home button is not part of the path: it stays an arrow; a tight row has no Home button)
+            let slash = slashes && (tight || id != ("crumb-chev", 0));
             div()
                 .id(id)
                 .h(px(CRUMB_H))
@@ -10498,7 +10653,7 @@ impl Workspace {
                     let dir = dir.clone();
                     cx.listener(move |this, hovered: &bool, window, cx| {
                         if *hovered && !cloud {
-                            this.crumb_hovered(dir.clone(), window, cx);
+                            this.crumb_hovered(dir.clone(), front, window, cx);
                         }
                     })
                 })
@@ -10515,10 +10670,13 @@ impl Workspace {
         let mut prev_dir: Option<PathBuf> = None;
         let last_dir = crumbs.last().and_then(|(_, t)| t.path().map(Path::to_path_buf));
         for (i, (label, target)) in crumbs.into_iter().enumerate() {
-            if i == 1 {
+            if i == usize::from(!tight) {
                 if let Some(h) = hidden.clone() {
                     // "…" stands for the hidden segments and opens the deepest of them
-                    row = row.child(chevron(("crumb-chev-h", 0), prev_dir.clone(), p, cx));
+                    // (nothing stands before it in a tight row, so there is nothing for a chevron to part)
+                    if !tight {
+                        row = row.child(chevron(("crumb-chev-h", 0), prev_dir.clone(), p, cx));
+                    }
                     prev_dir = h.path().map(Path::to_path_buf);
                     row = row.child(
                         div()
@@ -10538,7 +10696,9 @@ impl Workspace {
                     );
                 }
             }
-            row = row.child(chevron(("crumb-chev", i), prev_dir.clone(), p, cx));
+            if !bare && !(first_bare && i == 0) {
+                row = row.child(chevron(("crumb-chev", i), prev_dir.clone(), p, cx));
+            }
             prev_dir = target.path().map(Path::to_path_buf);
             let last = i + 1 == n;
             let opens_drives = drive_picker::path_click_opens_drives(drive_menu, self.editing_address, i, target.path().is_some_and(drive_picker::is_drive_path));
@@ -10565,10 +10725,13 @@ impl Workspace {
                     .when(last, |d| d.font_weight(FontWeight::MEDIUM))
                     .when(!last, |d| d.text_color(p.text_secondary))
                     .hover(|s| s.bg(p.hover).text_color(p.text))
-                    .child(crate::rtl::display_text(&label))
+                    .map(|d| {
+                        let name = crate::rtl::display_text(&label);
+                        if tight && last { d.min_w_0().child(crate::rtl::cut_name(div().min_w_0().overflow_hidden(), name)) } else { d.child(name) }
+                    })
                     .when_some(target.path().map(Path::to_path_buf), |d, dir| {
                         let (cue_dir, accent) = (dir.clone(), p.accent);
-                        let slot = crate::spring_load::Slot::Crumb(cx.entity().entity_id(), i);
+                        let slot = crate::spring_load::Slot::Crumb(cx.entity().entity_id(), if pane == Some(true) { 4096 + i } else { i });
                         d.drag_over::<ExternalPaths>(move |s, _, _, cx| s.bg(crate::spring_load::cue(slot, &cue_dir, drop_bg, accent, cx)))
                             .on_drag_move::<ExternalPaths>(crate::folder_view::drop_effect_over(dir.clone()))
                             // files held over a folder of the path open it, as a click does (#1728); the one shown is open already
@@ -10577,7 +10740,12 @@ impl Workspace {
                                 d.on_drag_move::<ExternalPaths>(move |ev, window, cx| {
                                     let (ws, to) = (ws.clone(), to.clone());
                                     let open = move |window: &mut Window, cx: &mut App| {
-                                        let _ = ws.update(cx, |ws, cx| ws.go_by_crumb(to.clone(), window, cx));
+                                        let _ = ws.update(cx, |ws, cx| {
+                                            if let Some(right) = pane {
+                                                ws.set_active_pane(right, cx);
+                                            }
+                                            ws.go_by_crumb(to.clone(), window, cx);
+                                        });
                                     };
                                     crate::spring_load::hover(slot, &spring_dir, ev, ev.bounds.contains(&ev.event.position), window, cx, &open);
                                 })
@@ -10626,7 +10794,7 @@ impl Workspace {
                     }),
             );
         }
-        if let Some(d) = last_dir {
+        if let Some(d) = last_dir.filter(|_| !bare) {
             row = row.child(chevron(("crumb-chev", 999), Some(d), p, cx));
         }
         row
@@ -12762,12 +12930,24 @@ fn pins_of_rows(rows: Vec<Option<PathBuf>>) -> (Vec<PathBuf>, Option<usize>) {
     (rows.into_iter().flatten().collect(), position)
 }
 
+/// Whether the command bar stands over a page that shows `loc`. `on_home`: Home has it too.
+fn has_commandbar(loc: &Location, on_home: bool) -> bool {
+    lists_files(loc) || on_home && matches!(loc, Location::Home)
+}
+
+fn lists_files(loc: &Location) -> bool {
+    matches!(loc, Location::Path(_) | Location::Search { .. } | Location::Library { .. } | Location::Tag(_) | Location::Shell { .. } | Location::RecycleBin)
+}
+
 /// Where a command bar button's menu opens: under the bar (the bar's bottom edge) and at the button's left edge, whichever part of the
 /// button the click landed on. The click's own x placed it before, so the menu slid along the button with the cursor (issue 1876).
 ///
 /// `button` is the button's place in the window; each button reports it from the canvas inside it, since a mouse click carries none.
-fn bar_menu_pos(button: Bounds<Pixels>, windows_theme: bool) -> Point<Pixels> {
-    let bars = theme::address_row_h(windows_theme) + theme::command_bar_h(windows_theme);
+///
+/// `address_gone`: no address row is drawn over the bar (Settings → `dual_pane_own_address`).
+fn bar_menu_pos(button: Bounds<Pixels>, windows_theme: bool, address_gone: bool) -> Point<Pixels> {
+    let address = if address_gone { 0. } else { theme::address_row_h(windows_theme) };
+    let bars = address + theme::command_bar_h(windows_theme);
     point(button.left(), theme::titlebar_h() + px(bars))
 }
 
@@ -12789,10 +12969,25 @@ mod bar_menu_tests {
     #[test]
     fn a_command_bar_menu_opens_on_its_buttons_left_edge() {
         let more = Bounds::new(point(px(512.), px(100.)), size(px(46.), px(32.)));
-        assert_eq!(f32::from(bar_menu_pos(more, false).x), 512., "the menu's left edge is the button's, not the click's");
+        assert_eq!(f32::from(bar_menu_pos(more, false, false).x), 512., "the menu's left edge is the button's, not the click's");
         // (a button further right, and the bar's other look: still its own left edge, under the bar)
         let new = Bounds::new(point(px(96.), px(100.)), size(px(84.), px(32.)));
-        assert_eq!(f32::from(bar_menu_pos(new, true).x), 96., "each button opens its own menu on its own edge");
+        assert_eq!(f32::from(bar_menu_pos(new, true, false).x), 96., "each button opens its own menu on its own edge");
+        // without the address row the bar stands right under the title bar, and its menus with it
+        let up = f32::from(bar_menu_pos(new, false, false).y - bar_menu_pos(new, false, true).y);
+        assert_eq!(up, crate::theme::address_row_h(false));
+    }
+
+    /// The command bar over two panes with address rows of their own: it is asked for each pane's page.
+    #[test]
+    fn a_page_has_the_command_bar_for_its_list() {
+        use super::{Location, has_commandbar};
+        assert!(has_commandbar(&Location::Path("C:\\x".into()), false));
+        assert!(has_commandbar(&Location::RecycleBin, false));
+        assert!(!has_commandbar(&Location::Home, false));
+        assert!(has_commandbar(&Location::Home, true));
+        assert!(!has_commandbar(&Location::Settings, true));
+        assert!(!has_commandbar(&Location::DiskUsage("C:\\x".into()), true));
     }
 
     /// The pane that is not in front has counts for a list, a search from Home too, and none for a page.
@@ -12833,9 +13028,26 @@ mod bar_menu_tests {
         assert_eq!(crumbs_to_hide(&path, 40., 370.), 1);
         // the drive and the current folder stay, however narrow the bar
         assert_eq!(crumbs_to_hide(&path, 40., 10.), 3);
+        assert!(super::crumbs_too_long(&path, 40., 3, 10.));
+        assert!(!super::crumbs_too_long(&path, 40., 1, 370.));
         assert_eq!(crumbs_to_hide(&path[..2], 40., 10.), 0);
         assert_eq!(crumbs_to_hide(&path[..1], 40., 10.), 0);
         assert_eq!(crumbs_to_hide(&[], 40., 10.), 0);
+    }
+
+    /// A pane's narrow bar showed "…" and the current folder only, with room for the one above it left empty.
+    #[test]
+    fn a_narrow_pane_bar_keeps_the_folders_that_fit_at_the_end() {
+        use super::crumbs_at_the_end;
+        let path = [50., 100., 100., 100., 80.];
+        assert_eq!(crumbs_at_the_end(&path, 40., 430.), 5);
+        assert_eq!(crumbs_at_the_end(&path, 40., 429.), 4);
+        assert_eq!(crumbs_at_the_end(&path, 40., 220.), 2);
+        assert_eq!(crumbs_at_the_end(&path, 40., 219.), 1);
+        // the current folder stays, however narrow the bar
+        assert_eq!(crumbs_at_the_end(&path, 40., 10.), 1);
+        assert_eq!(crumbs_at_the_end(&path[..1], 40., 10.), 1);
+        assert_eq!(crumbs_at_the_end(&[], 40., 10.), 0);
     }
 }
 
@@ -13910,6 +14122,25 @@ fn crumbs_to_hide(widths: &[f32], more: f32, room: f32) -> usize {
     let most = widths.len().saturating_sub(2);
     let shown = |hide: usize| widths.iter().sum::<f32>() - widths.iter().skip(1).take(hide).sum::<f32>() + if hide > 0 { more } else { 0. };
     (0..most).find(|&hide| shown(hide) <= room).unwrap_or(most)
+}
+
+/// The part of [`crumb_ends`] the Home button takes (`px_1`): free for folders in a pane's bar that goes without it.
+fn home_room(rem: f32) -> f32 {
+    0.5 * rem + f32::from(icon::SM)
+}
+
+/// How many folders at the end of the path fit in `room` with all before them behind "…": the whole path if it fits, and the
+/// current folder at least.
+fn crumbs_at_the_end(widths: &[f32], more: f32, room: f32) -> usize {
+    let n = widths.len();
+    let shown = |k: usize| widths[n - k..].iter().sum::<f32>() + if k < n { more } else { 0. };
+    (1..=n).rev().find(|&k| shown(k) <= room).unwrap_or(n.min(1))
+}
+
+/// Whether the path is still wider than `room` with `hide` folders behind "…".
+fn crumbs_too_long(widths: &[f32], more: f32, hide: usize, room: f32) -> bool {
+    let hidden: f32 = widths.iter().skip(1).take(hide).sum();
+    widths.iter().sum::<f32>() - hidden + if hide > 0 { more } else { 0. } > room
 }
 
 pub(crate) fn drop_files(paths: &ExternalPaths, dest: PathBuf, cx: &mut App) {
@@ -15051,7 +15282,12 @@ impl Render for Workspace {
             tab_claimed: self.tab_lens_claimed,
             plus_claimed: self.plus_lens_claimed,
         };
-        let toolbar = self.render_toolbar((self.viewport_w - vtab_w).max(0.), &p, window, cx);
+        let own_address = self.panes_have_address(cx);
+        if std::mem::replace(&mut self.address_row_gone, own_address) && !own_address {
+            // (one pane is left, or the setting went off: the shared bar must say what this pane is searched for, not the other one)
+            cx.defer_in(window, |this, window, cx| this.show_query_of_tab(window, cx));
+        }
+        let toolbar = (!own_address).then(|| self.render_toolbar(None, true, (self.viewport_w - vtab_w).max(0.), &p, window, cx).into_any_element());
         let bookmarks_bar = self.render_bookmarks_bar(&p, window, cx);
         // the command bar acts on the tab's list: not in Settings, nor on Home's shelves…
         // (the Windows look keeps it on Home too by default, greyed out as Explorer's is: it went away and the page jumped up,
@@ -15061,9 +15297,19 @@ impl Render for Workspace {
             let s = cx.global::<crate::settings::Settings>();
             if s.windows_file_explorer_theme { s.commandbar_on_home_explorer_look } else { s.commandbar_on_home }
         };
-        let shows_files = matches!(self.active_tab().read(cx).location(), Location::Path(_) | Location::Search { .. } | Location::Library { .. } | Location::Tag(_) | Location::Shell { .. } | Location::RecycleBin);
-        let show_commandbar = shows_files || (on_home && matches!(self.active_tab().read(cx).location(), Location::Home));
-        let commandbar = (show_commandbar && show_toolbar).then(|| self.render_commandbar(&p, window, cx).into_any_element());
+        // (with the address rows under it the bars stay while either pane has a list, greyed out over the other one: they went and came
+        // with the pane in front, so the row moved under the pointer between a press and its release, and the click was lost)
+        let shown: Vec<Location> = match &self.tabs[self.active] {
+            t if own_address => [Some(&t.left), t.right.as_ref()].into_iter().flatten().map(|v| v.read(cx).location().clone()).collect(),
+            t => vec![t.view().read(cx).location().clone()],
+        };
+        let shows_files = shown.iter().any(lists_files);
+        let show_commandbar = shown.iter().any(|loc| has_commandbar(loc, on_home));
+        let bar_drawn = show_commandbar && show_toolbar;
+        let commandbar = bar_drawn.then(|| {
+            let bar = self.render_commandbar(&p, window, cx);
+            if own_address { self.with_window_buttons(bar, &p, windows_theme, cx) } else { bar }
+        });
         // (Settings › "The command bar over the list only" keeps it over the list in the Windows look too, clear of the sidebar)
         let over_list = cx.global::<crate::settings::Settings>().commandbar_over_list;
         let (top_commandbar, content_commandbar) = if windows_theme && !over_list { (commandbar, None) } else { (None, commandbar) };
@@ -15388,7 +15634,17 @@ impl Render for Workspace {
                 let slashes = cx.global::<crate::settings::Settings>().address_slashes;
                 let upper_counts = !side_by_side && show_statusbar && self.picker.is_none() && cx.global::<crate::settings::Settings>().dual_pane_status;
                 let durations = cx.global::<crate::settings::Settings>().statusbar_media_duration;
-                let pane = |view: Entity<FolderView>, is_right: bool, active: bool, cx: &mut Context<Self>| {
+                // Settings → `dual_pane_own_address`: a whole address row over each pane, in place of the strip. The window's own buttons
+                // are in the command bar; on a page without one, in the row at the top right.
+                let bar_above = content_commandbar.is_some() || filter_strip.is_some();
+                let mut addresses = [None, None];
+                if own_address {
+                    for right in [false, true] {
+                        addresses[usize::from(right)] = Some(self.render_pane_address(right, !bar_drawn && right == side_by_side, &p, window, cx));
+                    }
+                }
+                let [left_address, right_address] = addresses;
+                let pane = |view: Entity<FolderView>, is_right: bool, active: bool, address: Option<AnyElement>, cx: &mut Context<Self>| {
                     // the pane's own folder above it (Discussion 732): the address bar shows only the active pane's
                     // Each folder of the path is a step to click, as in the address bar (issue 1619): a folder above the one shown is
                     // gone up to as Up goes (`go_up_to`, keeping one's place in it). A place without a path is its name alone.
@@ -15399,7 +15655,7 @@ impl Render for Workspace {
                     // pane), as the first segment of the address bar does
                     let drive_menu = cx.global::<crate::settings::Settings>().drive_menu_on_path_click;
                     let drive_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>> = Default::default();
-                    let path_strip = (show_paths || pane_buttons).then(|| {
+                    let path_strip = (!own_address && (show_paths || pane_buttons)).then(|| {
                         let v = view.read(cx);
                         let (can_back, can_up) = (v.history.can_back(), v.location().parent().is_some());
                         let steps: Vec<(String, PathBuf)> = match v.location().path().filter(|_| show_paths) {
@@ -15510,6 +15766,7 @@ impl Render for Workspace {
                                     )
                             }))
                     });
+                    let path_strip = address.or(path_strip.map(IntoElement::into_any_element));
                     // (panes one above the other: the upper one's counts at its foot, the status bar has the lower one's)
                     let foot = (upper_counts && !is_right && has_counts(view.read(cx).location())).then(|| {
                         h_flex()
@@ -15546,11 +15803,14 @@ impl Render for Workspace {
                         .when(in_column, |d| d.flex().flex_col().children(path_strip).child(div().flex_1().min_h_0().child(view.clone())).children(foot))
                         .when(!in_column, |d| d.child(view.clone()))
                         .when(active, |d| {
-                            d.child(div().absolute().top_0().left_0().right_0().h(px(2.)).bg(p.accent))
+                            // (over an address row the line lies on the divider above the pane: in the row it took 2 px of the gap over the
+                            // address box, and the box looked off its middle in the pane in front)
+                            let lift = if own_address && (bar_above || is_right && !side_by_side) { 2. } else { 0. };
+                            d.child(div().absolute().top(px(-lift)).left_0().right_0().h(px(2.)).bg(p.accent))
                         })
                 };
-                let left = pane(tab_state.left.clone(), false, !tab_state.right_active, cx);
-                let right = pane(right.clone(), true, tab_state.right_active, cx);
+                let left = pane(tab_state.left.clone(), false, !tab_state.right_active, left_address, cx);
+                let right = pane(right.clone(), true, tab_state.right_active, right_address, cx);
                 // The divider is dragged (issue 284). Its handle is a strip 7 px across laid over the line, the last child so that it is
                 // above both panes; the press is the handle's alone (it must not start a selection box in the pane under it).
                 let handle = div()
@@ -16284,7 +16544,7 @@ impl Render for Workspace {
                     .min_w_0()
                     .min_h_0()
                     .child(titlebar)
-                    .child(toolbar)
+                    .children(toolbar)
                     .children(bookmarks_bar)
                     .children(top_commandbar)
                     .child(content_area)

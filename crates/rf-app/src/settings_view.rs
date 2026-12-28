@@ -3614,18 +3614,39 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     }
     v.push(card(
         p,
+        L::Columns2,
+        t!("Çift bölmede adres çubuğu"),
+        Some(t!("Adres ve arama kutusu: iki bölme için tek bir ortak çubuk ya da her bölmenin üstünde düğmeleri ve aramasıyla kendi çubuğu. Ctrl+L ve Ctrl+F her zaman bulunduğunuz bölme içindir.")),
+        dropdown(
+            "dual-address",
+            p,
+            s.dual_pane_own_address,
+            vec![(false, t!("İki bölme için ortak").into()), (true, t!("Her bölmenin kendi çubuğu").into())],
+            |s, v| s.dual_pane_own_address = v,
+        ),
+    ));
+    // The own address bar of each pane stands where these two draw their line: with it on they do nothing, and say so.
+    let own_bar = |row: AnyElement| {
+        if s.dual_pane_own_address {
+            inert_with_line(p, 50., t!("Her bölmenin kendi adres çubuğu varken kullanılmaz."), row)
+        } else {
+            row
+        }
+    };
+    v.push(own_bar(card(
+        p,
         L::FolderOpen,
         t!("Çift bölmede her bölmenin yolu"),
         Some(t!("Her bölmenin üstünde kendi klasörünün yolu durur; adres çubuğu yalnızca etkin bölmeninkini gösterir")),
         sw("dual-paths", p, s.dual_pane_paths, |s, v| s.dual_pane_paths = v),
-    ));
-    v.push(card(
+    )));
+    v.push(own_bar(card(
         p,
         L::ArrowLeft,
         t!("Çift bölmede her bölmenin Geri ve Yukarı düğmeleri"),
         Some(t!("Her bölmenin üstündeki şeritte yalnızca o bölmeyi yöneten küçük Geri ve Yukarı düğmeleri durur; bölme yolları kapalı olsa da şerit görünür.")),
         sw("pane-nav-buttons", p, s.pane_nav_buttons, |s, v| s.pane_nav_buttons = v),
-    ));
+    )));
     v.push(card(
         p,
         L::Columns2,
