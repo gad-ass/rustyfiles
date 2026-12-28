@@ -2732,6 +2732,88 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// Sets the created date of a file or a folder, a read-only one too.
+    fn set_created(p: &Path, at: SystemTime) {
+        use std::os::windows::fs::{FileTimesExt, OpenOptionsExt};
+        let f = std::fs::OpenOptions::new().access_mode(0x100).custom_flags(0x0200_0000).open(p).unwrap();
+        f.set_times(std::fs::FileTimes::new().set_created(at)).unwrap();
+    }
+
+    fn created(p: &Path) -> SystemTime {
+        std::fs::metadata(p).unwrap().created().unwrap()
+    }
+
+    /// To another drive a move copies and deletes. The copies got the date of the move as their created date, and the real one was
+    /// gone with the originals. Explorer keeps it.
+    #[test]
+    fn a_move_to_another_drive_keeps_the_created_dates() {
+        let base = base("move-created");
+        let (from, to) = (base.join("from"), base.join("to"));
+        for d in ["Photos/2014", "Photos/empty", "Photos/locked"] {
+            std::fs::create_dir_all(from.join(d)).unwrap();
+        }
+        std::fs::create_dir_all(&to).unwrap();
+        for f in ["lone.txt", "Photos/a.jpg", "Photos/2014/b.jpg", "Photos/2014/read-only.jpg", "Photos/2014/nothing.txt"] {
+            std::fs::write(from.join(f), if f.ends_with("nothing.txt") { "" } else { f }).unwrap();
+        }
+        // (one that is held while it is copied, see `HOLD_MIN`)
+        std::fs::write(from.join("Photos/film.mp4"), vec![7u8; 3 << 20]).unwrap();
+        let items = [
+            "lone.txt", "Photos/a.jpg", "Photos/film.mp4", "Photos/2014/b.jpg", "Photos/2014/read-only.jpg", "Photos/2014/nothing.txt", "Photos/2014",
+            "Photos/empty", "Photos/locked", "Photos",
+        ];
+        for p in ["Photos/2014/read-only.jpg", "Photos/locked"] {
+            let mut rights = std::fs::metadata(from.join(p)).unwrap().permissions();
+            rights.set_readonly(true);
+            std::fs::set_permissions(from.join(p), rights).unwrap();
+        }
+        // (a date of its own for each: 2014, a day apart)
+        let day = |i: usize| SystemTime::UNIX_EPOCH + Duration::from_secs(1_400_000_000 + i as u64 * 86_400);
+        for (i, p) in items.iter().enumerate() {
+            set_created(&from.join(p), day(i));
+        }
+        let go = |kind, from: &Path, to: &Path| {
+            // the cross-volume path, exercised on one volume
+            let (t, sources) = (Arc::new(tracker()), [from.join("Photos"), from.join("lone.txt")]);
+            let (out, jr) = execute(kind, &sources, to, &t, 4, false);
+            assert!(finish(kind, &sources, to, &t, out).unwrap());
+            if let Some(j) = jr {
+                j.close();
+            }
+        };
+        let wrong = |root: &Path| items.iter().enumerate().filter(|(i, p)| created(&root.join(p)) != day(*i)).map(|x| *x.1).collect::<Vec<_>>();
+        // a copy is a new file, as in Explorer
+        let copy = base.join("copy");
+        std::fs::create_dir(&copy).unwrap();
+        go(Transfer::Copy, &from, &copy);
+        assert_eq!(wrong(&copy), items);
+        go(Transfer::Move, &from, &to);
+        assert!(!from.join("Photos").exists() && !from.join("lone.txt").exists());
+        assert_eq!(wrong(&to), [""; 0], "these lost their created date");
+        assert!(std::fs::metadata(to.join("Photos/2014/read-only.jpg")).unwrap().permissions().readonly());
+        // and back, as Undo does it
+        go(Transfer::Move, &to, &from);
+        assert_eq!(wrong(&from), [""; 0], "these lost it on the way back");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The same for a move that was cut off and carried on later: for the file copied before the cut too.
+    #[test]
+    fn a_resumed_move_keeps_the_created_dates() {
+        let base = base("resume-created");
+        let (src, to, journal) = cut_job(&base, Transfer::Move);
+        let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_400_000_000);
+        let names = ["1.jpg", "2.jpg", "3.jpg", ""];
+        for n in names {
+            set_created(&src.join(n), old);
+        }
+        assert!(resume(&journal, Arc::new(tracker())).unwrap());
+        assert!(!src.exists());
+        let wrong: Vec<&str> = names.into_iter().filter(|n| created(&to.join(n)) != old).collect();
+        assert_eq!(wrong, [""; 0], "these lost their created date");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// A copy of `Studio Inc.` had the content of `Studio Inc`, and a move to another drive took `Studio Inc` away.
     #[test]
     fn a_name_with_a_dot_or_a_space_at_its_end_is_copied_and_moved_and_not_the_one_beside_it() {
