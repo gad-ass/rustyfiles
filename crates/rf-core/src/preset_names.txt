@@ -60,6 +60,7 @@ cursor_blur_length
 cursor_blur_opacity
 cursor_blur_speed
 cursor_shake
+cursor_shake_size
 date_format
 decimal_sizes
 default_grid_size

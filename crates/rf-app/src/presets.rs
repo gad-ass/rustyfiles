@@ -108,6 +108,7 @@ const RANGES: &[(f64, f64, &[&str])] = &[
             "selection_accent",
         ],
     ),
+    (35.0, 80.0, &["cursor_shake_size"]),
     (0.0, 125.0, &["sidebar_text_percent"]),
     (75.0, 125.0, &["text_percent"]),
     (0.0, 200.0, &["dock_animation_speed", "dock_other_size", "dock_preview_size", "dock_side_size", "dock_start_size", "folder_animation_speed"]),

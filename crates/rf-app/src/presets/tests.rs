@@ -210,6 +210,22 @@ fn absurd_numbers_do_not_reach_the_settings() {
 }
 
 #[test]
+fn the_shaken_pointer_grows_only_as_far_as_the_page_offers() {
+    let (d, a) = device("shake");
+    let (plain, look) = (Settings::default(), LookSettings::default());
+    let file = d.join("shake.rfpreset");
+    for (x, taken) in [(0, false), (34, false), (35, true), (50, true), (80, true), (81, false), (255, false)] {
+        by_hand(&file, stranger(json!({ "keys": { "cursor_shake_size": x } })), &[]);
+        let r = seen(&file, &plain, &look, &a);
+        assert_eq!(why(&r, "cursor_shake_size"), (!taken).then_some(Why::BadValue), "{x}");
+        let (mut s, mut l) = (plain.clone(), look.clone());
+        put(&prepare(&r, &all(false), &a).unwrap(), &mut s, &mut l).unwrap();
+        assert_eq!(s.cursor_shake_size, if taken { x } else { plain.cursor_shake_size }, "{x}");
+    }
+    fs::remove_dir_all(d).unwrap();
+}
+
+#[test]
 fn what_protects_less_is_named_and_taken_only_on_purpose() {
     let (d, a) = device("guards");
     let look = LookSettings::default();
