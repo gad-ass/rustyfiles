@@ -886,6 +886,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     // (Settings' own memory, design 1.14 since M26: the last changes the Overview offers to undo, and the page it opens on)
     p("settings_recent", None, Bookkeeping),
     p("settings_page", None, Bookkeeping),
+    p("preset_active", None, Bookkeeping),
     ]
 };
 
