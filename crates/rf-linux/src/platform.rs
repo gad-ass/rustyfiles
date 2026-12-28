@@ -1450,6 +1450,7 @@ pub mod fastcopy {
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct SourceAway {
         pub at: PathBuf,
+        pub other: bool,
     }
     impl std::fmt::Display for SourceAway {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
