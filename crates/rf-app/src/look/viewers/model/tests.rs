@@ -587,6 +587,34 @@ fn model_glb_picture_inside_the_file() {
 }
 
 #[test]
+fn model_gltf_skin_stands_where_its_joints_are() {
+    // a triangle whose tip hangs half on a joint that has gone up by 2 since it was bound
+    let mut bin: Vec<u8> = Vec::new();
+    for n in [0f32,0.,0., 1.,0.,0., 0.,1.,0.] { bin.extend(n.to_le_bytes()); }
+    bin.extend([0u8,0,0,0, 0,0,0,0, 0,1,0,0]);
+    for n in [1f32,0.,0.,0., 1.,0.,0.,0., 0.5,0.5,0.,0.] { bin.extend(n.to_le_bytes()); }
+    for up in [0f32,-1.] { for n in [1.,0.,0.,0., 0.,1.,0.,0., 0.,0.,1.,0., 0.,up,0.,1.] { bin.extend(n.to_le_bytes()); } }
+    let glb = |skin: &str, scale: &str| {
+        let mut json = format!(r#"{{"buffers":[{{"byteLength":{}}}],"bufferViews":[{{"buffer":0,"byteLength":36}},{{"buffer":0,"byteOffset":36,"byteLength":12}},{{"buffer":0,"byteOffset":48,"byteLength":48}},{{"buffer":0,"byteOffset":96,"byteLength":128}}],
+            "accessors":[{{"bufferView":0,"componentType":5126,"type":"VEC3","count":3}},{{"bufferView":1,"componentType":5121,"type":"VEC4","count":3}},{{"bufferView":2,"componentType":5126,"type":"VEC4","count":3}},{{"bufferView":3,"componentType":5126,"type":"MAT4","count":2}}],
+            "nodes":[{{"mesh":0,"scale":{scale}{skin}}},{{}},{{"translation":[0,3,0]}}],"scenes":[{{"nodes":[0,1,2]}}],"skins":[{{"joints":[1,2],"inverseBindMatrices":3}},{{"joints":[1,9]}}],
+            "meshes":[{{"primitives":[{{"attributes":{{"POSITION":0,"JOINTS_0":1,"WEIGHTS_0":2}}}}]}}]}}"#,bin.len()).into_bytes();
+        while json.len()%4 != 0 { json.push(b' '); }
+        let mut glb = b"glTF".to_vec();
+        for n in [2, (28+json.len()+bin.len()) as u32, json.len() as u32, 0x4e4f534a] { glb.extend(n.to_le_bytes()); }
+        glb.extend(json);
+        glb.extend((bin.len() as u32).to_le_bytes());
+        glb.extend(b"BIN\0");
+        glb.extend(&bin);
+        box_of(&read(Path::new("test.glb"),"glb",&glb).unwrap())
+    };
+    // where its own node stands does not count
+    assert!(close(glb(r#","skin":0"#,"[5,1,1]"), glb("","[1,2,1]")));
+    // a joint that is not there: the mesh stays where its node is
+    assert!(close(glb(r#","skin":1"#,"[5,1,1]"), glb("","[5,1,1]")));
+}
+
+#[test]
 fn model_gltf_pictures_come_from_folders_inside_its_own_only() {
     let files = Files::new("gltf");
     for folder in ["model/data","model/skins/old","model/skins/new"] { std::fs::create_dir_all(files.0.join(folder)).unwrap(); }
