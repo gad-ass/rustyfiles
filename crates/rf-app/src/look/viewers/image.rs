@@ -263,6 +263,8 @@ pub struct ImageView {
     frames: Vec<Arc<RenderImage>>,
     frame: usize,
     has_alpha: bool,
+    /// Those of the first of `frames`.
+    file_alpha: FileAlpha,
     exif: Vec<(String, String)>,
     state: State,
     /// None = sığdır.
@@ -331,9 +333,13 @@ fn pixels_of(img: &RenderImage) -> Option<Bgra> {
 }
 
 /// One channel of a picture (see `channels`).
-pub(crate) fn one_channel(img: &RenderImage, channel: usize, inverted: bool) -> Option<Arc<RenderImage>> {
-    render_image_owned(channels::channel_of(pixels_of(img)?, channel, inverted))
+pub(crate) fn one_channel(img: &RenderImage, file_alpha: Option<&[u8]>, channel: usize, inverted: bool) -> Option<Arc<RenderImage>> {
+    render_image_owned(channels::channel_of(pixels_of(img)?, file_alpha, channel, inverted))
 }
+
+/// The alphas an EXR file has, a byte a pixel, where they are not those of the picture (see `Picture::file_alpha` in rf-win). They are
+/// turned with it.
+pub(crate) type FileAlpha = Option<Arc<Vec<u8>>>;
 
 /// The decoded image as the view keeps it, made off the UI thread.
 struct Ready {
@@ -344,6 +350,7 @@ struct Ready {
     has_alpha: bool,
     delays: Vec<u32>,
     frames: Vec<Arc<RenderImage>>,
+    file_alpha: FileAlpha,
     /// The turn its size and frames already have (see `ImageView::turned`).
     turned: u8,
 }
@@ -352,6 +359,7 @@ impl Ready {
     fn turn(mut self, quarters: u8) -> Self {
         if quarters % 4 != 0 {
             (self.width, self.height) = turned_size((self.width, self.height), quarters);
+            self.file_alpha = turn_alpha(self.file_alpha, self.frames.first(), quarters);
             self.frames = self.frames.iter().filter_map(|f| render_image_owned(turn_pixels(pixels_of(f)?, quarters))).collect();
             self.turned = (self.turned + quarters) % 4;
         }
@@ -361,7 +369,8 @@ impl Ready {
 
 fn ready_frame(p: rf_win::look::frame::Picture) -> Ready {
     let frames = render_image_owned(p.pixels).into_iter().collect();
-    Ready { source: DecodedSource::Image, width: p.width, height: p.height, exif: p.exif, has_alpha: p.see_through, delays: vec![0], frames, turned: 0 }
+    let file_alpha = p.file_alpha.map(Arc::new);
+    Ready { source: DecodedSource::Image, width: p.width, height: p.height, exif: p.exif, has_alpha: p.see_through, delays: vec![0], frames, file_alpha, turned: 0 }
 }
 
 /// A player's picture's own size, turned the way it is drawn.
@@ -374,7 +383,7 @@ fn ready(d: rf_win::look::decode::Decoded) -> Ready {
     let has_alpha = d.frames.iter().any(|(b, _)| b.data.chunks_exact(4).any(|p| p[3] < 255));
     let delays = d.frames.iter().map(|(_, ms)| *ms).collect();
     let frames = d.frames.into_iter().filter_map(|(b, _)| render_image_owned(b)).collect();
-    Ready { source: d.source, width: d.width, height: d.height, exif: d.exif, has_alpha, delays, frames, turned: 0 }
+    Ready { source: d.source, width: d.width, height: d.height, exif: d.exif, has_alpha, delays, frames, file_alpha: d.file_alpha.map(Arc::new), turned: 0 }
 }
 
 pub(crate) fn invert_pixels(data: &mut [u8]) {
@@ -387,17 +396,30 @@ pub(crate) fn invert_pixels(data: &mut [u8]) {
 
 /// The picture turned clockwise by this many quarter turns.
 pub(crate) fn turn_pixels(b: Bgra, quarters: u8) -> Bgra {
+    // (the turn moves whole pixels, so the order of their colours does not matter)
+    let (width, height) = turned_size((b.width, b.height), quarters);
+    let data = turned::<image::Rgba<u8>>((b.width, b.height), b.data, quarters);
+    data.map_or(Bgra { width: 0, height: 0, data: Vec::new() }, |data| Bgra { width, height, data })
+}
+
+/// The alphas of a file, turned with the picture `of` (as it is before the turn).
+fn turn_alpha(alpha: FileAlpha, of: Option<&Arc<RenderImage>>, quarters: u8) -> FileAlpha {
+    if quarters.is_multiple_of(4) {
+        return alpha;
+    }
+    let size = of?.size(0);
+    turned::<image::Luma<u8>>((size.width.0 as u32, size.height.0 as u32), alpha?.to_vec(), quarters).map(Arc::new)
+}
+
+pub(crate) fn turned<P: image::Pixel<Subpixel = u8> + 'static>((w, h): (u32, u32), data: Vec<u8>, quarters: u8) -> Option<Vec<u8>> {
     use image::imageops::{rotate90, rotate180, rotate270};
     let turn = match quarters % 4 {
         1 => rotate90,
         2 => rotate180,
         3 => rotate270,
-        _ => return b,
+        _ => return Some(data),
     };
-    // (the turn moves whole pixels, so the order of their colours does not matter)
-    let Some(img) = image::RgbaImage::from_raw(b.width, b.height, b.data) else { return Bgra { width: 0, height: 0, data: Vec::new() } };
-    let img = turn(&img);
-    Bgra { width: img.width(), height: img.height(), data: img.into_raw() }
+    Some(turn(&image::ImageBuffer::<P, _>::from_raw(w, h, data)?).into_raw())
 }
 
 /// A size after this many quarter turns.
@@ -478,6 +500,7 @@ impl ImageView {
             frames: Vec::new(),
             frame: 0,
             has_alpha: false,
+            file_alpha: None,
             exif: Vec::new(),
             state: State::Loading,
             zoom: None,
@@ -793,6 +816,7 @@ impl ImageView {
                 self.shown_turned = d.turned;
                 self.exif = d.exif;
                 self.has_alpha = d.has_alpha;
+                self.file_alpha = d.file_alpha;
                 self.delays = d.delays;
                 for img in std::mem::replace(&mut self.frames, d.frames) {
                     cx.drop_image(img, None);
@@ -970,7 +994,7 @@ impl ImageView {
         if (!invert && quarters == 0) || self.frames.is_empty() {
             return;
         }
-        let frames = self.frames.clone();
+        let (frames, file_alpha) = (self.frames.clone(), self.file_alpha.clone());
         let generation = self.redraw_generation;
         let inverted = self.inverted;
         let channel = self.channel_on().map(|(channel, _)| channel);
@@ -983,15 +1007,17 @@ impl ImageView {
                 render_image_owned(b)
             }).collect::<Option<Vec<_>>>()?;
             // (the channel on the screen comes with it: one turned later would be drawn in the turned shape first)
-            let grey = channel.zip(redrawn.first()).and_then(|(c, f)| render_image_owned(channels::channel_of(pixels_of(f)?, c, inverted)));
-            Some((redrawn, grey))
+            let file_alpha = turn_alpha(file_alpha, frames.first(), quarters);
+            let grey = channel.zip(redrawn.first()).and_then(|(c, f)| one_channel(f, file_alpha.as_ref().map(|a| &a[..]), c, inverted));
+            Some((redrawn, file_alpha, grey))
         });
         self.redraw_task = Some(cx.spawn(async move |this, cx| {
             let redrawn = work.await;
             let _ = this.update(cx, |v, cx| {
                 if v.active.get() && v.redraw_generation == generation {
                     v.redraw_task = None;
-                    if let Some((redrawn, grey)) = redrawn {
+                    if let Some((redrawn, file_alpha, grey)) = redrawn {
+                        v.file_alpha = file_alpha;
                         for img in std::mem::replace(&mut v.frames, redrawn) {
                             cx.drop_image(img, None);
                         }
@@ -1016,9 +1042,11 @@ impl ImageView {
         }
         let f = self.frames.get(self.frame.min(self.frames.len().saturating_sub(1)))?;
         // (a turn or an inversion that is still being drawn is in the copy already)
-        let mut b = turn_pixels(pixels_of(f)?, turns_left(self.shown_turned, self.turned));
+        let quarters = turns_left(self.shown_turned, self.turned);
+        let mut b = turn_pixels(pixels_of(f)?, quarters);
         if let Some((channel, _)) = self.channel_on() {
-            b = channels::channel_of(b, channel, self.frames_inverted);
+            let file_alpha = turn_alpha(self.file_alpha.clone(), Some(f), quarters);
+            b = channels::channel_of(b, file_alpha.as_ref().map(|a| &a[..]), channel, self.frames_inverted);
         }
         encode_png(b, self.inverted != self.frames_inverted)
     }
@@ -1280,6 +1308,23 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_turned_later_takes_the_alpha_of_its_file_along() {
+        let decoded = || rf_win::look::decode::Decoded {
+            source: super::DecodedSource::Image,
+            frames: vec![(Bgra { width: 3, height: 2, data: (1..=6u8).flat_map(|n| [n; 4]).collect() }, 0)],
+            orientation: 1,
+            exif: Vec::new(),
+            width: 3,
+            height: 2,
+            file_alpha: Some((1..=6).collect()),
+        };
+        for quarters in 0..4 {
+            let image = super::ready(decoded()).turn(quarters);
+            assert_eq!(*image.file_alpha.unwrap(), turned(quarters).2, "turned {quarters}");
+        }
+    }
+
+    #[test]
     fn two_turns_stand_the_picture_on_its_head() {
         assert_eq!(turned(2), (3, 2, vec![6, 5, 4, 3, 2, 1]));
     }
@@ -1318,6 +1363,7 @@ mod tests {
                 exif: Vec::new(),
                 width: 1,
                 height: 1,
+                file_alpha: None,
             });
             assert_eq!(image.has_alpha, alpha < 255);
             assert_eq!(image.delays, [30, 70]);

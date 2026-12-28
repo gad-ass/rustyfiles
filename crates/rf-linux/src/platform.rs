@@ -4566,6 +4566,8 @@ pub mod look {
             pub exif: Vec<(String, String)>,
             pub width: u32,
             pub height: u32,
+            /// (only OpenEXR files have one, and they are not read here)
+            pub file_alpha: Option<Vec<u8>>,
         }
 
         pub fn is_raw(_ext: &str) -> bool { false }
@@ -4587,20 +4589,20 @@ pub mod look {
             if let Some(img) = crate::design::preview(path) {
                 let (width, height) = img.dimensions();
                 let frame = crate::thumbnails::to_bgra(&crate::thumbnails::fit(img, max_side.max(16)));
-                return Ok(Decoded { source: DecodedSource::Image, frames: vec![(frame, 0)], orientation: 1, exif: Vec::new(), width, height });
+                return Ok(Decoded { source: DecodedSource::Image, frames: vec![(frame, 0)], orientation: 1, exif: Vec::new(), width, height, file_alpha: None });
             }
             if crate::thumbnails::decodable(path) {
                 let img = crate::thumbnails::open_oriented(path)?;
                 let (width, height) = img.dimensions();
                 let frame = crate::thumbnails::to_bgra(&crate::thumbnails::fit(img, max_side.max(16)));
-                return Ok(Decoded { source: DecodedSource::Image, frames: vec![(frame, 0)], orientation: 1, exif: Vec::new(), width, height });
+                return Ok(Decoded { source: DecodedSource::Image, frames: vec![(frame, 0)], orientation: 1, exif: Vec::new(), width, height, file_alpha: None });
             }
             // A type our decoders do not read still gets its largest thumbnail here rather than the small one
             // DirectLook shows first: a camera RAW preview or a system thumbnailer picture at up to 1024 px.
             let t = crate::thumbnails::thumbnail(path, max_side.min(1024))
                 .ok_or_else(|| anyhow::anyhow!("no picture could be made for {}", path.display()))?;
             let (width, height) = (t.width, t.height);
-            Ok(Decoded { source: DecodedSource::ShellThumbnail, frames: vec![(t, 0)], orientation: 1, exif: Vec::new(), width, height })
+            Ok(Decoded { source: DecodedSource::ShellThumbnail, frames: vec![(t, 0)], orientation: 1, exif: Vec::new(), width, height, file_alpha: None })
         }
 
         /// One picture of a format already known, for a frame of a sequence (`look::frame`).
@@ -4616,7 +4618,7 @@ pub mod look {
             let img = img.into_rgba8();
             let (width, height) = img.dimensions();
             let frame = crate::thumbnails::to_bgra(&crate::thumbnails::fit(img, max_side));
-            Ok(Decoded { source: DecodedSource::Image, frames: vec![(frame, 0)], orientation: 1, exif: Vec::new(), width, height })
+            Ok(Decoded { source: DecodedSource::Image, frames: vec![(frame, 0)], orientation: 1, exif: Vec::new(), width, height, file_alpha: None })
         }
 
         pub(crate) fn too_large(bytes: u64) -> bool {

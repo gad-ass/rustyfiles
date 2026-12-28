@@ -165,7 +165,7 @@ impl Source for Pretend {
         Some(what.and_then(|grey| {
             let side = self.0.side;
             let pixels = Bgra { width: side, height: side, data: vec![grey; (side * side * 4) as usize] };
-            shot(Picture { pixels, width: side, height: side, see_through: false, exif: vec![] }, shape).ok_or(Fault::Damaged)
+            shot(Picture { pixels, file_alpha: None, width: side, height: side, see_through: false, exif: vec![] }, shape).ok_or(Fault::Damaged)
         }))
     }
 

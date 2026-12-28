@@ -20,7 +20,7 @@ use exr::meta::header::Header;
 use exr::meta::{BlockDescription, MetaData};
 use exr::prelude::{SampleType, f16};
 
-use super::decode::{Decoded, DecodedSource, cover, fit, linear_to_srgb};
+use super::decode::{Decoded, DecodedSource, alpha_byte, cover, fit, linear_to_srgb};
 use crate::thumbs::Bgra;
 
 /// What one reading may hold: the unpacked strips, and apart from them the picture. The same number the `image` crate stops at.
@@ -148,8 +148,8 @@ fn read_input<'a>(file: Input<'a>, ask: &Request<'a>) -> anyhow::Result<(Decoded
         fill(&meta, layer.part, &mut file, &mut pictures, ask.threads)?;
         let [picture] = pictures;
         let (width, height) = shown_size(part)?;
-        let (frame, range) = picture.finish(ask.range);
-        Ok((Decoded { source: DecodedSource::Image, frames: vec![(frame, 0)], orientation: 1, exif: Vec::new(), width, height }, range))
+        let (frame, file_alpha, range) = picture.finish(ask.range);
+        Ok((Decoded { source: DecodedSource::Image, frames: vec![(frame, 0)], orientation: 1, exif: Vec::new(), width, height, file_alpha }, range))
     };
     or_cancelled(ask.cancel, read())
 }
@@ -250,7 +250,7 @@ fn fill(meta: &MetaData, part: usize, file: &mut BufReader<Source>, pictures: &m
     // (a worker holds its strip packed, unpacked and as numbers)
     let workers = threads.min(LIMIT / (block * 3)).min(strips.len()).max(1);
     let cancel = file.get_ref().cancel;
-    let (plans, pixels): (Vec<&Plan>, Vec<&mut Pixels>) = pictures.iter_mut().map(|p| (&p.plan, &mut p.pixels)).unzip();
+    let (plans, pixels): (Vec<&Plan>, Vec<_>) = pictures.iter_mut().map(|p| (&p.plan, (&mut p.pixels, &mut p.file_alpha))).unzip();
     let source = Mutex::new((file, strips.iter().enumerate()));
     let stop = AtomicBool::new(false);
     // The strips are put in one after another, as they lie in the file: a pixel made of several strips is a sum of floats, and in another
@@ -277,9 +277,9 @@ fn fill(meta: &MetaData, part: usize, file: &mut BufReader<Source>, pictures: &m
                 // (nobody wakes it when the reading is given up, so it looks by itself)
                 filled = turn.wait_timeout(filled, Duration::from_millis(20)).unwrap_or_else(PoisonError::into_inner).0;
             }
-            for ((plan, piece), pixels) in plans.iter().zip(&pieces).zip(&mut filled.1) {
+            for ((plan, piece), (pixels, file_alpha)) in plans.iter().zip(&pieces).zip(&mut filled.1) {
                 if let Some(piece) = piece {
-                    plan.put(piece, pixels);
+                    plan.put(piece, pixels, file_alpha);
                 }
             }
             filled.0 += 1;
@@ -519,9 +519,34 @@ enum Pixels {
     Sums(Vec<f32>),
 }
 
+impl Pixels {
+    /// The alphas alone, of pixels with four values.
+    fn alphas(&self) -> Pixels {
+        match self {
+            Pixels::Bytes(b) => Pixels::Bytes(b.as_chunks::<4>().0.iter().map(|p| p[3]).collect()),
+            Pixels::Sums(s) => Pixels::Sums(s.as_chunks::<4>().0.iter().map(|p| p[3]).collect()),
+        }
+    }
+
+    /// Puts a piece in its place, `n` values a pixel: bytes take the place of what was there, sums are added to it.
+    fn take(&mut self, from: &Pixels, piece: &Piece, width: usize, n: usize) {
+        match (from, self) {
+            (Pixels::Bytes(from), Pixels::Bytes(to)) => rows(from, to, piece, width, n).for_each(|(from, to)| to.copy_from_slice(from)),
+            (Pixels::Sums(from), Pixels::Sums(to)) => {
+                for (from, to) in rows(from, to, piece, width, n) {
+                    to.iter_mut().zip(from).for_each(|(to, from)| *to += from);
+                }
+            }
+            _ => unreachable!("a piece is made the way its picture is"),
+        }
+    }
+}
+
 struct Picture {
     plan: Plan,
     pixels: Pixels,
+    /// The alphas of the file, one value a pixel, from the first piece on that has one which is not the alpha that is shown.
+    file_alpha: Option<Pixels>,
 }
 
 /// A strip's share of the picture.
@@ -529,6 +554,7 @@ struct Piece {
     at: (usize, usize),
     size: (usize, usize),
     pixels: Pixels,
+    file_alpha: Option<Pixels>,
 }
 
 impl Picture {
@@ -563,23 +589,34 @@ impl Picture {
         // (without an alpha the picture is opaque where the file has no pixels too, as the `image` crate leaves it)
         let empty = [0, 0, 0, if plan.has_alpha() { 0 } else { 255 }];
         let pixels = if kept == 0 { Pixels::Bytes(empty.repeat(count)) } else { Pixels::Sums(vec![0.; count * kept]) };
-        Ok(Picture { plan, pixels })
+        Ok(Picture { plan, pixels, file_alpha: None })
     }
 
-    fn finish(self, range: Option<(f32, f32)>) -> (Bgra, Option<(f32, f32)>) {
+    /// The picture, the alphas of the file where they are others than its own, and the numbers shown as black and as white.
+    fn finish(self, range: Option<(f32, f32)>) -> (Bgra, Option<Vec<u8>>, Option<(f32, f32)>) {
         let Plan { kind, size, out, step, kept, .. } = self.plan;
+        let mean = |sums: &mut [f32], n: usize| {
+            if out != size {
+                let (columns, rows) = (samples_per_pixel(size.0, out.0, step.0), samples_per_pixel(size.1, out.1, step.1));
+                for (row, high) in sums.chunks_exact_mut(out.0 * n).zip(rows) {
+                    for (pixel, wide) in row.chunks_exact_mut(n).zip(&columns) {
+                        pixel.iter_mut().for_each(|v| *v /= wide * high);
+                    }
+                }
+            }
+        };
+        let file_alpha = self.file_alpha.map(|alphas| match alphas {
+            Pixels::Bytes(bytes) => bytes,
+            Pixels::Sums(mut sums) => {
+                mean(&mut sums, 1);
+                sums.into_iter().map(alpha_byte).collect()
+            }
+        });
         let mut used = None;
         let data = match self.pixels {
             Pixels::Bytes(bytes) => bytes,
             Pixels::Sums(mut sums) => {
-                if out != size {
-                    let (columns, rows) = (samples_per_pixel(size.0, out.0, step.0), samples_per_pixel(size.1, out.1, step.1));
-                    for (row, high) in sums.chunks_exact_mut(out.0 * kept).zip(rows) {
-                        for (pixel, wide) in row.chunks_exact_mut(kept).zip(&columns) {
-                            pixel.iter_mut().for_each(|v| *v /= wide * high);
-                        }
-                    }
-                }
+                mean(&mut sums, kept);
                 match kind {
                     Kind::Colour | Kind::Crypto => {
                         if !self.plan.has_alpha() {
@@ -595,7 +632,7 @@ impl Picture {
                 }
             }
         };
-        (Bgra { width: out.0 as u32, height: out.1 as u32, data }, used)
+        (Bgra { width: out.0 as u32, height: out.1 as u32, data }, file_alpha, used)
     }
 }
 
@@ -624,6 +661,7 @@ impl Plan {
         let n = if self.kept == 0 { 4 } else { self.kept };
         let averaged = self.out != self.size;
         let mut sums = vec![0f32; size.0 * size.1 * n];
+        let mut alphas: Option<Vec<f32>> = None;
         let mut lines = vec![vec![0f32; across.len()]; self.picks.len()];
         for row in rows.step_by(self.step.1) {
             let line = row * wide * self.bytes_per_pixel;
@@ -632,22 +670,32 @@ impl Plan {
                 samples(*sample, &strip.data[start + columns.start * bytes..start + columns.end * bytes], self.step.0, into);
             }
             let to = down(row) - oy;
-            let sums = &mut sums[to * size.0 * n..][..size.0 * n];
             for (x, place) in across.iter().map(|x| x - ox).enumerate() {
                 let mut v = self.pixel(&lines, x);
+                if self.has_alpha() {
+                    let alpha = v[3].clamp(0., 1.);
+                    if alphas.is_none() && alpha_byte(alpha) != alpha_byte(cover(v)) {
+                        // (up to here the file's were the ones that are shown)
+                        alphas = Some(sums.as_chunks::<4>().0.iter().map(|p| p[3]).collect());
+                    }
+                    if let Some(alphas) = &mut alphas {
+                        alphas[to * size.0 + place] += if alpha.is_nan() { 0. } else { alpha };
+                    }
+                }
                 if averaged && self.kind == Kind::Colour {
                     // (what the screen shows is averaged: one lamp a hundred times as bright as white would make white of every pixel it is in)
                     v[3] = cover(v);
                     v[..3].iter_mut().for_each(|c| *c = c.clamp(0., 1.));
                 }
-                for (sum, v) in sums[place * n..][..n].iter_mut().zip(v) {
+                for (sum, v) in sums[(to * size.0 + place) * n..][..n].iter_mut().zip(v) {
                     // (one sample that is not a number would make a hole of the whole pixel)
                     *sum += if averaged && v.is_nan() { 0. } else { v };
                 }
             }
         }
+        let file_alpha = alphas.map(|a| if self.kept == 0 { Pixels::Bytes(a.into_iter().map(alpha_byte).collect()) } else { Pixels::Sums(a) });
         let pixels = if self.kept == 0 { Pixels::Bytes(to_screen(size, sums)) } else { Pixels::Sums(sums) };
-        Some(Piece { at: (ox, oy), size, pixels })
+        Some(Piece { at: (ox, oy), size, pixels, file_alpha })
     }
 
     #[inline]
@@ -665,20 +713,17 @@ impl Plan {
         }
     }
 
-    fn put(&self, piece: &Piece, picture: &mut Pixels) {
-        match (&piece.pixels, picture) {
-            (Pixels::Bytes(from), Pixels::Bytes(to)) => {
-                for (from, to) in rows(from, to, piece, self.out.0, 4) {
-                    to.copy_from_slice(from);
-                }
-            }
-            (Pixels::Sums(from), Pixels::Sums(to)) => {
-                for (from, to) in rows(from, to, piece, self.out.0, self.kept) {
-                    to.iter_mut().zip(from).for_each(|(to, from)| *to += from);
-                }
-            }
-            _ => unreachable!("a piece is made the way its picture is"),
+    fn put(&self, piece: &Piece, picture: &mut Pixels, file_alpha: &mut Option<Pixels>) {
+        if piece.file_alpha.is_some() && file_alpha.is_none() {
+            *file_alpha = Some(picture.alphas());
         }
+        if let Some(to) = file_alpha {
+            match &piece.file_alpha {
+                Some(from) => to.take(from, piece, self.out.0, 1),
+                None => to.take(&piece.pixels.alphas(), piece, self.out.0, 1),
+            }
+        }
+        picture.take(&piece.pixels, piece, self.out.0, if self.kept == 0 { 4 } else { self.kept });
     }
 }
 
@@ -1012,11 +1057,17 @@ pub(super) mod tests {
         std::fs::remove_file(path).unwrap();
         // a lamp far brighter than white, one of four samples, counts as white: a quarter of the light, or a quarter of the pixel where
         // nothing is behind it. White that covers a half of its sample covers an eighth, and so does a glow as bright without an alpha
-        for (lamp, alpha, shown) in [(50., 1., [137, 137, 137, 255]), (50., 0.5, [255, 255, 255, 64]), (0.5, 0.5, [255, 255, 255, 32]), (0.5, 0., [255, 255, 255, 32])] {
+        for (lamp, alpha, shown, file_alpha) in [
+            (50., 1., [137, 137, 137, 255], None),
+            (50., 0.5, [255, 255, 255, 64], Some(32)),
+            (0.5, 0.5, [255, 255, 255, 32], None),
+            (0.5, 0., [255, 255, 255, 32], Some(0)),
+        ] {
             let one = |v: f32, rest: f32| row(&[v, rest, rest, rest]);
             let rest = if alpha == 1. { 1. } else { 0. };
             let path = save("lamp", IntegerBounds::from_dimensions((2, 2)), vec![part("", (2, 2), ZIP, vec![("R", one(lamp, 0.)), ("G", one(lamp, 0.)), ("B", one(lamp, 0.)), ("A", one(alpha, rest))])]);
-            assert_eq!(read(&path, &Request { max_side: 1, ..ask(None) }).unwrap().0.frames[0].0.data, shown);
+            let read = read(&path, &Request { max_side: 1, ..ask(None) }).unwrap().0;
+            assert_eq!((&read.frames[0].0.data[..], read.file_alpha), (&shown[..], file_alpha.map(|a| vec![a])));
             std::fs::remove_file(path).unwrap();
         }
     }

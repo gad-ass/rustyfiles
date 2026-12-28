@@ -55,6 +55,9 @@ pub struct Pass {
 /// A frame ready to be drawn.
 pub struct Picture {
     pub pixels: Bgra,
+    /// The alphas of the file, a byte a pixel, where one of them is not the alpha of `pixels`: a glow is shown covering as much as it
+    /// shines, and in the file it covers nothing.
+    pub file_alpha: Option<Vec<u8>>,
     /// The size in the file, turned upright.
     pub width: u32,
     pub height: u32,
@@ -261,13 +264,13 @@ impl Opened {
             _ => Err(No::NotThisWay),
         };
         match small {
-            Ok(s) => Ok(Picture { pixels: s.pixels, width: s.size.0, height: s.size.1, see_through: s.see_through, exif: Vec::new() }),
+            Ok(s) => Ok(Picture { pixels: s.pixels, file_alpha: s.file_alpha, width: s.size.0, height: s.size.1, see_through: s.see_through, exif: Vec::new() }),
             Err(No::Broken) => Err(self.bad()),
             Err(No::NotThisWay) if self.format == ImageFormat::OpenExr => {
                 // (the usual reader takes the mean of the light, which would flash when the film stops: see `rows`)
                 let p = self.read_whole(u32::MAX, 1)?;
-                let small = rows::Shrink::picture(&p.pixels, max_side).ok_or(Fault::Damaged)?;
-                Ok(Picture { pixels: small.pixels, ..p })
+                let small = rows::Shrink::picture(&p.pixels, p.file_alpha.as_deref(), max_side).ok_or(Fault::Damaged)?;
+                Ok(Picture { pixels: small.pixels, file_alpha: small.file_alpha, ..p })
             }
             Err(No::NotThisWay) => self.read_whole(max_side, 1),
         }
@@ -302,7 +305,7 @@ impl Opened {
         let (width, height) = (decoded.width, decoded.height);
         let (pixels, _) = decoded.frames.into_iter().next().ok_or(Fault::Damaged)?;
         let see_through = pixels.data.chunks_exact(4).any(|p| p[3] < 255);
-        Ok(Picture { pixels, width, height, see_through, exif: decoded.exif })
+        Ok(Picture { pixels, file_alpha: decoded.file_alpha, width, height, see_through, exif: decoded.exif })
     }
 }
 

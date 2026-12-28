@@ -8,7 +8,7 @@ use gpui::*;
 use rf_win::look::exr;
 use rf_win::thumbs::Bgra;
 
-use super::{ImageView, State, pixels_of, render_image_owned};
+use super::{ImageView, State, one_channel};
 use crate::t;
 
 /// How long a short message stays.
@@ -44,7 +44,13 @@ impl Channels {
 
 /// One channel (0 to 3: red, green, blue, alpha) as an opaque grey picture. Light is shown as the file has it, multiplied by the alpha as in
 /// a compositing program, while the picture's own colours are not. An `inverted` picture gives an inverted channel.
-pub(super) fn channel_of(mut b: Bgra, channel: usize, inverted: bool) -> Bgra {
+///
+/// `file_alpha`: the alphas of the file, where they are not those of the picture. (Its colours are divided by its own alpha, so that is the
+/// one that gives the light back.)
+pub(super) fn channel_of(mut b: Bgra, file_alpha: Option<&[u8]>, channel: usize, inverted: bool) -> Bgra {
+    if let Some(alphas) = file_alpha.filter(|a| channel == 3 && a.len() * 4 == b.data.len()) {
+        b.data.as_chunks_mut::<4>().0.iter_mut().zip(alphas).for_each(|(p, a)| p[3] = *a);
+    }
     let covered = covered();
     let flip = |v: u8| if inverted { 255 - v } else { v };
     for p in b.data.chunks_exact_mut(4) {
@@ -145,8 +151,8 @@ impl ImageView {
             self.set_channel_picture(None, cx);
             return;
         };
-        let inverted = self.frames_inverted;
-        let work = cx.background_spawn(async move { pixels_of(&frame).and_then(|b| render_image_owned(channel_of(b, channel, inverted))) });
+        let (file_alpha, inverted) = (self.file_alpha.clone(), self.frames_inverted);
+        let work = cx.background_spawn(async move { one_channel(&frame, file_alpha.as_ref().map(|a| &a[..]), channel, inverted) });
         self.channels.making = Some(cx.spawn(async move |this, cx| {
             let made = work.await;
             let _ = this.update(cx, |v, cx| {
@@ -173,7 +179,7 @@ mod tests {
     use super::channel_of;
 
     fn grey(pixels: &[[u8; 4]], channel: usize, inverted: bool) -> Vec<u8> {
-        let b = channel_of(Bgra { width: pixels.len() as u32, height: 1, data: pixels.concat() }, channel, inverted);
+        let b = channel_of(Bgra { width: pixels.len() as u32, height: 1, data: pixels.concat() }, None, channel, inverted);
         assert!(b.data.chunks_exact(4).all(|p| p[0] == p[1] && p[1] == p[2] && p[3] == 255), "grey and opaque");
         b.data.chunks_exact(4).map(|p| p[0]).collect()
     }
@@ -190,6 +196,17 @@ mod tests {
         let half = [[255, 255, 255, 128], [255, 255, 255, 0]];
         assert_eq!(grey(&half, 0, false), [188, 0]);
         assert_eq!(grey(&half, 3, false), [128, 0]);
+    }
+
+    #[test]
+    fn the_alpha_is_the_one_in_the_file() {
+        // a glow is shown covering as much as it shines, and covers less in the file
+        let glow = || Bgra { width: 2, height: 1, data: [[255, 255, 255, 128], [255, 255, 255, 40]].concat() };
+        let shown = |channel, inverted| channel_of(glow(), Some(&[7, 0]), channel, inverted).data.chunks_exact(4).map(|p| p[0]).collect::<Vec<_>>();
+        assert_eq!(shown(3, false), [7, 0]);
+        assert_eq!(shown(3, true), [248, 255]);
+        // its light is still the light in the file
+        assert_eq!(shown(0, false), channel_of(glow(), None, 0, false).data.chunks_exact(4).map(|p| p[0]).collect::<Vec<_>>());
     }
 
     #[test]

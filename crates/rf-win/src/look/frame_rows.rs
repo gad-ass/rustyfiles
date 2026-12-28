@@ -20,6 +20,8 @@ pub(super) enum No {
 
 pub(super) struct Small {
     pub pixels: Bgra,
+    /// See `Picture::file_alpha`.
+    pub file_alpha: Option<Vec<u8>>,
     /// The size in the file.
     pub size: (u32, u32),
     pub see_through: bool,
@@ -73,6 +75,15 @@ pub(super) struct Shrink {
     made: usize,
     data: Vec<u8>,
     see_through: bool,
+    file_alpha: Option<FileAlpha>,
+}
+
+/// The alphas of the file, one value a pixel where [`Shrink`] has four. They are there from the first row on in which one of them is not
+/// the alpha that is shown: most films have no such row, and cost nothing more.
+struct FileAlpha {
+    line: Vec<u32>,
+    sums: Vec<u32>,
+    data: Vec<u8>,
 }
 
 impl Shrink {
@@ -93,28 +104,49 @@ impl Shrink {
             made: 0,
             data: Vec::with_capacity(out.0 * out.1 * 4),
             see_through: false,
+            file_alpha: None,
         }
     }
 
     /// A picture that was read whole, made smaller the same way.
-    pub fn picture(p: &Bgra, max_side: u32) -> Option<Small> {
+    pub fn picture(p: &Bgra, file_alpha: Option<&[u8]>, max_side: u32) -> Option<Small> {
         let mut small = Shrink::new((p.width, p.height), max_side);
+        let mut alphas = file_alpha.map(|a| a.chunks_exact(p.width as usize));
         for row in p.data.chunks_exact(p.width as usize * 4) {
-            small.row(row, row.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+            let alphas = alphas.as_mut().and_then(Iterator::next);
+            small.row_with(row, row.as_chunks::<4>().0.iter().all(|p| p[3] == 255), alphas);
         }
         small.finish()
     }
 
     /// The next row, BGRA. `opaque` when no pixel of it is transparent.
     pub fn row(&mut self, row: &[u8], opaque: bool) {
+        self.row_with(row, opaque, None);
+    }
+
+    /// The next row, with the alphas of the file where they are not those of the row.
+    pub fn row_with(&mut self, row: &[u8], opaque: bool, alphas: Option<&[u8]>) {
         debug_assert_eq!(row.len(), self.size.0 * 4);
         if self.taken == self.size.1 {
             return;
+        }
+        if alphas.is_some() && self.file_alpha.is_none() {
+            // (up to here they were the same)
+            let mut data = Vec::with_capacity(self.out.0 * self.out.1);
+            data.extend(self.data.as_chunks::<4>().0.iter().map(|p| p[3]));
+            let sums: Vec<u32> = self.sums.as_chunks::<4>().0.iter().map(|p| p[3]).collect();
+            self.file_alpha = Some(FileAlpha { line: vec![0; sums.len()], sums, data });
         }
         self.see_through |= !opaque;
         self.taken += 1;
         if self.across.is_empty() {
             self.data.extend_from_slice(row);
+            if let Some(file) = &mut self.file_alpha {
+                match alphas {
+                    Some(alphas) => file.data.extend_from_slice(alphas),
+                    None => file.data.extend(row.as_chunks::<4>().0.iter().map(|p| p[3])),
+                }
+            }
             return;
         }
         let row = if opaque {
@@ -141,11 +173,22 @@ impl Shrink {
             // (16 bits stay, so that a share of the row fits beside them)
             *to = sum.map(|v| v >> 6);
         }
+        if let Some(file) = &mut self.file_alpha {
+            match alphas {
+                Some(alphas) => file.line.iter_mut().zip(&self.across).for_each(|(to, span)| {
+                    *to = alphas[span.first..].iter().zip(&span.shares).map(|(v, share)| u32::from(*v) * share).sum::<u32>() >> 6;
+                }),
+                None => file.line.iter_mut().zip(self.line.as_chunks::<4>().0).for_each(|(to, p)| *to = p[3]),
+            }
+        }
         let y = self.taken - 1;
         // a row on the border of two lines belongs to both
         while let Some(span) = self.down.get(self.made).filter(|s| s.first <= y) {
             let share = span.shares[y - span.first];
             self.sums.iter_mut().zip(&self.line).for_each(|(sum, v)| *sum += v * share);
+            if let Some(file) = &mut self.file_alpha {
+                file.sums.iter_mut().zip(&file.line).for_each(|(sum, v)| *sum += v * share);
+            }
             if y + 1 < span.first + span.shares.len() {
                 break;
             }
@@ -168,14 +211,18 @@ impl Shrink {
             });
         }
         self.sums.fill(0);
+        if let Some(file) = &mut self.file_alpha {
+            file.data.extend(file.sums.iter().map(|v| byte(*v)));
+            file.sums.fill(0);
+        }
         self.made += 1;
     }
 
     /// The picture, when all its rows came.
     pub fn finish(self) -> Option<Small> {
-        let Shrink { size, out, taken, data, see_through, .. } = self;
+        let Shrink { size, out, taken, data, see_through, file_alpha, .. } = self;
         let whole = taken == size.1 && data.len() == out.0 * out.1 * 4;
-        whole.then(|| Small { pixels: Bgra { width: out.0 as u32, height: out.1 as u32, data }, size: (size.0 as u32, size.1 as u32), see_through })
+        whole.then(|| Small { pixels: Bgra { width: out.0 as u32, height: out.1 as u32, data }, file_alpha: file_alpha.map(|f| f.data), size: (size.0 as u32, size.1 as u32), see_through })
     }
 }
 

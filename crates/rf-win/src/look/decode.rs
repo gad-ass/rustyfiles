@@ -28,6 +28,8 @@ pub struct Decoded {
     /// Asıl boyut (döndürülmüş, küçültülmemiş).
     pub width: u32,
     pub height: u32,
+    /// The alphas an EXR file has, a byte a pixel of the only frame, where one of them is not the alpha that is shown (see [`cover`]).
+    pub file_alpha: Option<Vec<u8>>,
 }
 
 const RAW_EXTENSIONS: &[&str] =
@@ -293,7 +295,7 @@ fn with_image_crate_frames(
     let format = reader.format().ok_or_else(|| anyhow!("unknown format"))?;
     if animate && let Some(frames) = animated(bytes, format, max_side) {
         let (width, height) = (frames[0].0.width, frames[0].0.height);
-        return Ok(Decoded { source: DecodedSource::Image, frames, orientation: 1, exif: Vec::new(), width, height });
+        return Ok(Decoded { source: DecodedSource::Image, frames, orientation: 1, exif: Vec::new(), width, height, file_alpha: None });
     }
     still_of(reader, format, max_side, default_orientation, resize, manage_jpeg)
 }
@@ -346,7 +348,7 @@ fn still_of(
             .and_then(|pixels| RgbaImage::from_raw(w, h, pixels))
             .unwrap_or_else(|| DynamicImage::ImageRgb8(rgb).into_rgba8());
     }
-    Ok(Decoded { source: DecodedSource::Image, frames: vec![(to_bgra(fitted), 0)], orientation, exif, width, height })
+    Ok(Decoded { source: DecodedSource::Image, frames: vec![(to_bgra(fitted), 0)], orientation, exif, width, height, file_alpha: None })
 }
 
 /// An SVG file's picture for a thumbnail, at most `size` on its long side (resvg, the reader the preview uses). `None` for a file
@@ -406,7 +408,7 @@ fn svg_sized(bytes: &[u8], max_side: u32, exact: bool) -> anyhow::Result<Decoded
         }
         px.swap(0, 2);
     }
-    Ok(Decoded { source: DecodedSource::Image, frames: vec![(Bgra { width: pw, height: ph, data }, 0)], orientation: 1, exif: Vec::new(), width: w.round() as u32, height: h.round() as u32 })
+    Ok(Decoded { source: DecodedSource::Image, frames: vec![(Bgra { width: pw, height: ph, data }, 0)], orientation: 1, exif: Vec::new(), width: w.round() as u32, height: h.round() as u32, file_alpha: None })
 }
 
 /// A TIFF for viewing, through Windows' codec, as in the preview pane; `None` for every other file, and for a TIFF Windows does not
@@ -424,7 +426,7 @@ fn tiff(path: &Path, max_side: u32) -> Option<Decoded> {
         // Windows takes an alpha channel of its own (a selection saved in Photoshop) for transparency.
         picture.data.chunks_exact_mut(4).for_each(|p| p[3] = 255);
     }
-    Some(Decoded { source: DecodedSource::WindowsCodec, frames: vec![(picture, 0)], orientation: 1, exif: Vec::new(), width, height })
+    Some(Decoded { source: DecodedSource::WindowsCodec, frames: vec![(picture, 0)], orientation: 1, exif: Vec::new(), width, height, file_alpha: None })
 }
 
 /// Windows Imaging Component: kurulu codec'ler (HEIC, AVIF, JXL, JPEG XR, kamera RAW…).
@@ -453,7 +455,7 @@ fn wic(path: &Path, max_side: u32) -> anyhow::Result<Decoded> {
         let stride = nw * 4;
         let mut data = vec![0u8; (stride * nh) as usize];
         conv.CopyPixels(std::ptr::null(), stride, &mut data)?;
-        Ok(Decoded { source: DecodedSource::WindowsCodec, frames: vec![(Bgra { width: nw, height: nh, data }, 0)], orientation: 1, exif: Vec::new(), width: fw, height: fh })
+        Ok(Decoded { source: DecodedSource::WindowsCodec, frames: vec![(Bgra { width: nw, height: nh, data }, 0)], orientation: 1, exif: Vec::new(), width: fw, height: fh, file_alpha: None })
     }
 }
 
@@ -646,7 +648,7 @@ fn camera_jpeg(path: &Path, max_side: u32, detail: Option<(u8, (u32, u32))>) -> 
                 let image = orient(DynamicImage::ImageRgba8(rgba), orientation);
                 let (width, height) = (image.width(), image.height());
                 let frame = to_bgra(shrink_raw_preview(image.into_rgba8(), max_side));
-                return Some(Decoded { source: DecodedSource::EmbeddedJpeg, frames: vec![(frame, 0)], orientation, exif: Vec::new(), width, height });
+                return Some(Decoded { source: DecodedSource::EmbeddedJpeg, frames: vec![(frame, 0)], orientation, exif: Vec::new(), width, height, file_alpha: None });
             }
             // An embedded JPEG can carry its own RGB profile, just like a standalone photo (#2171).
             if let Ok(mut decoded) = with_image_crate_frames(&bytes, max_side, raw_orientation.unwrap_or(1), shrink_raw_preview, false, true) {
@@ -675,7 +677,7 @@ fn design(path: &Path, max_side: u32) -> Option<Decoded> {
     let (w, h) = img.dimensions();
     let (dw, dh) = design_size(w, h, max_side);
     let img = if (dw, dh) == (w, h) { img } else { image::imageops::resize(&img, dw, dh, image::imageops::FilterType::CatmullRom) };
-    Some(Decoded { source: DecodedSource::Image, frames: vec![(to_bgra(img), 0)], orientation: 1, exif: Vec::new(), width: dw, height: dh })
+    Some(Decoded { source: DecodedSource::Image, frames: vec![(to_bgra(img), 0)], orientation: 1, exif: Vec::new(), width: dw, height: dh, file_alpha: None })
 }
 
 /// `img` in BGRA, its long side at most `max_side` (never enlarged).
@@ -697,7 +699,7 @@ pub(crate) fn raw_jpeg_within(img: RgbaImage, max_side: u32) -> Bgra {
 fn psd(bytes: &[u8], max_side: u32) -> anyhow::Result<Decoded> {
     let img = crate::psd_thumb::whole(bytes).context("psd pixels")?;
     let (width, height) = img.dimensions();
-    Ok(Decoded { source: DecodedSource::Image, frames: vec![(to_bgra(shrink(img, max_side)), 0)], orientation: 1, exif: Vec::new(), width, height })
+    Ok(Decoded { source: DecodedSource::Image, frames: vec![(to_bgra(shrink(img, max_side)), 0)], orientation: 1, exif: Vec::new(), width, height, file_alpha: None })
 }
 
 /// Resmin (EXIF yönüne göre döndürülmüş) boyutu; yalnız başlık okunur, hızlıdır.
@@ -946,6 +948,7 @@ pub fn exr_picture(path: &Path, layer: Option<&str>, max_side: u32, cancel: Opti
     let ask = super::exr::Request { layer, max_side: if whole { u32::MAX } else { max_side }, threads: super::exr::threads(), range: None, cancel };
     let (mut d, _) = super::exr::read(path, &ask)?;
     if fit(w, h, max_side) != (w, h) && whole {
+        d.file_alpha = d.file_alpha.and_then(|a| alphas_shrunk(&a, (w, h), max_side));
         d.frames = d.frames.into_iter().filter_map(|(b, ms)| Some((bgra_shrunk(b, max_side)?, ms))).collect();
     }
     Ok(d)
@@ -955,6 +958,11 @@ pub fn exr_picture(path: &Path, layer: Option<&str>, max_side: u32, cancel: Opti
 fn bgra_shrunk(b: Bgra, max_side: u32) -> Option<Bgra> {
     let img = shrink(RgbaImage::from_raw(b.width, b.height, b.data)?, max_side);
     Some(Bgra { width: img.width(), height: img.height(), data: img.into_raw() })
+}
+
+fn alphas_shrunk(alphas: &[u8], (w, h): (u32, u32), max_side: u32) -> Option<Vec<u8>> {
+    let data = alphas.iter().flat_map(|a| [*a, *a, *a, 255]).collect();
+    Some(bgra_shrunk(Bgra { width: w, height: h, data }, max_side)?.data.chunks_exact(4).map(|p| p[0]).collect())
 }
 
 fn decode_full_with_orientation(
@@ -975,7 +983,7 @@ fn decode_full_with_orientation(
     if ext == "psb" {
         if let Some(b) = crate::psd_thumb::thumbnail(path, max_side.min(2048)) {
             let (width, height) = (b.width, b.height);
-            return Ok(Decoded { source: DecodedSource::Image, frames: vec![(b, 0)], orientation: 1, exif: Vec::new(), width, height });
+            return Ok(Decoded { source: DecodedSource::Image, frames: vec![(b, 0)], orientation: 1, exif: Vec::new(), width, height, file_alpha: None });
         }
     }
     // (before reading the file: a render with its layers is hundreds of MB, and one layer of it is shown; the converter keeps to files
@@ -1038,7 +1046,7 @@ fn decode_full_with_orientation(
     let t = crate::thumbs::get_image(path, max_side.min(1024), kind)?;
     let (width, height) = (t.width, t.height);
     let source = if matches!(kind, crate::thumbs::Kind::ThumbnailOnly) { DecodedSource::ShellThumbnail } else { DecodedSource::ShellImage };
-    Ok(Decoded { source, frames: vec![(t, 0)], orientation: 1, exif: Vec::new(), width, height })
+    Ok(Decoded { source, frames: vec![(t, 0)], orientation: 1, exif: Vec::new(), width, height, file_alpha: None })
 }
 
 #[cfg(test)]
@@ -1301,6 +1309,7 @@ mod tests {
             exif: Vec::new(),
             width: 3,
             height: 2,
+            file_alpha: None,
         };
         let portrait = orient_raw_wic(landscape, 8, Some((20, 30))).unwrap();
         assert_eq!((portrait.width, portrait.height), (2, 3));

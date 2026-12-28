@@ -188,33 +188,35 @@ impl Samples<'_> {
     }
 }
 
-/// One row as BGRA; whether no pixel of it is transparent.
-fn row(to: &mut [[u8; 4]], colours: [Samples; 3], alpha: Option<Samples>) -> bool {
+/// One row as BGRA; whether no pixel of it is transparent, and whether one has another alpha in the file than it is shown with.
+fn row(to: &mut [[u8; 4]], colours: [Samples; 3], alpha: Option<Samples>) -> (bool, bool) {
     let tables = &*HALVES;
     for (at, c) in [2, 1, 0].into_iter().zip(colours) {
         c.put(to, at, &tables.screen, srgb_byte);
     }
     let Some(alpha) = alpha else {
         to.iter_mut().for_each(|p| p[3] = 255);
-        return true;
+        return (true, false);
     };
     alpha.put(to, 3, &tables.alpha, alpha_byte);
     if to.iter().fold(255, |least, p| least & p[3]) == 255 {
-        return true;
+        return (true, false);
     }
     // The colours in the file are multiplied by the alpha, the ones on the screen are not. (Where nothing is, nothing has to be done, and
     // in most rows with an alpha that is nearly everywhere.)
-    let mut opaque = true;
+    let (mut opaque, mut glows) = (true, false);
     for (x, p) in to.iter_mut().enumerate() {
         if *p != [0; 4] && !(alpha.light(x) >= 1.) {
             let [r, g, b] = colours.map(|c| c.light(x));
             let a = cover([r, g, b, alpha.light(x)]);
             let k = if a > 0. { 1. / a } else { 1. };
-            *p = [srgb_byte(b * k), srgb_byte(g * k), srgb_byte(r * k), alpha_byte(a)];
+            let shown = alpha_byte(a);
+            glows |= shown != p[3];
+            *p = [srgb_byte(b * k), srgb_byte(g * k), srgb_byte(r * k), shown];
         }
         opaque &= p[3] == 255;
     }
-    opaque
+    (opaque, glows)
 }
 
 /// One row of numbers that are no light, black and white being those of `range`; `half` has the byte of every half float.
@@ -340,6 +342,7 @@ pub(super) fn read(mut file: Pieces, pass: Option<&Pass>, max_side: u32, unwante
 
     let mut small = Shrink::new((w, h), max_side);
     let mut line = empty.clone();
+    let mut alphas: Vec<u8> = Vec::new();
     let mut next = 0i64;
     let lines = part.compression.scan_lines_per_block();
     let channels: Vec<Channel> = part.channels.list.iter().map(|c| Channel { name: c.name.to_string(), kind: c.sample_type, quantize_linearly: c.quantize_linearly }).collect();
@@ -399,8 +402,14 @@ pub(super) fn read(mut file: Pieces, pass: Option<&Pass>, max_side: u32, unwante
                 continue;
             }
             let colours = if picks.len() == 1 { [channel(0); 3] } else { [0, 1, 2].map(channel) };
-            let opaque = row(&mut line[at..at + (to - from)], colours, (picks.len() > 3).then(|| channel(3)));
-            small.row(line.as_flattened(), opaque && (full || nothing[3] == 255));
+            let alpha = (picks.len() > 3).then(|| channel(3));
+            let (opaque, glows) = row(&mut line[at..at + (to - from)], colours, alpha);
+            if let Some(alpha) = alpha.filter(|_| glows) {
+                // (where the file has no pixels there is no alpha either)
+                alphas.resize(w as usize, 0);
+                alphas[at..].iter_mut().zip(0..to - from).for_each(|(a, x)| *a = alpha_byte(alpha.light(x)));
+            }
+            small.row_with(line.as_flattened(), opaque && (full || nothing[3] == 255), glows.then_some(&alphas[..]));
             next += 1;
         }
     }
@@ -469,6 +478,7 @@ mod tests {
         let differs = a.chunks(4).zip(b.chunks(4)).position(|(a, b)| a != b && (a[3], b[3]) != (0, 0));
         assert!(a.len() == b.len() && differs.is_none(), "{what}: at {differs:?}");
         assert_eq!(film.see_through, b.chunks(4).any(|p| p[3] < 255), "{what}");
+        assert!(film.file_alpha == still.file_alpha, "{what}: the alphas of the file");
         assert_eq!(facts(bytes), Ok(Some((film.size, true))), "{what}");
     }
 
@@ -524,6 +534,23 @@ mod tests {
         let bytes = file("spot", IntegerBounds::from_dimensions((8, 8)), vec![part("", (8, 8), ZIP, channels)]);
         let small = film(&bytes, 4).unwrap().pixels;
         assert_eq!((small.width, &small.data[..8]), (4, &[64, 64, 64, 255, 0, 0, 0, 255][..]));
+    }
+
+    #[test]
+    fn a_glow_keeps_the_alpha_the_file_has() {
+        // above, half of white that covers a half; below, the same light covering nothing but in every fourth column a quarter
+        let alpha: Vec<f32> = (0..64).map(|i| if i < 32 { 0.5 } else if i % 4 == 0 { 0.25 } else { 0. }).collect();
+        let light = || half(vec![0.5; 64]);
+        let picture = |alpha| file("alpha", IntegerBounds::from_dimensions((8, 8)), vec![part("", (8, 8), ZIP, vec![("R", light()), ("G", light()), ("B", light()), ("A", alpha)])]);
+        let glow = picture(FlatSamples::F32(alpha));
+        let lower = |row: [u8; 8]| [[128; 8].repeat(4), row.repeat(4)].concat();
+        assert_eq!(film(&glow, 8).unwrap().file_alpha, Some(lower([64, 0, 0, 0, 64, 0, 0, 0])));
+        let small = film(&glow, 4).unwrap();
+        assert_eq!(small.file_alpha, Some([[128; 4].repeat(2), [32, 0, 32, 0].repeat(2)].concat()));
+        assert!(small.pixels.data.chunks(4).all(|p| p == [255, 255, 255, 128]));
+        // most renders have no glow, and nothing is kept for them
+        assert_eq!(film(&picture(half(vec![0.5; 64])), 8).unwrap().file_alpha, None);
+        assert_eq!(film(&picture(half(vec![0.75; 64])), 4).unwrap().file_alpha, None);
     }
 
     #[test]

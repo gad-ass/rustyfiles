@@ -78,6 +78,8 @@ pub struct Shape {
 /// A frame ready to be drawn.
 pub struct Shot {
     pub image: Arc<RenderImage>,
+    /// The alphas of the file, turned like the picture, where they are not its own (see `frame::Picture`).
+    pub file_alpha: Option<Vec<u8>>,
     /// The picture's own size, upright (before [`Shape::turned`]).
     pub size: (u32, u32),
     pub see_through: bool,
@@ -192,21 +194,23 @@ impl Source for Folder {
 }
 
 pub fn shot(p: frame::Picture, shape: Shape) -> Option<Shot> {
+    let size = (p.pixels.width, p.pixels.height);
+    let file_alpha = p.file_alpha.and_then(|a| crate::look::viewers::image::turned::<image::Luma<u8>>(size, a, shape.turned));
     let mut pixels = crate::look::viewers::image::turn_pixels(p.pixels, shape.turned);
     if shape.inverted {
         crate::look::viewers::image::invert_pixels(&mut pixels.data);
     }
-    let bytes = pixels.data.len();
+    let bytes = pixels.data.len() + file_alpha.as_ref().map_or(0, Vec::len);
     let buffer = image::RgbaImage::from_raw(pixels.width, pixels.height, pixels.data)?;
     let image = Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]));
-    Some(Shot { image, size: (p.width, p.height), see_through: p.see_through, shape, pass: None, channel: None, bytes })
+    Some(Shot { image, file_alpha, size: (p.width, p.height), see_through: p.see_through, shape, pass: None, channel: None, bytes })
 }
 
 impl Shot {
     /// One channel of it (0 to 3: red, green, blue, alpha) in shades of grey.
     pub fn one_channel(&self, channel: usize) -> Option<Shot> {
-        let grey = crate::look::viewers::image::one_channel(&self.image, channel, self.shape.inverted)?;
-        Some(Shot { image: grey, see_through: false, pass: self.pass.clone(), channel: Some(channel), bytes: self.bytes, ..*self })
+        let grey = crate::look::viewers::image::one_channel(&self.image, self.file_alpha.as_deref(), channel, self.shape.inverted)?;
+        Some(Shot { image: grey, file_alpha: None, see_through: false, pass: self.pass.clone(), channel: Some(channel), bytes: self.bytes, ..*self })
     }
 }
 
@@ -1090,6 +1094,27 @@ fn photos(line: &Timeline) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_alpha_of_the_file_turns_with_the_picture() {
+        // the alpha of the picture numbers its pixels, and the file has the same numbers and 100 more
+        let picture = |file_alpha| frame::Picture {
+            pixels: rf_win::thumbs::Bgra { width: 3, height: 2, data: (1..=6u8).flat_map(|n| [0, 0, 0, n]).collect() },
+            file_alpha,
+            width: 3,
+            height: 2,
+            see_through: true,
+            exif: vec![],
+        };
+        let alphas = |shot: &Shot| shot.one_channel(3).unwrap().image.as_bytes(0).unwrap().chunks_exact(4).map(|p| p[0]).collect::<Vec<u8>>();
+        for turned in 0..4 {
+            let shape = Shape { max_side: 64, turned, inverted: false };
+            let (plain, glow) = (shot(picture(None), shape).unwrap(), shot(picture(Some((101..=106).collect())), shape).unwrap());
+            assert_eq!(alphas(&glow), alphas(&plain).iter().map(|n| n + 100).collect::<Vec<_>>(), "turned {turned}");
+            // (it counts as memory, and only where it is)
+            assert_eq!((plain.bytes, glow.bytes), (24, 30));
+        }
+    }
 
     /// Twelve frames of 20 MB in 64 MB of memory, all begun at once, and the playhead on frame 7: which of them may be made now.
     fn admitted(back: bool, stage: Stage, in_flight: u64) -> Vec<i64> {
