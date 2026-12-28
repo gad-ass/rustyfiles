@@ -1251,9 +1251,10 @@ pub fn still_arriving(item: &std::path::Path) -> bool {
     made.is_some_and(|m| jobs.iter().any(|t| m + std::time::Duration::from_secs(1) >= *t))
 }
 
-/// [`transfer`] for Undo and Redo: it makes no undo record of its own, and the items in `names` arrive under those names.
-pub fn transfer_replayed(cx: &mut App, kind: Transfer, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf, names: fileops::Names) {
-    transfer_inner(cx, kind, sources, dest, Some(names), None, None);
+/// [`transfer`] for Undo and Redo: it makes no undo record of its own but tells `job` what it did, and the items in the job's names
+/// arrive under those names.
+pub(crate) fn transfer_replayed(cx: &mut App, kind: Transfer, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf, job: crate::undo::ReplayJob) {
+    transfer_inner(cx, kind, sources, dest, Some(job), None, None);
 }
 
 #[allow(clippy::type_complexity)]
@@ -1262,7 +1263,7 @@ fn transfer_inner(
     kind: Transfer,
     sources: Vec<std::path::PathBuf>,
     dest: std::path::PathBuf,
-    replay: Option<fileops::Names>,
+    replay: Option<crate::undo::ReplayJob>,
     after: Option<Box<dyn FnOnce(Vec<std::path::PathBuf>, &mut App)>>,
     paste_window: Option<AnyWindowHandle>,
 ) {
@@ -1325,7 +1326,7 @@ fn transfer_now(
     kind: Transfer,
     sources: Vec<std::path::PathBuf>,
     dest: std::path::PathBuf,
-    replay: Option<fileops::Names>,
+    replay: Option<crate::undo::ReplayJob>,
     after: Option<Box<dyn FnOnce(Vec<std::path::PathBuf>, &mut App)>>,
     paste_window: Option<AnyWindowHandle>,
 ) {
@@ -1440,6 +1441,9 @@ fn transfer_now(
         if queue_one && !_queue_slot.wait_turn(&t.cancel, || {
             (t.on_progress)(0, 0, Some(t!("Sırada bekliyor…").to_string()));
         }) {
+            if let Some(job) = replay {
+                job.not_begun();
+            }
             return Ok(false);
         }
         let _arriving = Arriving::bringing(&dest, &rf_win::wide::long_names(&sources));
@@ -1449,7 +1453,7 @@ fn transfer_now(
         noted.note(kind, &touched, &dest);
         t.set_verify(verify);
         t.limit.store(limit, Ordering::Relaxed);
-        *t.names.lock().unwrap() = replay.unwrap_or_default();
+        *t.names.lock().unwrap() = replay.as_ref().map(|job| job.names.clone()).unwrap_or_default();
         // (asked before the move: afterwards a download is no longer in Downloads)
         let recent = if kind == Transfer::Move { crate::places::arrivals_under(&touched) } else { Vec::new() };
         // our engine (conflicts asked in one list); Windows' engine when it is turned off
@@ -1485,11 +1489,13 @@ fn transfer_now(
             noted_recent.store(!pairs.is_empty(), Ordering::Relaxed);
         }
         *landed.lock().unwrap() = tops;
-        if record {
-            let (copied, went): (Vec<_>, Vec<_>) = {
-                let copies = t.copies.lock().unwrap();
-                pairs.into_iter().partition(|(_, to)| copies.contains(to))
-            };
+        let (copied, went): (Vec<_>, Vec<_>) = {
+            let copies = t.copies.lock().unwrap();
+            pairs.into_iter().partition(|(_, to)| copies.contains(to))
+        };
+        if let Some(job) = replay {
+            job.ended(went, copied, crate::undo::End::of(&r, &t));
+        } else {
             for op in crate::undo::of_transfer(kind, went, copied) {
                 if let crate::undo::UndoOp::Transferred { pairs, .. } = &op {
                     *marker.lock().unwrap() = pairs.first().map(|(_, made)| made.clone());
@@ -2773,6 +2779,8 @@ pub(crate) enum DeleteHistory {
     Record,
     Ignore,
     Redo(crate::undo::RecycleReplay),
+    /// Undo of a copy: the copies go.
+    Undo(crate::undo::ReplayJob),
 }
 
 pub(crate) fn delete_ex(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, history: DeleteHistory) {
@@ -2842,6 +2850,8 @@ fn delete_now(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, his
         if let DeleteHistory::Redo(mut replay) = history {
             // Each delete allocates new bin names, even for the same paths.
             replay.moved(pairs);
+        } else if let DeleteHistory::Undo(job) = history {
+            job.deleted(crate::undo::End::of(&r, &t));
         } else if record && !permanent && !pairs.is_empty() {
             *marker.lock().unwrap() = pairs.first().map(|(_, bin)| bin.clone());
             crate::undo::push(crate::undo::UndoOp::Recycled { pairs });
