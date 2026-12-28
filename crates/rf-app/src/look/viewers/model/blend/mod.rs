@@ -11,7 +11,7 @@ mod tests;
 
 use anyhow::{Result, ensure};
 use std::{collections::{BTreeSet, HashMap}, path::Path, sync::{Arc, atomic::{AtomicBool, Ordering::Relaxed}}};
-use super::{mesh::{Corner, Material, Mesh, PARTS, TooLarge}, place::Place, room::Room};
+use super::{eye::{Eye, Lens}, mesh::{Corner, Material, Mesh, PARTS, TooLarge}, place::{Place, Vec3}, room::Room};
 use file::{Blend, Item};
 use shape::Shape;
 
@@ -27,6 +27,8 @@ pub struct Scene {
     pub broken: bool,
     /// What else there is to see in the scene.
     pub missing: BTreeSet<More>,
+    /// What the scene's camera sees.
+    pub eye: Option<Eye>,
 }
 
 /// Kinds of things that a scene can show and that are not shown here.
@@ -110,7 +112,9 @@ fn read(path: &Path, blend: &Blend, room: Room, closed: &Arc<AtomicBool>, most: 
     missing.extend([("Geometry Nodes",More::Nodes),("Particles",More::Particles)].iter().filter(|(n,_)| names.contains_key(*n)).map(|&(_,m)| m));
     let mut left_out: Vec<(String, usize)> = names.into_iter().collect();
     left_out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    Ok(Scene { mesh: mesh.framed()?, left_out: left_out.into_iter().map(|(n,_)| n).collect(), broken, missing })
+    let (centre, extent) = mesh.frame()?;
+    let eye = camera(blend).and_then(|lens| Eye::of(&lens, centre, extent, &mesh));
+    Ok(Scene { mesh, left_out: left_out.into_iter().map(|(n,_)| n).collect(), broken, missing, eye })
 }
 
 /// Blender has z up.
@@ -151,12 +155,75 @@ impl<'a> Parts<'a> {
     }
 }
 
+/// The scene that was open when the file was saved.
+fn scene<'a>(blend: &'a Blend) -> Option<Item<'a>> {
+    blend.first(b"GLOB").and_then(|g| g.to("curscene")).filter(|s| s.code() == *b"SC\0\0").or_else(|| blend.first(b"SC\0\0"))
+}
+
+/// The camera that the scene is rendered through. None if there is none, or one that sees all around itself.
+fn camera(blend: &Blend) -> Option<Lens> {
+    let scene = scene(blend)?;
+    let object = scene.to("camera").filter(|o| o.code() == *b"OB\0\0")?;
+    let data = object.to("data").filter(|d| d.code() == *b"CA\0\0" && d.int("type") < 2)?;
+    let number = |name: &str| data.float(name).filter(|v| v.is_finite());
+    let place = UP.of(&looking(&object));
+    let picture = scene.part("r")?;
+    let side = |pixels: &str, shape: &str| picture.int(pixels) as f64*picture.float(shape).filter(|&v| v > 0.).unwrap_or(1.);
+    let (w, h) = (side("xsch","xasp"), side("ysch","yasp"));
+    if !(w > 0. && h > 0.) { return None; }
+    // The lens fills one side of the picture: the longer one, or the one that the camera names.
+    let fit = data.int("sensor_fit");
+    let long = if fit == 2 || fit != 1 && h > w { h/w } else { 1. };
+    let parallel = data.int("type") == 1;
+    let lens = if parallel { 1./number("ortho_scale")? } else { number("lens")?/number(if fit == 2 { "sensor_y" } else { "sensor_x" }).unwrap_or(32.) };
+    Some(Lens {
+        axes: std::array::from_fn(|k| place.m.map(|r| r[k])),
+        at: place.t,
+        lens: lens*long,
+        shift: ["shiftx","shifty"].map(|n| number(n).unwrap_or(0.)*long),
+        parallel,
+        near: number("clip_start").or(number("clipsta")).unwrap_or(0.1),
+        tall: h/w,
+    })
+}
+
+/// Where a camera stands, and what it is told to look at.
+fn looking(object: &Item) -> Place {
+    let place = world(object);
+    let on: Vec<Item> = object.list("constraints").into_iter().filter(|c| c.int("flag")&0x200 == 0 && c.float("enforce") != Some(0.)).collect();
+    if on.is_empty() { return place; }
+    // (until 4.0 a file also has the place that came out of all of them)
+    if let Some(m) = object.floats::<16>("obmat").or_else(|| object.floats::<16>("object_to_world")) {
+        return Place { m: std::array::from_fn(|r| [m[r],m[4+r],m[8+r]]), t: [m[12],m[13],m[14]] };
+    }
+    // Two that turn it to an object: one keeps the top of the picture up, the other turns it the shortest way.
+    let aim = on.iter().rev().filter_map(|c| c.to("data")).find(|d| ["bTrackToConstraint","bDampTrackConstraint"].contains(&d.kind.name.as_str()));
+    let Some(aim) = aim else { return place };
+    let Some(target) = aim.to("tar").filter(|t| t.code() == *b"OB\0\0") else { return place };
+    let to = world(&target).t;
+    let unit = |v: Vec3| { let long = v.iter().map(|v| v*v).sum::<f64>().sqrt(); v.map(|v| v/long) };
+    let cross = |a: Vec3, b: Vec3| [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
+    let mut axes: [Vec3; 3] = std::array::from_fn(|k| unit(place.m.map(|r| r[k])));
+    // (it looks along its z, backwards)
+    let back = unit(std::array::from_fn(|k| place.t[k]-to[k]));
+    if aim.kind.name == "bTrackToConstraint" {
+        let right = unit(cross([0.,0.,1.], back));
+        axes = [right, cross(back, right), back];
+    } else {
+        let around = cross(axes[2], back);
+        let along = 1.+(0..3).map(|k| axes[2][k]*back[k]).sum::<f64>();
+        axes = axes.map(|v| { let (a, b) = (cross(around, v), cross(around, cross(around, v))); std::array::from_fn(|k| v[k]+a[k]+b[k]/along) });
+    }
+    // (straight above or below it, or in it)
+    if !axes.iter().flatten().all(|v| v.is_finite()) { return place; }
+    Place { m: std::array::from_fn(|r| axes.map(|a| a[r])), t: place.t }
+}
+
 /// The objects that are visible in the scene the file was saved with. Blender writes down for each what came out of all its switches
 /// and those of its collections.
 fn visible(blend: &Blend) -> Vec<Item<'_>> {
     let global = blend.first(b"GLOB");
-    let scene = global.as_ref().and_then(|g| g.to("curscene")).filter(|s| s.code() == *b"SC\0\0").or_else(|| blend.first(b"SC\0\0"));
-    let layers = scene.map_or_else(Vec::new, |s| s.list("view_layers"));
+    let layers = scene(blend).map_or_else(Vec::new, |s| s.list("view_layers"));
     let used = global.map_or(0, |g| g.pointer("cur_view_layer"));
     let Some(layer) = layers.iter().find(|l| l.address() == used).or(layers.first()) else { return Vec::new() };
     layer.list("object_bases").iter().filter(|b| b.int("flag")&0x10 > 0).filter_map(|b| b.to("object")).collect()

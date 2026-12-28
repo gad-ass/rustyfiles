@@ -1,6 +1,7 @@
 //! DirectLook geometry previews (#2764). Read data only, never launch a DCC or run scene scripts.
 mod mesh;
 mod place;
+mod eye;
 mod room;
 mod folder;
 mod smooth;
@@ -26,6 +27,7 @@ use rf_win::thumbs::Bgra;
 use super::image::render_image_owned;
 use cloud::Cloud;
 use mesh::{Mesh, TooLarge};
+use eye::Eye;
 use raster::{Camera, Canvas, Quality};
 use splat::Splats;
 
@@ -199,7 +201,7 @@ impl Viewer for ModelViewer {
                                 v.finish(work, cx);
                             }
                         }
-                        Ok(Asset::Scene(blend::Scene { mesh, left_out, broken, missing })) => {
+                        Ok(Asset::Scene(blend::Scene { mesh, left_out, broken, missing, eye })) => {
                             v.status = format!("{} {}", mesh.triangles.len(), t!("üçgen"));
                             if !missing.is_empty() {
                                 let list: Vec<&str> = missing.into_iter().map(name_of).collect();
@@ -213,6 +215,9 @@ impl Viewer for ModelViewer {
                             if broken { v.status += " • "; v.status += t!("Dosyanın bir kısmı okunamadı"); }
                             let mesh = Arc::new(mesh);
                             v.thing = Some(Thing::Mesh(mesh.clone()));
+                            // (somebody chose this view, and the picture that the file has of itself is often the same one)
+                            v.eye = eye;
+                            v.look_through(eye.is_some());
                             v.draw(cx);
                             let work = cx.background_spawn(async move { mesh.finish(&quality).then_some(Thing::Mesh(mesh)) });
                             v.finish(work, cx);
@@ -290,6 +295,9 @@ struct Model {
     camera: Camera,
     /// What the scene shows and the preview does not, for whoever asks.
     missing: Option<SharedString>,
+    /// The camera of the scene, and whether the picture is what it sees.
+    eye: Option<Eye>,
+    through: bool,
     drag: Option<Point<Pixels>>,
     busy: bool,
     /// In the screen's pixels, known once the window is laid out.
@@ -340,6 +348,19 @@ impl Model {
         }).detach();
     }
 
+    /// Through the scene's camera, or from outside with all of the model in the picture.
+    fn look_through(&mut self, through: bool) {
+        self.through = through;
+        self.first_view();
+    }
+
+    /// Whether the picture is exactly what the scene's camera sees, and nobody has turned it or come nearer since.
+    fn as_filmed(&self) -> bool { self.through && self.camera == Camera { wire: self.camera.wire, ..Eye::START } }
+
+    fn first_view(&mut self) {
+        self.camera = if self.through { Camera { wire: self.camera.wire, ..Eye::START } } else { self.camera.first_view() };
+    }
+
     fn say_why(&mut self) {
         self.status = match self.failed {
             None => return,
@@ -387,6 +408,7 @@ impl Model {
     fn paint(&mut self, thing: Thing, fine: bool, cx: &mut Context<Self>) {
         self.busy = true;
         let (cam, size, mut quality) = (self.camera, self.size, self.quality);
+        let eye = self.eye.filter(|_| self.through);
         // (a very large window is sharp enough without, and four times its pixels would take 100 MB)
         if size.0*size.1 > 2_500_000 { quality.samples = 1; }
         // a picture that takes too long is made smaller while the model turns
@@ -397,7 +419,7 @@ impl Model {
             async move {
                 let began = Instant::now();
                 let picture = match thing {
-                    Thing::Mesh(mesh) => raster::draw(&mesh,cam,(size.0 as f32*part) as usize,(size.1 as f32*part) as usize,fine,&quality,&mut canvas),
+                    Thing::Mesh(mesh) => raster::through(&mesh,eye.as_ref(),cam,(size.0 as f32*part) as usize,(size.1 as f32*part) as usize,fine,&quality,&mut canvas),
                     // (fewer points are quicker, fewer pixels hardly)
                     Thing::Cloud(cloud) => cloud.draw(cam,size.0,size.1,fine,&quality,(POINTS*part*part*part) as usize,&mut canvas),
                     // (while it turns the most visible ones, on fewer pixels)
@@ -423,7 +445,7 @@ impl Model {
                 v.busy = false;
                 crate::look::trace::mark("3D");
                 cx.notify();
-                if cam != v.camera || size != v.size { v.changed = false; v.draw(cx); } else { v.dress(cx); }
+                if cam != v.camera || eye.is_some() != v.through || size != v.size { v.changed = false; v.draw(cx); } else { v.dress(cx); }
                 if fine { return; }
                 // half as many pixels take about half the time, so the side goes with the root
                 v.part = (v.part*(FRAME/took.as_secs_f32().max(0.001)).sqrt().clamp(0.7,1.2)).clamp(0.5,1.);
@@ -441,7 +463,7 @@ impl Render for Model {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut scene = div().id("geometry").w_full().flex_1().min_h_0().flex().items_center().justify_center()
             .on_mouse_down(MouseButton::Left, cx.listener(|v, e: &MouseDownEvent, _, cx| {
-                if e.click_count == 2 { v.camera = v.camera.first_view(); v.draw(cx); }
+                if e.click_count == 2 { v.first_view(); v.draw(cx); }
                 v.drag = Some(e.position);
             }))
             .on_mouse_move(cx.listener(|v, e: &MouseMoveEvent, _, cx| {
@@ -469,20 +491,26 @@ impl Render for Model {
         if let Some(image) = saved.filter(|_| self.held).or(self.image.as_ref()).or(saved) {
             scene = scene.child(img(image.clone()).size_full().object_fit(ObjectFit::Contain));
         } else if self.thing.is_none() { scene = scene.child(self.status.clone()); }
-        let mut bar = h_flex().w_full().px_4().py_2().gap_3().bg(rgb(0x202833)).text_xs().child(self.status.clone());
+        let mut bar = h_flex().w_full().px_4().py_2().gap_3().bg(rgb(0x202833)).text_xs()
+            // (in a narrow window the texts are cut short, and never the buttons)
+            .child(div().min_w_0().truncate().child(self.status.clone()));
         if let Some(missing) = self.missing.clone() {
-            bar = bar.child(div().id("missing").child(t!("Sahnenin bir kısmı gösterilmiyor")).tooltip(move |_, cx| rf_ui::tooltip::text(missing.clone(), cx)));
+            bar = bar.child(div().id("missing").flex_none().child(t!("Sahnenin bir kısmı gösterilmiyor")).tooltip(move |_, cx| rf_ui::tooltip::text(missing.clone(), cx)));
         }
         if self.incomplete { bar = bar.child(t!("Çok yoğun: modelin bir kısmı çizilmedi")); }
         if let Some(thing) = &self.thing {
             let mesh = matches!(thing,Thing::Mesh(_));
-            bar = bar.child(div().flex_1().text_color(rgb(0xb6c8dc)).child(t!("Döndürmek için sürükleyin • Yakınlaştırmak için kaydırın")))
-                .children(mesh.then(|| h_flex().id("wire").gap_1().cursor_pointer()
+            bar = bar.child(div().flex_1().min_w_0().truncate().text_color(rgb(0xb6c8dc)).child(t!("Döndürmek için sürükleyin • Yakınlaştırmak için kaydırın")))
+                .children(self.eye.map(|_| h_flex().id("camera").flex_none().gap_1().cursor_pointer()
+                    .text_color(if self.as_filmed() { rgb(0x85d6ff) } else { rgb(0xe3eaf2) })
+                    .child(Icon::new(L::Camera).size(px(16.))).child(t!("Kamera"))
+                    .on_click(cx.listener(|v, _, _, cx| { v.look_through(!v.as_filmed()); v.draw(cx); }))))
+                .children(mesh.then(|| h_flex().id("wire").flex_none().gap_1().cursor_pointer()
                     .text_color(if self.camera.wire { rgb(0x85d6ff) } else { rgb(0xe3eaf2) })
                     .child(Icon::new(L::Grid2x2).size(px(16.))).child(t!("Tel kafes"))
                     .on_click(cx.listener(|v, _, _, cx| { v.camera.wire = !v.camera.wire; v.draw(cx); }))))
-                .child(div().id("reset").cursor_pointer().child(Icon::new(L::RotateCcw).size(px(16.)))
-                    .on_click(cx.listener(|v, _, _, cx| { v.camera = v.camera.first_view(); v.draw(cx); })));
+                .child(div().id("reset").flex_none().cursor_pointer().child(Icon::new(L::RotateCcw).size(px(16.)))
+                    .on_click(cx.listener(|v, _, _, cx| { v.first_view(); v.draw(cx); })));
         }
         v_flex().size_full().bg(rgb(0x131a24)).text_color(white()).child(scene).child(bar)
     }

@@ -1,4 +1,4 @@
-use super::{Blend, Item, Mesh, More, Nothing, Room, Scene, TooLarge, file::{Bytes, limited}, look, modifiers, own, read, shape::Shape, visible, world};
+use super::{Blend, Item, Mesh, More, Nothing, Room, Scene, TooLarge, camera, file::{Bytes, limited}, look, modifiers, own, read, shape::Shape, visible, world};
 use std::{path::{Path, PathBuf}, sync::{Arc, atomic::AtomicBool}};
 
 /// The structures of the files made here: only the fields that are read, in another order and without the gaps that Blender leaves,
@@ -7,14 +7,19 @@ const STRUCTURES: &str = "
 Link: void *next, void *prev
 ListBase: void *first, void *last
 FileGlobal: int pad, Scene *curscene, ViewLayer *cur_view_layer
-Scene: ListBase view_layers
+Scene: ListBase view_layers, Object *camera, RenderData r
+RenderData: int xsch, int ysch, float xasp, float yasp
+Camera: char type, char sensor_fit, float lens, float ortho_scale, float shiftx, float shifty, float sensor_x, float sensor_y, float clip_start
+bConstraint: bConstraint *next, void *data, short flag, float enforce
+bTrackToConstraint: Object *tar
+bDampTrackConstraint: Object *tar
 ViewLayer: ViewLayer *next, ListBase object_bases
 Base: Base *next, short flag, Object *object
 ID: char name[66]
 Curve: float ext1, float ext2, Object *bevobj
 Object: short type, char dt, short transflag, short rotmode, uint8_t visibility_flag, void *data, Object *parent, float parentinv[4][4], float loc[3], float dloc[3], \
 float rot[3], float drot[3], float size[3], float dscale[3], float quat[4], float dquat[4], float rotAxis[3], float rotAngle, float drotAxis[3], float drotAngle, \
-ListBase modifiers, Material **mat, char *matbits, Collection *instance_collection
+ListBase modifiers, ListBase constraints, Material **mat, char *matbits, Collection *instance_collection
 Collection: ListBase gobject, ListBase children, float dupli_ofs[3], uint8_t flag
 CollectionObject: CollectionObject *next, Object *ob
 CollectionChild: CollectionChild *next, Collection *collection
@@ -454,6 +459,64 @@ fn blend_leaves_out_what_is_drawn_as_lines() {
     assert_eq!([with(5),with(3)], [4,4]);
     // (if there is nothing else, it is shown)
     assert_eq!([with(2),with(1)], [8,8]);
+}
+
+/// The two squares, and a camera above them.
+fn filmed(camera: &[(&str, V)], lens: &[(&str, V)], picture: &[(&str, V)]) -> Made {
+    let mut made = one(How::Storage);
+    let mut scene = vec![("view_layers.first",P(21)),("camera",P(110)),("r.xsch",I(200)),("r.ysch",I(100)),("r.xasp",F(&[1.])),("r.yasp",F(&[1.]))];
+    scene.extend(picture);
+    // (what belongs to a thing follows it, so the scene stays where it is and the camera's object comes last)
+    let i = made.blocks.iter().position(|b| b.3 == 20).unwrap();
+    made.put(b"SC\0\0", "Scene", 20, &scene);
+    made.blocks.swap_remove(i);
+    let mut data = vec![("lens",F(&[50.])),("sensor_x",F(&[40.])),("sensor_y",F(&[20.])),("clip_start",F(&[0.5])),("ortho_scale",F(&[4.])),("shiftx",F(&[0.1])),("shifty",F(&[0.2]))];
+    data.extend(lens);
+    made.put(b"CA\0\0", "Camera", 120, &data);
+    let mut object = vec![("type",I(11)),("data",P(120)),("loc",F(&[0.5,0.5,10.]))];
+    object.extend(camera);
+    made.object(110, 0, &object);
+    made
+}
+
+#[test]
+fn blend_camera_says_what_it_sees() {
+    let seen = |lens: &[(&str, V)], picture: &[(&str, V)]| {
+        let c = camera(&blend(filmed(&[], lens, picture).file(502)).unwrap()).unwrap();
+        [c.lens, c.shift[0], c.shift[1], c.tall, c.near].map(|v| (v*1000.).round()/1000.)
+    };
+    let upright = [("r.xsch",I(100)),("r.ysch",I(200))];
+    assert_eq!(seen(&[], &[]), [1.25,0.1,0.2,0.5,0.5]);
+    // the lens fills the longer side, or the one that the camera names
+    assert_eq!(seen(&[], &upright), [2.5,0.2,0.4,2.,0.5]);
+    assert_eq!(seen(&[("sensor_fit",I(1))], &upright), [1.25,0.1,0.2,2.,0.5]);
+    assert_eq!(seen(&[("sensor_fit",I(2))], &[]), [1.25,0.05,0.1,0.5,0.5]);
+    // pixels that are not square, and a camera without a vanishing point
+    assert_eq!(seen(&[], &[("r.yasp",F(&[1.5]))]), [1.25,0.1,0.2,0.75,0.5]);
+    assert_eq!(seen(&[("type",I(1))], &[]), [0.25,0.1,0.2,0.5,0.5]);
+
+    let eye = |made: Made| open(made.file(502)).unwrap().eye.is_some();
+    assert!(eye(filmed(&[], &[], &[])));
+    // none; one that looks up, away from all there is; one that sees all around; a picture without a size
+    assert!(!eye(one(How::Storage)) && !eye(filmed(&[("rot",F(&[3.,0.,0.]))], &[], &[])));
+    assert!(!eye(filmed(&[], &[("type",I(2))], &[])) && !eye(filmed(&[], &[], &[("r.xsch",I(0))])) && !eye(filmed(&[], &[("lens",F(&[f32::NAN]))], &[])));
+}
+
+#[test]
+fn blend_camera_looks_at_what_it_is_told_to() {
+    let there = |flag: i64, kind: &str| {
+        let mut made = filmed(&[("loc",F(&[3.,4.,0.])),("constraints.first",P(1))], &[], &[]);
+        made.data("bConstraint", 1, &[("data",P(2)),("flag",I(flag)),("enforce",F(&[1.]))]);
+        if !kind.is_empty() { made.data(kind, 2, &[("tar",P(111))]); }
+        made.object(111, 0, &[("loc",F(&[0.,0.,0.]))]);
+        camera(&blend(made.file(502)).unwrap()).unwrap().axes.map(|a| a.map(|v| (v*10.).round()/10.+0.))
+    };
+    // (z is up in the file and y here)
+    assert_eq!(there(0,"bTrackToConstraint"), [[-0.8,0.,-0.6],[0.,1.,0.],[0.6,0.,-0.8]]);
+    let own = [[1.,0.,0.],[0.,0.,-1.],[0.,1.,0.]];
+    assert_eq!([there(0x200,"bTrackToConstraint"), there(0,"")], [own,own]);
+    // (the shortest way there, from looking down)
+    assert_eq!(there(0,"bDampTrackConstraint")[1..], [[-0.5,-0.8,-0.4],[0.6,0.,-0.8]]);
 }
 
 #[test]

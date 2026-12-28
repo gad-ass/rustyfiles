@@ -1,6 +1,6 @@
-//! An orthographic depth buffer, filled by several threads. Which triangle is seen where is found first; the light is worked out
+//! A depth buffer, filled by several threads: of the whole model without perspective, or of what a camera in it sees (`eye`). Which triangle is seen where is found first; the light is worked out
 //! afterwards, once for each pixel, so its cost depends on the window and not on the model.
-use super::texture;
+use super::{eye::{Eye, View}, texture::{self, Texture}};
 use super::mesh::{Alpha, MAX, Mesh, PLAIN, Point, unpack};
 use crate::look::config::ModelQuality;
 use rf_win::thumbs::Bgra;
@@ -103,12 +103,20 @@ impl Default for Quality {
 }
 
 pub fn draw(mesh: &Mesh, cam: Camera, width: usize, height: usize, still: bool, quality: &Quality, canvas: &mut Canvas) -> Picture {
+    through(mesh, None, cam, width, height, still, quality, canvas)
+}
+
+/// The same, or what a camera in the scene sees: that picture has the camera's proportions, and `cam` turns it from where it stands.
+#[allow(clippy::too_many_arguments)]
+pub fn through(mesh: &Mesh, eye: Option<&Eye>, cam: Camera, width: usize, height: usize, still: bool, quality: &Quality, canvas: &mut Canvas) -> Picture {
+    let (width, height) = eye.map_or((width, height), |e| e.size(width, height));
     let samples = if still { quality.samples } else { 1 };
     // side by side, and one over the other
     let (kx, ky) = match samples { 4.. => (2,2), 2..4 => (2,1), _ => (1,1) };
     let k = kx*ky;
     let (w, h) = (width.max(1)*kx, height.max(1)*ky);
     let turn = Turn::new(cam);
+    let view = eye.map(|e| View::new(e, cam, w, h));
     // As large as it can be without leaving the picture while it is turned around: the size must not jump with every movement.
     let scale = 0.46 * (width.max(1) as f32/mesh.reach[0].max(0.01)).min(height.max(1) as f32/mesh.reach[1].max(0.01)) * cam.zoom;
     // Depth in the upper half, the triangle's number + 1 in the lower: the larger of two values is the nearer one, whichever thread
@@ -127,9 +135,19 @@ pub fn draw(mesh: &Mesh, cam: Camera, width: usize, height: usize, still: bool, 
         if from >= mesh.triangles.len() { break; }
         let mut done = 0;
         for (i, tri) in mesh.triangles[from..mesh.triangles.len().min(from+SHARE)].iter().enumerate() {
+            let id = (from+i+1) as u64;
+            if let Some(view) = &view {
+                view.pieces(tri, |tri, shares| {
+                    let near = (!view.parallel).then(|| tri.map(|p| p[2]));
+                    let holes = if solid { None } else { Holes::of(mesh, from+i, tri, |uv| shares.map(|s| std::array::from_fn(|k| s[0]*uv[0][k]+s[1]*uv[1][k]+s[2]*uv[2][k]))).map(|h| Holes { near, ..h }) };
+                    done += triangle(tri, id, cam.wire.then_some(ky as f32*0.6), holes, w, h, seen) as i64;
+                });
+                if done > 1<<20 && work.fetch_sub(std::mem::take(&mut done), Relaxed) < 0 { incomplete.store(true, Relaxed); return; }
+                continue;
+            }
             let tri = tri.map(project);
-            let holes = if solid { None } else { Holes::of(mesh, from+i, &tri) };
-            done += triangle(&tri, (from+i+1) as u64, cam.wire.then_some(ky as f32*0.6), holes, w, h, seen) as i64;
+            let holes = if solid { None } else { Holes::of(mesh, from+i, &tri, |uv| uv) };
+            done += triangle(&tri, id, cam.wire.then_some(ky as f32*0.6), holes, w, h, seen) as i64;
             if done > 1<<20 && work.fetch_sub(std::mem::take(&mut done), Relaxed) < 0 { incomplete.store(true, Relaxed); return; }
         }
         if work.fetch_sub(done, Relaxed) < 0 { incomplete.store(true, Relaxed); return; }
@@ -141,7 +159,10 @@ pub fn draw(mesh: &Mesh, cam: Camera, width: usize, height: usize, still: bool, 
 
     let mut data = vec![0u8; width.max(1)*height.max(1)*4];
     let row = width.max(1)*4;
-    let hollow = Hollow::new(w, h, kx, ky, scale);
+    let hollow = match &view {
+        Some(view) => Hollow { far: !view.parallel, ..Hollow::new(w, h, kx, ky, view.scale()/kx as f32) },
+        None => Hollow::new(w, h, kx, ky, scale),
+    };
     // Small shares: the model seldom fills the whole height. Several lines at once, as neighbours show the same triangles.
     const LINES: usize = 8;
     let shares = Mutex::new(data.chunks_mut(row*LINES).enumerate());
@@ -164,7 +185,10 @@ pub fn draw(mesh: &Mesh, cam: Camera, width: usize, height: usize, still: bool, 
                     let mut color = |id: u32, x: f32, y: f32| {
                         if cam.wire { return [0.24,0.61,0.94]; }
                         let kept = &mut kept[id as usize%KEPT];
-                        if kept.0 != id { *kept = (id, Some(Face::new(mesh, id as usize-1, &project, &turn))); }
+                        if kept.0 != id { *kept = (id, Some(match &view {
+                            Some(view) => Face::through(mesh, id as usize-1, view),
+                            None => Face::new(mesh, id as usize-1, &project, &turn),
+                        })); }
                         kept.1.as_ref().unwrap().color(x, y)
                     };
                     let (sum, hit) = if ids.iter().all(|&id| id == ids[0]) {
@@ -201,7 +225,9 @@ pub fn draw(mesh: &Mesh, cam: Camera, width: usize, height: usize, still: bool, 
 ///
 /// Each pair of them is in another direction and at another distance, as a few that are equally far show an edge again as steps in the
 /// light beside it. A pixel looks at eight pairs, the one after it at the other eight, and both take what the two have found.
-pub struct Hollow { pairs: [[Pair; 8]; 2], w: usize, h: usize, margin: usize, deep: f32 }
+///
+/// `far`: the depths are one over the distance. Then a part of the distance is what a length of the model is in the other view.
+pub struct Hollow { pairs: [[Pair; 8]; 2], w: usize, h: usize, margin: usize, deep: f32, far: bool }
 
 /// How far to the side, up and in the list of pixels, and what turns a depth over that distance into a slope.
 #[derive(Clone, Copy, Default)]
@@ -225,13 +251,13 @@ impl Hollow {
             pairs[i%2][i/2] = Pair { x: dx, y: dy, step: dy*w as isize+dx, slope: scale/(x*x+y*y).sqrt() };
         }
         // (depths are compared in the model's own size)
-        Self { pairs, w, h, margin: (reach.ceil() as usize+1)*2, deep: if scale > 0. { 2.*reach/scale } else { 0. } }
+        Self { pairs, w, h, margin: (reach.ceil() as usize+1)*2, deep: if scale > 0. { 2.*reach/scale } else { 0. }, far: false }
     }
 
     pub fn at(&self, seen: &[AtomicU64], x: usize, y: usize, before: &mut Option<Found>) -> f32 {
         let depth = near(seen[y*self.w+x].load(Relaxed));
         let (half, other) = match before {
-            Some(b) if x-b.x <= 4 && (b.depth-depth).abs() < self.deep => (1-b.half, b.sum),
+            Some(b) if x-b.x <= 4 && self.between(b.depth,depth).abs() < self.deep => (1-b.half, b.sum),
             _ => (0, self.look(seen, x, y, depth, 1)),
         };
         let sum = self.look(seen, x, y, depth, half);
@@ -239,6 +265,9 @@ impl Hollow {
         let sum = (sum+other)/16.;
         if sum > 0. { 1.-(sum*1.8).min(0.6) } else { 1.-(sum*0.25).max(-0.15) }
     }
+
+    #[inline(always)]
+    fn between(&self, there: f32, here: f32) -> f32 { if self.far { (there-here)/here } else { there-here } }
 
     fn look(&self, seen: &[AtomicU64], x: usize, y: usize, here: f32, half: usize) -> f32 {
         let (w, h, m) = (self.w, self.h, self.margin);
@@ -250,7 +279,7 @@ impl Hollow {
             let (a, b) = (seen[at.wrapping_add_signed(p.step)].load(Relaxed), seen[at.wrapping_add_signed(-p.step)].load(Relaxed));
             // The background is not near and not far. One side alone would make a groove of every slope that ends there.
             if a == 0 || b == 0 { continue; }
-            let (a, b) = (near(a)-here, near(b)-here);
+            let (a, b) = (self.between(near(a),here), self.between(near(b),here));
             // What is far in front or behind does not touch this place and takes no light from it.
             let far = a.abs().max(b.abs())/self.deep;
             if far >= 1. { continue; }
@@ -283,7 +312,12 @@ struct Face<'a> {
     normals: [Point; 3],
     flat: bool,
     color: [f32; 3],
+    /// Seen by a camera in the scene.
+    seen: Option<Seen<'a>>,
 }
+
+/// How to find the shares in a pixel then, the texture, and how many pixels (twice) the triangle would have at the distance 1.
+struct Seen<'a> { rows: [Point; 3], texture: Option<&'a Texture>, area: f32 }
 
 impl<'a> Face<'a> {
     fn new(mesh: &'a Mesh, i: usize, project: &impl Fn(Point) -> Point, turn: &Turn) -> Self {
@@ -295,33 +329,58 @@ impl<'a> Face<'a> {
         let mut own = unit([s[1]*t[2]-s[2]*t[1], s[2]*t[0]-s[0]*t[2], s[0]*t[1]-s[1]*t[0]]);
         // Both sides of a face are lit: files often have them the wrong way round, and a preview has to show what is there.
         if own[2] < 0. { own = own.map(|v| -v); }
+        let mut face = Self::of(mesh, i, own, area.abs(), |n| turn.point(n));
+        face.a = a;
+        face.shares = [v/area, -u/area, -y/area, x/area];
+        face
+    }
+
+    fn through(mesh: &'a Mesh, i: usize, view: &View) -> Self {
+        let (rows, area, own) = view.face(&mesh.triangles[i]);
+        let mut face = Self::of(mesh, i, own, area, |n| view.direction(n));
+        face.seen = Some(Seen { rows, texture: face.picture.and_then(|_| mesh.texture_of(i)), area });
+        face
+    }
+
+    /// `own`: where it faces; `area`: its pixels, twice.
+    fn of(mesh: &'a Mesh, i: usize, own: Point, area: f32, turn: impl Fn(Point) -> Point) -> Self {
         let mut flat = true;
         let normals = if mesh.normals.is_empty() { mesh.smooth.get().and_then(|n| n.get(i)) } else { mesh.normals.get(i) }.copied().unwrap_or_default().map(|n| {
             if n == 0 { return own; }
-            let n = turn.point(unpack(n));
+            let n = turn(unpack(n));
             flat = false;
             if n[0]*own[0]+n[1]*own[1]+n[2]*own[2] < 0. { n.map(|v| -v) } else { n }
         });
         let material = mesh.materials.get(mesh.material.get(i).copied().unwrap_or(0) as usize);
-        let texture = material.and_then(|m| m.texture).and_then(|t| mesh.textures[t].get()?.as_ref());
+        let texture = mesh.texture_of(i);
         let color = material.filter(|m| texture.is_some() || m.texture.is_none()).map_or(PLAIN, |m| m.color);
         let picture = texture.zip(mesh.uv.get(i)).map(|(t, &uv)| {
-            (t.level(turned(&uv), area.abs()), uv)
+            (t.level(turned(&uv), area), uv)
         });
-        let mut face = Self { a, picture, shares: [v/area, -u/area, -y/area, x/area], normals, flat, color };
+        let mut face = Self { a: [0.; 3], picture, shares: [0.; 4], normals, flat, color, seen: None };
         if flat && picture.is_none() { face.color = light(own, color); }
         face
     }
 
     fn color(&self, x: f32, y: f32) -> [f32; 3] {
         if self.flat && self.picture.is_none() { return self.color; }
-        let (dx, dy, [bx,by,cx,cy]) = (x-self.a[0], y-self.a[1], self.shares);
-        // (a pixel at the edge lies a little outside)
-        let b = (dx*bx+dy*by).max(0.).min(1.);
-        let c = (dx*cx+dy*cy).min(1.-b).max(0.);
+        let mut picture = self.picture;
+        let (b, c) = if let Some(seen) = &self.seen {
+            let [a,b,c] = seen.rows.map(|r| (r[0]*x+r[1]*y+r[2]).max(0.));
+            // (one over the distance)
+            let near = a+b+c;
+            // A floor goes from the feet to the horizon: each pixel has its own size of the picture on it.
+            if let (Some((level, uv)), Some(texture)) = (&mut picture, seen.texture) { *level = texture.level(turned(uv), seen.area*near*near*near); }
+            (b/near, c/near)
+        } else {
+            let (dx, dy, [bx,by,cx,cy]) = (x-self.a[0], y-self.a[1], self.shares);
+            // (a pixel at the edge lies a little outside)
+            let b = (dx*bx+dy*by).max(0.).min(1.);
+            (b, (dx*cx+dy*cy).min(1.-b).max(0.))
+        };
         let [n,o,p] = &self.normals;
         let mut color = self.color;
-        if let Some((level, [d,e,f])) = self.picture {
+        if let Some((level, [d,e,f])) = picture {
             let [u,v] = std::array::from_fn(|k| d[k]*(1.-b-c)+e[k]*b+f[k]*c);
             let [r,g,b] = texture::color(level,u,v);
             color = [color[0]*r, color[1]*g, color[2]*b];
@@ -353,10 +412,13 @@ struct Holes<'a> {
     /// Less than this is nothing. None: a share of the pixels, as many as there is alpha, is drawn.
     cut: Option<f32>,
     share: f32,
+    /// One over the distance of each corner, if that counts.
+    near: Option<Point>,
 }
 
 impl<'a> Holes<'a> {
-    fn of(mesh: &'a Mesh, i: usize, &[a,b,c]: &[Point; 3]) -> Option<Self> {
+    /// `part`: the places in the picture of these corners, from those of the whole triangle.
+    fn of(mesh: &'a Mesh, i: usize, &[a,b,c]: &[Point; 3], part: impl Fn([[f32; 2]; 3]) -> [[f32; 2]; 3]) -> Option<Self> {
         let material = &mesh.materials[mesh.material.get(i).copied().unwrap_or(0) as usize];
         let read = |t: usize| mesh.textures[t].get()?.as_ref();
         let picture = material.texture.and_then(read);
@@ -369,14 +431,19 @@ impl<'a> Holes<'a> {
             Alpha::Picture(t) => (Some(read(t)?), Some(0.5), 1.),
         };
         let shape = picture.zip(mesh.uv.get(i)).map(|(t, &uv)| {
+            let uv = part(uv);
             let pixels = ((b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0])).abs();
             (t.level(turned(&uv), pixels), t.alpha, uv)
         });
-        Some(Self { shape, cut, share })
+        Some(Self { shape, cut, share, near: None })
     }
 
     #[inline(always)]
     fn there(&self, x: usize, y: usize, a: f32, b: f32, c: f32) -> bool {
+        let (a, b, c) = match self.near {
+            Some(n) => { let (a, b, c) = (a*n[0], b*n[1], c*n[2]); let all = a+b+c; (a/all, b/all, c/all) }
+            None => (a, b, c),
+        };
         let alpha = self.share * self.shape.map_or(1., |(level, own, [p,q,r])| {
             let [u,v] = std::array::from_fn(|k| p[k]*a+q[k]*b+r[k]*c);
             texture::alpha(level,own,u,v)

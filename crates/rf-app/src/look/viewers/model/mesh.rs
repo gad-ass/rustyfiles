@@ -155,6 +155,12 @@ impl Mesh {
         std::thread::scope(|s| { for _ in 1..self.sources.len().min(4) { s.spawn(work); } work(); });
     }
 
+    /// The picture on a triangle, once it is read.
+    pub fn texture_of(&self, i: usize) -> Option<&Texture> {
+        let material = self.materials.get(self.material.get(i).copied().unwrap_or(0) as usize)?;
+        self.textures[material.texture?].get()?.as_ref()
+    }
+
     /// The memory it takes, its pictures included.
     pub fn bytes(&self) -> usize {
         let smooth = self.smooth.get().map_or(0, Vec::len);
@@ -190,7 +196,13 @@ impl Mesh {
 
     /// Brought to the size of 1 around what is looked at.
     pub(super) fn framed(mut self) -> Result<Self> {
-        let mesh = &mut self;
+        self.frame()?;
+        Ok(self)
+    }
+
+    /// The same, and it says what everything was moved and then divided by.
+    pub(super) fn frame(&mut self) -> Result<(Point, f32)> {
+        let mesh = self;
         // a broken corner costs its triangle, not the whole model
         for t in &mut mesh.triangles { if !t.iter().flatten().all(|v| v.abs() < 1e25) { *t = [[f32::NAN; 3]; 3]; } }
         let (centre, extent, looked_at) = frame(&mesh.triangles).context("size")?;
@@ -205,7 +217,7 @@ impl Mesh {
                 }
             }
         }
-        Ok(self)
+        Ok((centre, extent))
     }
 
     /// Triangles that are made here and not read, each with where it faces at its corners.
