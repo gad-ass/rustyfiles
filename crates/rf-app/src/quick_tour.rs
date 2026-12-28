@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui::*;
-use rf_ui::{FluentBuilder as _, Icon, IconName as L, h_flex, tokens::icon, v_flex};
+use rf_ui::{Icon, IconName as L, h_flex, tokens::icon, v_flex};
 
 use crate::settings::{self, Settings};
 use crate::theme::{self, Palette};
@@ -294,6 +294,32 @@ fn keep(s: &mut Settings) {
     s.filter_arrow_navigation = false;
 }
 
+/// What the card of `step` ends with.
+fn buttons(step: Step, p: &Palette) -> Div {
+    // (each with a hover of its own: an element takes one, a second is a panic in a debug build)
+    let link = |id: &'static str, label: &'static str, run: fn(&mut Window, &mut App)| {
+        let look = div().id(id).px_3().py_1p5().rounded(theme::RADIUS_SM).text_sm().text_color(p.text_secondary).cursor_pointer();
+        look.child(label).on_click(move |_, window, cx| run(window, cx))
+    };
+    let row = h_flex().gap_1().justify_end();
+    if step == Step::Done {
+        let keep_it = link("tour-keep", t!("Açık kalsın"), |window, cx| {
+            settings::update(cx, keep);
+            end(window, cx);
+        });
+        row.child(link("tour-close", t!("Hayır, kapat"), end).hover(|d| d.bg(p.hover)))
+            .child(keep_it.bg(p.accent).text_color(p.accent_text).hover(|d| d.opacity(0.9)))
+    } else {
+        let skip = link("tour-skip", t!("Atla"), |window, cx| {
+            if let Some(t) = cx.default_global::<Running>().0.as_mut() {
+                t.progress.next();
+            }
+            window.refresh();
+        });
+        row.child(link("tour-end", t!("Turu bitir"), end).hover(|d| d.bg(p.hover))).child(skip.hover(|d| d.bg(p.hover)))
+    }
+}
+
 /// The card, in the window the tour runs in while its tab shows the practice folder. `folder`: what the front tab shows, `tabs`: what
 /// all of them do. A window whose tabs have all left the folder has ended the tour.
 pub fn card(workspace: EntityId, folder: Option<&Path>, tabs: &[PathBuf], p: &Palette, cx: &mut App) -> Option<AnyElement> {
@@ -315,30 +341,6 @@ pub fn card(workspace: EntityId, folder: Option<&Path>, tabs: &[PathBuf], p: &Pa
     }
     let (title, line) = text(step, part, &crate::keymap_editor::pretty(&preview_keys(cx)));
     let dots = STEPS.iter().enumerate().map(|(i, _)| div().h(px(4.)).flex_1().rounded_full().bg(if i <= at { p.accent } else { p.border }));
-    let link = |id: &'static str, label: &'static str, run: fn(&mut Window, &mut App)| {
-        let look = div().id(id).px_3().py_1p5().rounded(theme::RADIUS_SM).text_sm().text_color(p.text_secondary).cursor_pointer().hover(|d| d.bg(p.hover));
-        look.child(label).on_click(move |_, window, cx| run(window, cx))
-    };
-    let buttons = h_flex().gap_1().justify_end().map(|d| {
-        if step == Step::Done {
-            d.child(link("tour-close", t!("Hayır, kapat"), end)).child(
-                link("tour-keep", t!("Açık kalsın"), |window, cx| {
-                    settings::update(cx, keep);
-                    end(window, cx);
-                })
-                .bg(p.accent)
-                .text_color(p.accent_text)
-                .hover(|d| d.opacity(0.9)),
-            )
-        } else {
-            d.child(link("tour-end", t!("Turu bitir"), end)).child(link("tour-skip", t!("Atla"), |window, cx| {
-                if let Some(t) = cx.default_global::<Running>().0.as_mut() {
-                    t.progress.next();
-                }
-                window.refresh();
-            }))
-        }
-    });
     Some(
         v_flex()
             .id("quick-tour")
@@ -365,7 +367,7 @@ pub fn card(workspace: EntityId, folder: Option<&Path>, tabs: &[PathBuf], p: &Pa
                     .child(div().font_weight(FontWeight::SEMIBOLD).child(title)),
             )
             .child(div().text_sm().whitespace_normal().text_color(p.text_secondary).child(line))
-            .child(buttons)
+            .child(buttons(step, p))
             .into_any_element(),
     )
 }
@@ -373,7 +375,7 @@ pub fn card(workspace: EntityId, folder: Option<&Path>, tabs: &[PathBuf], p: &Pa
 #[cfg(test)]
 mod tests {
     // (by name: `gpui::*` brings its own `test`)
-    use super::{Did, FILES, FOLDER, PathBuf, Progress, Settings, Step, keep, make, remove};
+    use super::{Did, FILES, FOLDER, Palette, PathBuf, Progress, STEPS, Settings, Step, buttons, keep, make, remove};
 
     fn found(query: &str, first: &str) -> Did {
         Did::Found { query: query.into(), first: (!first.is_empty()).then(|| first.to_string()) }
@@ -435,6 +437,14 @@ mod tests {
         let near = rf_core::loose::Loose::new("projrep").unwrap();
         assert!(near.rank(FILES[0].0).is_some());
         assert_eq!(FILES.iter().filter(|(n, _)| near.rank(n).is_some()).count(), 1);
+    }
+
+    /// The last card gave one button two hovers, which ends a debug build of the program.
+    #[test]
+    fn every_card_has_its_buttons() {
+        for step in STEPS {
+            buttons(step, &Palette::dark());
+        }
     }
 
     #[test]
