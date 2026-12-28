@@ -4,7 +4,7 @@
 #[cfg(target_os = "linux")]
 use crate::gpui_platform_windows;
 use crate::t;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use futures::channel::oneshot;
 use rf_ui::input::{InputEvent, InputState};
@@ -187,6 +187,42 @@ pub(crate) fn classic_extra_shown(id: u32, background: bool, mp: &crate::setting
 /// of them, or the box opens in an inactive window with no selection and no caret.
 fn classic_outcome_opens_rename(outcome: &MenuOutcome) -> bool {
     matches!(outcome, MenuOutcome::Rename | MenuOutcome::NewFolder | MenuOutcome::NewFile(_) | MenuOutcome::Custom(MENU_NEW_FOLDER | MENU_NEW_TEXT))
+}
+
+/// The name that `from` is to get when `name` was typed: `name` itself when it is free (a change of case alone is), or else the first
+/// free "name (2)", when the user says yes to it, as Explorer asks (issue 7160). The disk is asked again after each answer, since the
+/// name offered can be taken while the question is open. `None`: the item keeps the name it has.
+pub(crate) async fn settle_taken_name(from: &Path, name: String, is_dir: bool, handle: AnyWindowHandle, cx: &mut AsyncApp) -> Option<String> {
+    let mut name = name;
+    loop {
+        let (src, wanted) = (from.to_path_buf(), name.clone());
+        let (clash, free) = cx
+            .background_spawn(async move {
+                let dst = src.with_file_name(&wanted);
+                let case_only = src.to_string_lossy().to_lowercase() == dst.to_string_lossy().to_lowercase();
+                let exists = |p: &Path| std::fs::symlink_metadata(exact(p)).is_ok();
+                if case_only || !exists(&dst) {
+                    return (false, None);
+                }
+                (true, rf_core::rename::free_name(&wanted, is_dir, |n| exists(&src.with_file_name(n))))
+            })
+            .await;
+        if !clash {
+            return Some(name);
+        }
+        let title = t!("Yeniden adlandır");
+        let Some(free) = free else {
+            let msg = format!("{name}\n\n{}", t!("Bu adda bir öğe zaten var. Başka bir ad deneyin."));
+            let _ = handle.update(cx, |_, window, cx| crate::prompt::notice(title, msg, window, cx));
+            return None;
+        };
+        let msg = t!("“{name}” adında bir öğe zaten var.\n\nBunun yerine “{free}” adı verilsin mi?").replace("{free}", &free).replace("{name}", &name);
+        let answer = handle.update(cx, |_, window, cx| crate::prompt::ask(title, msg, window, cx)).ok()?;
+        if !answer.await.unwrap_or(false) {
+            return None;
+        }
+        name = free;
+    }
 }
 
 /// Our "in use" window, for `path` that another program holds (the shell showed its own "File In Use" / "Folder In Use"): it names
@@ -1712,11 +1748,11 @@ impl FolderView {
         if !new_name.is_empty() && new_name != old {
             if let Some(dir) = self.parent_of(ei).map(|d| d.to_path_buf()) {
                 let from = dir.join(&old);
-                let to = dir.join(&new_name);
+                let is_dir = self.entry(ei).is_dir();
                 self.set_reselect_renamed(new_name.clone());
                 // (the row shows the new name at once, not the old one until the watcher has seen the rename)
                 self.show_renamed(&old, &new_name);
-                let confirm_rx = confirm_extension_change(&old, &new_name, self.entry(ei).is_dir(), window, cx);
+                let confirm_rx = confirm_extension_change(&old, &new_name, is_dir, window, cx);
                 quiet = confirm_rx.is_none();
                 let handle = window.window_handle();
                 let (f2, n2) = (from.clone(), new_name.clone());
@@ -1727,21 +1763,23 @@ impl FolderView {
                             return;
                         }
                     }
-                    // Another item already has that name (a case-only change is fine): say so
-                    // plainly instead of the shell's "parameter is incorrect".
-                    let (src, dst) = (f2.clone(), f2.with_file_name(&n2));
-                    let clash = cx
-                        .background_spawn(async move {
-                            let case_only = src.to_string_lossy().to_lowercase() == dst.to_string_lossy().to_lowercase();
-                            !case_only && std::fs::symlink_metadata(exact(&dst)).is_ok()
-                        })
-                        .await;
-                    if clash {
-                        let msg = format!("{}\n\n{}", n2, crate::t!("Bu adda bir öğe zaten var. Başka bir ad deneyin."));
-                        let _ = handle.update(cx, |_, window, cx| crate::prompt::notice(crate::t!("Yeniden adlandır"), msg, window, cx));
+                    // Another item already has that name: a free one is offered, instead of the shell's "parameter is incorrect".
+                    let Some(settled) = settle_taken_name(&f2, n2.clone(), is_dir, handle, cx).await else {
                         let _ = this.update(cx, |v, cx| v.rename_failed(cx));
                         return;
+                    };
+                    let to = f2.with_file_name(&settled);
+                    if settled != n2 {
+                        let _ = this.update(cx, |v, cx| {
+                            v.show_renamed(&old, &settled);
+                            // (after Tab the box is on the next item, which stays the selected one)
+                            if v.renaming.is_none() {
+                                v.set_reselect_renamed(settled.clone());
+                            }
+                            cx.notify();
+                        });
                     }
+                    let n2 = settled;
                     // a folder that is renamed: nothing of ours may hold one under it (issue 1236; see `workspace::release_paths`)
                     let _ = cx.update(|cx| crate::workspace::release_paths(std::slice::from_ref(&f2), cx));
                     let ftp = rf_win::ftp::is_remote(&f2);

@@ -336,6 +336,11 @@ pub fn ime_items(modes: bool, tools: usize, switch: bool) -> Vec<Item> {
 
 // ---------------------------------------------------------------- opening and closing
 
+/// For a folder opened from the menu: the screen of the dock the menu stands on (`open_here`).
+fn here(cx: &App) -> Option<super::open_here::Wish> {
+    super::open_here::wish_place(cx.try_global::<MenuHost>()?.mon?, cx)
+}
+
 /// What a right click asks for.
 pub struct MenuRequest {
     /// The island that was clicked (the menu stands above its glass).
@@ -765,7 +770,7 @@ impl MenuView {
             Row::MoreKeyboard => super::panel_parts::open_uri(Page::Language.uri()),
             Row::OpenBin => {
                 rf_win::look::win::allow_any_foreground();
-                super::actions::open_place(rf_win::dock::Place::RecycleBin);
+                super::actions::open_place(rf_win::dock::Place::RecycleBin, here(cx));
             }
             Row::RestoreLastDeleted => super::actions::restore_last_deleted(),
             Row::EmptyBin => {
@@ -775,7 +780,7 @@ impl MenuView {
             }
             Row::OpenDownloads => {
                 rf_win::look::win::allow_any_foreground();
-                super::actions::open_place(rf_win::dock::Place::Downloads);
+                super::actions::open_place(rf_win::dock::Place::Downloads, here(cx));
             }
             Row::HidePlace(p) => {
                 crate::settings::update(cx, move |st| match p {

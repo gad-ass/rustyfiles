@@ -271,6 +271,10 @@ impl Viewer for ModelViewer {
     fn render(&mut self, _: &mut Window, _: &mut App) -> AnyElement {
         self.0.as_ref().map_or_else(|| div().into_any_element(), |v| v.clone().into_any_element())
     }
+    fn keys(&self, cx: &App) -> Vec<&'static str> {
+        // (Home and End stay the list's own when the keys come from there)
+        if self.0.as_ref().is_some_and(|v| v.read(cx).play.is_some()) { vec!["k"] } else { Vec::new() }
+    }
     fn on_key(&mut self, key: &str, mods: &Modifiers, _: &mut Window, cx: &mut App) -> bool {
         !mods.modified() && self.0.as_ref().is_some_and(|v| v.update(cx, |v, cx| v.key(key,cx)))
     }
