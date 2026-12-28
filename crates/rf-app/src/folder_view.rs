@@ -2393,6 +2393,8 @@ pub struct FolderView {
     /// `filter.query` was typed into the filter strip, not the search box: the two share it, and a tab brought back to the front
     /// gives it back to the one that wrote it (it went to the search box, whose closing then emptied the filter).
     pub(crate) query_by_filter: bool,
+    /// The search box's text as it was typed (`filter.query` has "kind:video" as the list of that kind's extensions).
+    typed_query: String,
     /// What the filter strip is set to for this tab (`filter.picks` is what the list makes of it).
     pub(crate) choices: crate::workspace::filter_strip::Choices,
     /// What `filter.picks` was made from; `None` when it is to be made again, as after a change of the tags.
@@ -3010,6 +3012,7 @@ impl FolderView {
             pending_rename: false,
             picking: false,
             query_by_filter: false,
+            typed_query: String::new(),
             choices: Default::default(),
             picks_made_for: None,
             home_press: None,
@@ -7014,7 +7017,9 @@ impl FolderView {
     pub fn set_query(&mut self, q: String, cx: &mut Context<Self>) {
         self.query_by_filter = false;
         // ("kind:video" is the list of that kind's extensions, here as in the search of the subfolders)
-        let q = crate::search_kinds::expand(&q);
+        let typed = q;
+        let q = crate::search_kinds::expand(&typed);
+        self.typed_query = typed;
         if self.filter.query != q {
             self.filter.query = q;
             self.rebuild_visible();
@@ -7025,6 +7030,14 @@ impl FolderView {
     /// The place a search with this `root` was started from, for leaving it.
     pub(crate) fn places_searched(&self, root: PathBuf, cx: &App) -> Location {
         self.places.read(cx).searched(root)
+    }
+
+    /// What the search box searches or searched here, as it was typed (not the text of the filter strip).
+    pub(crate) fn search_text(&self) -> Option<&str> {
+        match self.location() {
+            Location::Search { query, .. } => Some(query),
+            _ => (!self.query_by_filter && !self.filter.query.is_empty()).then_some(&self.typed_query),
+        }
     }
 
     /// The search box while it is typed in: the results under `root` take the folder's place, and each further change takes the

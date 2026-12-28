@@ -1827,6 +1827,14 @@ dock_own_notifications = 3
         assert!(Settings::parse_lenient(&toml::to_string_pretty(&custom).unwrap()).unwrap().dual_pane_status);
     }
 
+    /// The shared address bar is there until the user takes it away.
+    #[test]
+    fn dual_pane_own_address_defaults_off_and_round_trips() {
+        assert!(!Settings::default().dual_pane_own_address);
+        let custom = Settings { dual_pane_own_address: true, ..Default::default() };
+        assert!(Settings::parse_lenient(&toml::to_string_pretty(&custom).unwrap()).unwrap().dual_pane_own_address);
+    }
+
     /// The panes' own Back and Up buttons are a new way of the strip: off until the user turns them on, and kept once on.
     #[test]
     fn pane_nav_buttons_default_off_and_round_trip() {
