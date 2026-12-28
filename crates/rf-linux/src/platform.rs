@@ -1303,6 +1303,18 @@ pub mod editors {
             .collect()
     }
 
+    /// The editors found by name, then the others that a `.desktop` file describes (a text editor or an IDE that opens folders), each
+    /// program once.
+    fn with_desktop_files(mut list: Vec<Editor>, path: &std::ffi::OsStr) -> Vec<Editor> {
+        let same = |a: &Path, b: &Path| a == b || matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b);
+        for (name, exe) in crate::editor_entries::found(path) {
+            if !list.iter().any(|e| same(&e.exe, &exe)) {
+                list.push(Editor { name, exe });
+            }
+        }
+        list
+    }
+
     /// The editors as last found, and whether that was just now. Never waits.
     pub fn peek() -> (Vec<Editor>, bool) {
         let found = FOUND.lock().unwrap_or_else(|e| e.into_inner());
@@ -1311,7 +1323,7 @@ pub mod editors {
 
     /// Looks for them again (blocking): whether the list is another one now.
     pub fn refresh() -> bool {
-        let now = std::env::var_os("PATH").map(|p| on_path(&p)).unwrap_or_default();
+        let now = std::env::var_os("PATH").map(|p| with_desktop_files(on_path(&p), &p)).unwrap_or_default();
         let mut found = FOUND.lock().unwrap_or_else(|e| e.into_inner());
         let changed = found.0 != now;
         *found = (now, Some(Instant::now()));
@@ -1977,6 +1989,9 @@ pub mod fileops {
     }
     /// (Windows only: there a name such as `nul` is a device's; here it is a file like any other)
     pub fn device_named(_p: &Path) -> bool { false }
+    /// (Windows only: here a name that ends with a dot or a space is a name like any other)
+    pub fn refuse_look_alike(_p: &Path) -> anyhow::Result<()> { Ok(()) }
+    pub fn rename_back(path: &Path, new_name: &str) -> anyhow::Result<bool> { rename(path, new_name) }
     /// Gives `path` the name `new_name` in its own folder, as Windows' rename does without a shell window: an item that already
     /// has the name is not replaced (the app asks before; on Linux a change of case only is another name), and a name that would
     /// put the item into another folder is refused. Renaming in a folder, Undo of a rename and the desktop's rename all come here.
@@ -6593,6 +6608,9 @@ pub mod wide {
         String::from_utf16_lossy(&buf[..end])
     }
     pub fn long_path(p: &Path) -> Vec<u16> { wide(p) }
+    /// Every path names its own item here.
+    pub fn exact(path: &Path) -> std::borrow::Cow<'_, Path> { path.into() }
+    pub fn typed_folder(path: &Path) -> std::path::PathBuf { path.to_path_buf() }
     pub fn shell_name<S: AsRef<OsStr>>(s: S) -> Vec<u16> { wide(s) }
 }
 

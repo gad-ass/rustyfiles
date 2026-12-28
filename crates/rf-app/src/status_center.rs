@@ -1726,8 +1726,7 @@ fn render_names(op: &OpState, p: &Palette) -> AnyElement {
                         .min_w_0()
                         .whitespace_nowrap()
                         .overflow_hidden()
-                        .text_ellipsis() // adds "..." for long names
-                        .child(crate::rtl::display_text(n)),
+                        .map(|d| crate::rtl::cut_name(d, crate::rtl::display_text(n))), // adds "..." for long names
                 ),
         );
     }
@@ -1880,7 +1879,8 @@ pub enum ExtractTo {
 /// WHY (Discord, 2026-12-17, 1.3.0-beta.2). With every part selected, each part was extracted as an archive of its own: the same
 /// files several times over, with the question about replacing them for each part after the first.
 fn one_per_set(archives: Vec<std::path::PathBuf>, set_of: &dyn Fn(&std::path::Path) -> Vec<std::path::PathBuf>) -> Vec<std::path::PathBuf> {
-    let key = |p: &std::path::Path| p.to_string_lossy().to_lowercase();
+    // (whatever the case, but on Linux "A.zip" and "a.zip" are two archives: the second was left out)
+    let key = crate::quick_jump::path_key;
     let mut taken = std::collections::HashSet::new();
     let mut out = Vec::new();
     for a in archives {
@@ -1945,8 +1945,12 @@ pub fn extract_pick(cx: &mut App, archives: Vec<std::path::PathBuf>) {
 
 /// Asks for a folder (Windows' folder dialog) and copies the items there: F5 of Total Commander's keys in a tab with one pane.
 pub fn copy_pick(cx: &mut App, sources: Vec<std::path::PathBuf>) {
+    copy_pick_titled(cx, sources, t!("Klasöre kopyala").to_string());
+}
+
+/// [`copy_pick`] with the folder dialog's title given: "Şuraya çıkar…" on items inside an archive asks with its own.
+pub(crate) fn copy_pick_titled(cx: &mut App, sources: Vec<std::path::PathBuf>, title: String) {
     let (tx, rx) = futures::channel::oneshot::channel::<Option<std::path::PathBuf>>();
-    let title = t!("Klasöre kopyala").to_string();
     rf_win::sta::run(move |owner| {
         let _ = tx.send(rf_win::dialogs::pick(owner, &title, rf_win::dialogs::Pick::Folder));
     });
@@ -2103,6 +2107,8 @@ fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
         };
         // (the folder the result goes into: the archive's own, or the one picked; a folder made there is under it)
         noted.note_made(std::slice::from_ref(&into));
+        // (the archive code makes plain calls: into `Studio Inc.` they would write into `Studio Inc` beside it)
+        [&archive, &into].into_iter().try_for_each(|p| fileops::refuse_look_alike(p))?;
         let cancel = t.cancel.clone();
         let mut prog = archive_progress(&t);
         let stop = || cancel.load(Ordering::Relaxed);
@@ -2203,7 +2209,7 @@ fn plan_upload(
             plan.push((s.clone(), name));
             continue;
         };
-        let meta = std::fs::metadata(s).ok();
+        let meta = std::fs::metadata(rf_win::wide::exact(s)).ok();
         let src_dir = meta.as_ref().is_some_and(|m| m.is_dir());
         clashes.push((
             Conflict {
@@ -2223,7 +2229,7 @@ fn plan_upload(
     // overwrote the first (#2190). Reserve the original names before picking numbers for the others.
     for i in duplicates {
         let (s, name) = &mut plan[i];
-        *name = rf_win::remote::kept_name(name, s.is_dir(), &|n| occupied(n, &used));
+        *name = rf_win::remote::kept_name(name, rf_win::wide::exact(s).is_dir(), &|n| occupied(n, &used));
         used.insert(key(name));
     }
     if clashes.is_empty() {
@@ -2337,6 +2343,7 @@ pub fn compress_opts(cx: &mut App, sources: Vec<std::path::PathBuf>, dest: std::
     let (reread, noted) = reread_after();
     start_with(cx, title, move |t| {
         noted.note_made(&dest.parent().map(|p| vec![p.to_path_buf()]).unwrap_or_default());
+        sources.iter().chain([&dest]).try_for_each(|p| fileops::refuse_look_alike(p))?;
         let cancel = t.cancel.clone();
         let mut prog = archive_progress(&t);
         match rf_archive::compress_with(&sources, &dest, format, level, &opts, &mut prog, &|| cancel.load(Ordering::Relaxed)) {
@@ -2353,6 +2360,7 @@ pub fn compress_rar(cx: &mut App, sources: Vec<std::path::PathBuf>, dest: std::p
     let (reread, noted) = reread_after();
     start_with(cx, title, move |t| {
         noted.note_made(&dest.parent().map(|p| vec![p.to_path_buf()]).unwrap_or_default());
+        sources.iter().chain([&dest]).try_for_each(|p| fileops::refuse_look_alike(p))?;
         let cancel = t.cancel.clone();
         let mut prog = archive_progress(&t);
         match rf_archive::compress_rar(&sources, &dest, level, password.as_deref(), &mut prog, &|| cancel.load(Ordering::Relaxed)) {
@@ -3705,6 +3713,30 @@ mod tests {
         assert_eq!(names("ftp://h/", &there), ["report.txt", "report (4).txt", "report (2).txt", "REPORT (5).TXT"]);
     }
 
+    /// Issue 5076's names: `d.` was asked about with the size of the `d` beside it, and a folder `v.` as the file `v`.
+    #[cfg(windows)]
+    #[test]
+    fn an_upload_asks_about_the_item_with_a_dot_at_its_end_and_not_the_one_beside_it() {
+        use rf_core::{Entry, EntryKind};
+        let dir = std::env::temp_dir().join(format!("rf-plan-upload-dot-{}", std::process::id()));
+        let whole = std::path::PathBuf::from(format!(r"\\?\{}", dir.display()));
+        let _ = std::fs::remove_dir_all(&whole);
+        std::fs::create_dir_all(whole.join("v.")).unwrap();
+        for (name, text) in [("v", "beside"), ("d", "beside"), ("d.", "picked one")] {
+            std::fs::write(whole.join(name), text).unwrap();
+        }
+        let there = ["d.", "v."].map(|n| Entry::new(n, EntryKind::File, 9, 0, 0, 0));
+        let asked = std::cell::RefCell::new(Vec::new());
+        let ask = |list: &[rf_win::fastcopy::Conflict]| {
+            asked.borrow_mut().extend(list.iter().map(|c| (c.src_size, c.src_dir)));
+            None
+        };
+        let same = |n: &str| n.to_string();
+        assert!(plan_upload(&[dir.join("d."), dir.join("v.")], std::path::Path::new("sftp://me@h/srv"), &there, &same, &ask).is_none());
+        let _ = std::fs::remove_dir_all(&whole);
+        assert_eq!(*asked.borrow(), [(10, false), (0, true)]);
+    }
+
     /// An upload onto a server asks about the names already there, as a copy on this PC does (#1716: it wrote over them).
     #[test]
     fn an_upload_asks_about_names_already_on_the_server() {
@@ -4365,6 +4397,9 @@ mod one_per_set_tests {
         assert_eq!(got, vec![p(r"C:\d\Film.part1.rar"), p(r"C:\d\other.zip"), p(r"C:\d\backup.7z.001")]);
         // archives that are no parts of a set are all kept, in their order
         assert_eq!(super::one_per_set(vec![p("b.zip"), p("a.zip")], &set_of), vec![p("b.zip"), p("a.zip")]);
+        // two archives that differ in case are two on Linux
+        #[cfg(target_os = "linux")]
+        assert_eq!(super::one_per_set(vec![p("/d/A.zip"), p("/d/a.zip")], &set_of), vec![p("/d/A.zip"), p("/d/a.zip")]);
     }
 }
 
