@@ -384,6 +384,9 @@ pub struct MenuView {
     min_w: f32,
     /// Per-level measured compact widths (keyed by submenu path `open[..lv]`), measured with GPUI's text system (#6489).
     measured_widths: RefCell<BTreeMap<Vec<usize>, f32>>,
+    /// Measures those widths before a level has a window, and keeps the measured labels while the menu is open (`sync_popups` looks at
+    /// every change of the menu, the highlight's included).
+    measuring: WindowTextSystem,
     /// The highlight capsule of each level (keyed by the path of open submenus that leads to it), drawn at every paint of that level.
     glides: RefCell<BTreeMap<Vec<usize>, Glide>>,
     /// The scroll of each level's list (a level taller than the screen scrolls): a submenu opens beside its row where the row is now.
@@ -398,6 +401,8 @@ pub struct MenuView {
 struct PopupState {
     /// After the deadline, keep the visible rows under the pointer when the shell finally answers (issue 1998).
     late_shell: bool,
+    /// Rows can still join the first level: a compact menu keeps its full width for them (`rows_may_join`).
+    full_width: bool,
     /// Where the menu was opened, in screen (logical) coordinates.
     anchor: Point<Pixels>,
     /// The display the menu must stay on.
@@ -552,6 +557,7 @@ fn show_ex(
         original_icons,
         min_w,
         measured_widths: RefCell::new(BTreeMap::new()),
+        measuring: WindowTextSystem::new(cx.text_system().clone()),
         glides: RefCell::new(BTreeMap::new()),
         scrolls: RefCell::new(Vec::new()),
         fits: RefCell::new(Vec::new()),
@@ -600,6 +606,13 @@ fn show_ex(
     view
 }
 
+/// Whether the first level can still get rows after it opened: the shell is late, and its rows go into the menu itself or bring the
+/// held-back "Show more options" with them. A compact menu then opens at its full width: fitted to the rows it has, it would have to
+/// cut the late ones off or change its width under the pointer.
+fn rows_may_join(late_shell: bool, more_held: bool, in_submenu: bool) -> bool {
+    late_shell && (more_held || !in_submenu)
+}
+
 fn has_shell_row(items: &[Item]) -> bool {
     items.iter().any(|item| matches!(item, Item::Sub { items: Sub::Pending { key: "more", .. }, .. }))
 }
@@ -614,9 +627,11 @@ fn present_menu(mut state: HostState, window: &mut Window, cx: &mut App) {
         let area = window.display(cx).map(|d| d.bounds()).unwrap_or_else(|| window.bounds());
         let display = crate::theme::popup_display(window, cx);
         let wins = state.wins.clone();
+        let in_submenu = cx.global::<crate::settings::Settings>().menu.shell_submenu;
         view.update(cx, |m, _| {
             let late_shell = m.first_shell.take().is_some();
-            m.popup = Some(PopupState { anchor, area, display, wins, late_shell });
+            let full_width = rows_may_join(late_shell, m.held.contains_key("more"), in_submenu);
+            m.popup = Some(PopupState { anchor, area, display, wins, late_shell, full_width });
         });
         state.popup = true;
         cx.set_global(Host(Some(state.clone())));
@@ -1012,6 +1027,9 @@ fn sync_popups(view: &Entity<MenuView>, cx: &mut App) -> bool {
         let m = view.read(cx);
         let Some(pp) = &m.popup else { return false };
         let display = pp.display;
+        // Measured before the windows are made. Measured at the first drawing instead, a compact menu opened at the full width, and a
+        // second window at its own width opened over that one: an empty frame, or two of them, before the rows.
+        m.measure_levels(cx);
         let rects = m.layout(pp.area, pp.anchor);
         let wanted: Vec<LevelKey> = rects
             .iter()
@@ -1202,15 +1220,6 @@ impl Render for LevelView {
         let panel = self.menu.update(cx, |m, cx| {
             let levels = m.levels();
             levels.get(level).cloned().map(|items| {
-                let changed = m.measure_level(level, &items, window, cx);
-                if changed && m.popup.is_some() {
-                    let menu = m.popup.as_ref().map(|_| self.menu.clone());
-                    if let Some(menu) = menu {
-                        cx.defer(move |cx| {
-                            let _ = sync_popups(&menu, cx);
-                        });
-                    }
-                }
                 m.render_level(level, &items, &p, Some(vh), cx)
             })
         });
@@ -2231,39 +2240,38 @@ impl MenuView {
         let base = menu_w();
         let w = if crate::settings::compact_menus() {
             let path = self.open.get(..lv).unwrap_or(&self.open);
-            self.measured_widths.borrow().get(path).copied().unwrap_or(base)
+            let fitted = self.measured_widths.borrow().get(path).copied().unwrap_or(base);
+            match self.popup.as_ref().filter(|_| lv == 0) {
+                Some(pp) if pp.full_width => base,
+                // (a row the late shell took away does not make the open menu narrower)
+                Some(pp) if pp.late_shell => pp.wins.borrow().first().map_or(fitted, |(_, key)| fitted.max(f32::from(key.bounds.size.width))),
+                _ => fitted,
+            }
         } else {
             base
         };
         w.max(self.min_w)
     }
 
-    /// Measures level `lv`'s compact width with GPUI's text system using the menu's actual font and size (#6489).
-    /// Returns `true` when the cached width changed.
-    fn measure_level(&self, lv: usize, items: &[Item], window: &Window, cx: &App) -> bool {
+    /// Measures the compact width of every open level with GPUI's text system using the menu's actual font and size (#6489). Needs no
+    /// window, so that a level's window is made at its width.
+    fn measure_levels(&self, cx: &App) {
         if !crate::settings::compact_menus() {
-            return false;
+            return;
         }
-        let mut style = window.text_style();
-        style.font_family = cx.global::<rf_ui::Theme>().font_family.clone();
-        let size = compact_text();
-        let base = menu_w();
-        let scale = crate::settings::text_scale();
-        let quick_count = if lv == 0 { self.quick.len() } else { 0 };
-        let measured = compact_width_from_measure(items, quick_count, base, scale, |text| {
-            if text.is_empty() {
-                return 0.0;
-            }
-            let line = window.text_system().layout_line(text, size, &[style.to_run(text.len())], None);
-            f32::from(line.width)
-        });
-        let path = self.open.get(..lv).unwrap_or(&self.open).to_vec();
-        let mut cache = self.measured_widths.borrow_mut();
-        let changed = cache.get(&path).is_none_or(|&prev| (prev - measured).abs() >= 1.0);
-        if changed {
-            cache.insert(path, measured);
+        let run = TextStyle { font_family: cx.global::<rf_ui::Theme>().font_family.clone(), ..Default::default() };
+        let (size, base, scale) = (compact_text(), menu_w(), crate::settings::text_scale());
+        let mut widths = self.measured_widths.borrow_mut();
+        for (lv, items) in self.levels().iter().enumerate() {
+            let quick_count = if lv == 0 { self.quick.len() } else { 0 };
+            let measured = compact_width_from_measure(items, quick_count, base, scale, |text| {
+                if text.is_empty() {
+                    return 0.0;
+                }
+                f32::from(self.measuring.layout_line(text, size, &[run.to_run(text.len())], None).width)
+            });
+            widths.insert(self.open[..lv].to_vec(), measured);
         }
-        changed
     }
 
     /// Whether the panels are drawn with the opaque `border_1` panel (the in-window fallback and the Solid popups), as
@@ -2403,9 +2411,7 @@ impl Render for MenuView {
         // there. The panels are children of the content, so its corner is taken off their places.)
         let area = rf_ui::root::content_bounds(window);
         let levels = self.levels();
-        for (lv, items) in levels.iter().enumerate() {
-            self.measure_level(lv, items, window, cx);
-        }
+        self.measure_levels(cx);
         let rects = self.layout(area, self.pos);
         let mut panels: Vec<AnyElement> = Vec::new();
         for (lv, (items, r)) in levels.iter().zip(&rects).enumerate() {
@@ -2914,6 +2920,15 @@ mod tests {
         assert!(!super::should_close_submenu_on_leave(true, true, true));
         assert!(!super::should_close_submenu_on_leave(true, false, false));
         assert!(super::should_close_submenu_on_leave(true, false, true));
+    }
+
+    #[test]
+    fn a_compact_menu_keeps_room_only_for_rows_that_can_still_come() {
+        use super::rows_may_join;
+        assert!(!rows_may_join(false, true, false), "the shell answered in time: the rows are all there and were measured");
+        assert!(rows_may_join(true, false, false), "its rows will stand in the menu itself");
+        assert!(rows_may_join(true, true, true), "\"Show more options\" itself may join");
+        assert!(!rows_may_join(true, false, true), "that row is there already and the rest goes into its submenu");
     }
 
     #[test]
