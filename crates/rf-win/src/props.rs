@@ -73,7 +73,7 @@ pub fn media_props(path: &Path) -> Vec<(&'static str, String)> {
             if ext == "dng" { continue; }
         }
         // Shell bit counts can describe a decoded buffer or a RAW thumbnail.
-        if key == PKEY_Image_BitDepth && (rf_convert::is_picture(&ext) || matches!(ext.as_str(), "psb" | "apng")) {
+        if key == PKEY_Image_BitDepth && (rf_convert::is_picture(&ext) || matches!(ext.as_str(), "psb" | "apng" | "hif")) {
             if let Some(bits) = source.depth {
                 let label = if source.float { "Kanal başına bit (kayan nokta)" } else { "Kanal başına bit" };
                 out.push((label, bits.to_string()));

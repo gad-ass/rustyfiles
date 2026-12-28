@@ -1939,6 +1939,8 @@ pub mod fileops {
         pub on_progress: Box<dyn Fn(u32, u32, Option<String>) + Send + Sync>,
         pub cancel: Arc<AtomicBool>,
         pub results: Mutex<Vec<(PathBuf, PathBuf)>>,
+        /// What a move has only copied (the Windows engine tells it; empty here).
+        pub copies: Mutex<std::collections::HashSet<PathBuf>>,
         pub paused: Arc<AtomicBool>,
         pub limit: AtomicU64,
         pub verify: AtomicU8,
@@ -1979,6 +1981,7 @@ pub mod fileops {
                 on_progress,
                 cancel,
                 results: Mutex::new(Vec::new()),
+                copies: Default::default(),
                 paused: Arc::new(AtomicBool::new(false)),
                 limit: AtomicU64::new(0),
                 verify: AtomicU8::new(0),
@@ -4071,16 +4074,17 @@ pub mod handover {
         // A "no" is asked again for a moment: the running one may be between two states (a window closing, one being made). Going on
         // at once made a second rustyfiles with a window of its own, which then lived on in the background (issue 2).
         let mut answer = request(app, message, lim);
-        // Nobody there: this one becomes the first, one launch at a time. Two launches from a cold disk wait for the same blocks and get
-        // here together; both found nobody and both stayed. The one that waited for the lock looks again and finds the other.
-        let _starting = answer.is_err().then(|| start_lock(app));
-        if answer.is_err() {
-            answer = request(app, message, lim);
-        }
         let mut tries = 0;
         while matches!(answer, Ok(Some(false))) && tries < 6 {
             std::thread::sleep(Duration::from_millis(250));
             tries += 1;
+            answer = request(app, message, lim);
+        }
+        // Nobody there: this one becomes the first, one launch at a time. Two launches from a cold disk wait for the same blocks and get
+        // here together; both found nobody and both stayed. The one that waited for the lock looks again and finds the other. (After
+        // the tries above: launches that waited for a leaving one get here together too.)
+        let _starting = answer.is_err().then(|| start_lock(app));
+        if answer.is_err() {
             answer = request(app, message, lim);
         }
         match answer {
@@ -4134,17 +4138,12 @@ pub mod handover {
         fn a_replaced_program_is_noticed() {
             let dir = std::env::temp_dir().join(format!("rf-test-replaced-{}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
-            let exe = dir.join("sleep");
-            std::fs::copy("/bin/sleep", &exe).unwrap();
-            let mut child = std::process::Command::new(&exe).arg("30").spawn().unwrap();
-            let seen = || std::fs::read_link(format!("/proc/{}/exe", child.id())).unwrap();
-            assert!(!replaced(&seen()), "the same file is still there");
-            std::fs::remove_file(&exe).unwrap();
-            assert!(!replaced(&seen()), "uninstalled: nothing newer to leave to");
+            // (what /proc/self/exe says before and after the file is replaced)
+            let (exe, gone) = (dir.join("rustyfiles"), dir.join("rustyfiles (deleted)"));
+            assert!(!replaced(&gone), "uninstalled: nothing newer to leave to");
             std::fs::write(&exe, "new").unwrap();
-            assert!(replaced(&seen()));
-            let _ = child.kill();
-            let _ = child.wait();
+            assert!(!replaced(&exe), "the same file is still there");
+            assert!(replaced(&gone));
             let _ = std::fs::remove_dir_all(&dir);
         }
 
@@ -4175,6 +4174,31 @@ pub mod handover {
                 assert_eq!(firsts, 1);
                 assert!(take_listener(&app).is_some());
             }
+            let _ = std::fs::remove_file(socket_path(&app));
+            let _ = std::fs::remove_file(socket_path(&app).with_extension("lock"));
+        }
+
+        #[test]
+        fn launches_that_wait_for_a_leaving_one_leave_one_first_instance() {
+            let app = format!("rf-test-leaving-{}", std::process::id());
+            let lim = Limits { connect: Duration::from_secs(1), stall: Duration::from_millis(100), exit_wait: Duration::from_secs(1) };
+            // it says "no" to all of them, then it is gone
+            let leaving = listen(&app).unwrap();
+            let gate = std::sync::Barrier::new(4);
+            let firsts = std::thread::scope(|s| {
+                let all: Vec<_> = (0..4).map(|_| s.spawn(|| {
+                    gate.wait();
+                    matches!(acquire_in(&app, "/tmp/some folder", &lim), Role::Primary(_))
+                })).collect();
+                let asked: Vec<_> = (0..4).map(|_| leaving.accept().unwrap().0).collect();
+                drop(leaving);
+                for mut launch in asked {
+                    let _ = launch.write_all(b"no\n");
+                }
+                all.into_iter().map(|t| t.join().unwrap()).filter(|first| *first).count()
+            });
+            assert_eq!(firsts, 1);
+            assert!(take_listener(&app).is_some());
             let _ = std::fs::remove_file(socket_path(&app));
             let _ = std::fs::remove_file(socket_path(&app).with_extension("lock"));
         }
