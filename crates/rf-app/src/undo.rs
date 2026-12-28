@@ -71,7 +71,7 @@ impl History {
             Replay::Redo => self.redo.pop()?,
             Replay::Superseded => return None,
         };
-        if matches!(op, UndoOp::Recycled { .. } | UndoOp::Renamed { .. } | UndoOp::RenamedAll { .. }) {
+        if matches!(op, UndoOp::Recycled { .. } | UndoOp::Renamed { .. } | UndoOp::RenamedAll { .. } | UndoOp::Flattened { .. }) {
             self.pending = Some(action);
         } else if matches!(action, Replay::Redo) {
             self.push_undo(op.clone());
@@ -263,6 +263,20 @@ mod tests {
     }
 
     #[test]
+    fn flatten_history_waits_for_the_files_and_folders_that_came_back() {
+        let mut h = History::default();
+        let mut rec = crate::ops::Flattened::default();
+        rec.removed.push("sub".into());
+        h.push(UndoOp::Flattened { dir: "root".into(), rec });
+        let op = h.begin(Replay::Undo).unwrap();
+        assert!(h.begin(Replay::Redo).is_none());
+        h.publish(Some(op));
+        assert!(matches!(h.begin(Replay::Redo), Some(UndoOp::Flattened { .. })));
+        h.publish(None);
+        assert!(h.begin(Replay::Undo).is_none());
+    }
+
+    #[test]
     fn a_failed_single_rename_does_not_offer_the_inverse() {
         let mut h = History::default();
         h.push(UndoOp::Renamed { from: "a".into(), to: "b".into() });
@@ -410,6 +424,20 @@ fn rename_one(title: &str, from: PathBuf, to: PathBuf, cx: &mut App) {
     });
 }
 
+fn replay_flatten(title: &str, dir: PathBuf, mut rec: crate::ops::Flattened, undo: bool, cx: &mut App) {
+    let name = rf_core::history::display_name(&dir);
+    let mut replay = RenameReplay::default();
+    start_rename(cx, format!("{title} {name}"), move |_| {
+        let r = if undo { crate::ops::unflatten(&mut rec) } else { crate::ops::reflatten(&mut rec) };
+        // Like a bulk rename, a partial Flatten folder needs the same successful moves for tags and for the next Ctrl+Y or Ctrl+Z.
+        let paths = if undo { rec.moves.iter().map(|(old, new)| (new.clone(), old.clone())).collect() } else { rec.moves.clone() };
+        if !rec.moves.is_empty() || !rec.removed.is_empty() {
+            replay.renamed(UndoOp::Flattened { dir, rec });
+        }
+        (paths, r)
+    });
+}
+
 fn undo_op(op: UndoOp, cx: &mut App) {
     match op {
         UndoOp::RenamedAll { dir, pairs } => rename_batch(t!("Geri alınıyor: yeniden adlandırma →"), dir, reversed(&pairs), cx),
@@ -452,13 +480,7 @@ fn undo_op(op: UndoOp, cx: &mut App) {
                 Ok(true)
             }, Some(Box::new(move |_, cx| crate::places::pins_return(cx, &back.lock()))));
         }
-        UndoOp::Flattened { dir, rec } => {
-            let name = rf_core::history::display_name(&dir);
-            start_rename(cx, format!("{} {name}", t!("Geri alınıyor: düzleştirme →")), move |_| {
-                let r = crate::ops::unflatten(&rec);
-                (arrived(rec.moves.into_iter().map(|(old, new)| (new, old)).collect()), r)
-            });
-        }
+        UndoOp::Flattened { dir, rec } => replay_flatten(t!("Geri alınıyor: düzleştirme →"), dir, rec, true, cx),
         UndoOp::Organized { rec } => crate::organizer::undo_run(rec, None, cx),
     }
 }
@@ -479,13 +501,7 @@ pub fn redo(cx: &mut App) {
         UndoOp::Recycled { pairs } => {
             crate::status_center::delete_ex(cx, pairs.into_iter().map(|(orig, _)| orig).collect(), false, DeleteHistory::Redo(RecycleReplay::default()))
         }
-        UndoOp::Flattened { dir, rec } => {
-            let name = rf_core::history::display_name(&dir);
-            start_rename(cx, format!("{} {name}", t!("Yineleniyor: düzleştirme →")), move |_| {
-                let r = crate::ops::reflatten(&rec);
-                (arrived(rec.moves), r)
-            });
-        }
+        UndoOp::Flattened { dir, rec } => replay_flatten(t!("Yineleniyor: düzleştirme →"), dir, rec, false, cx),
         UndoOp::Organized { rec } => crate::organizer::redo_run(rec, cx),
     }
 }

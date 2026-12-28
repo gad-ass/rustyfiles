@@ -581,7 +581,7 @@ impl FolderView {
         if self.location().path().is_some_and(|p| rf_win::network::server_root(p).is_some()) {
             return Vec::new();
         }
-        let paste_ok = crate::ops::cloud_clipboard() || rf_win::clipboard::can_paste();
+        let paste_ok = crate::ops::cloud_clipboard() || crate::archive_view::can_paste();
         if !with_items {
             let paste_ok = paste_ok && !self.lists_shares();
             return vec![
@@ -737,7 +737,7 @@ impl FolderView {
         {
             v.push(bridge_row(me, exe, file.clone()));
         }
-        if explorer_theme && (crate::ops::cloud_clipboard() || rf_win::clipboard::can_paste()) {
+        if explorer_theme && (crate::ops::cloud_clipboard() || crate::archive_view::can_paste()) {
             v.push(
                 Item::action(
                     t!("Yapıştır"),

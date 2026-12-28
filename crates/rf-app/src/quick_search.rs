@@ -1882,16 +1882,19 @@ impl QuickSearch {
             // (the rows of the last letter are not there yet, and their first may be an app: looked at again when they come)
             self.preview_wanted = !self.preview_wanted;
             self.preview_held = self.preview_wanted.then(Instant::now);
+            crate::folder_view::QUICK_LOOK_USED.store(false, std::sync::atomic::Ordering::Relaxed);
         } else if self.items.get(self.selected).is_some_and(|i| matches!(i.target, Target::Path { .. })) {
             self.activate(How::Preview, cx);
             self.preview_held = Some(Instant::now());
+            crate::folder_view::QUICK_LOOK_USED.store(false, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
     /// The preview's own keys were let go: held for a while, they showed it only for that long, as a held Space does in a folder.
     fn preview_let_go(&mut self, cx: &mut Context<Self>) {
         let Some(pressed) = self.preview_held.take() else { return };
-        if (self.previewing || self.preview_wanted) && pressed.elapsed() >= Duration::from_millis(400) && crate::look::config::LookSettings::load().look_hold_to_close {
+        let used = crate::folder_view::QUICK_LOOK_USED.load(std::sync::atomic::Ordering::Relaxed);
+        if (self.previewing || self.preview_wanted) && crate::folder_view::peek_ends(pressed.elapsed(), used) && crate::look::config::LookSettings::load().look_hold_to_close {
             self.preview_wanted = false;
             if self.previewing {
                 self.toggle_preview(cx);
