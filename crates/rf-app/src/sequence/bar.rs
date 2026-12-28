@@ -139,6 +139,8 @@ pub fn bar(player: &Entity<Player>, light: bool, width: f32, cx: &mut App) -> An
         .relative()
         .w_full()
         .h(px(HEIGHT))
+        // (in a pane with more than fits it was pressed flat, and moved when something below it came or went)
+        .flex_shrink_0()
         .px_2()
         .gap_2()
         .items_center()
