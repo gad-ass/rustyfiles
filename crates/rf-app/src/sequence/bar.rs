@@ -544,6 +544,9 @@ fn track(shown: &Shown, c: Colours, accent: Hsla, answer: &Answer) -> AnyElement
                 moved(Ask::Hover(Some(slot_under(ev.position.x, b))), window, cx);
             }
         })
+        // (whatever was used last: GPUI's plain hover is off after every key press, and with Space held the
+        // bubble went out at every key repeat and came back at every move of the mouse)
+        .hover_listener_mode(HoverListenerMode::InputModalityIndependent)
         .on_hover(move |inside, window, cx| {
             if !inside {
                 away(Ask::Hover(None), window, cx);
