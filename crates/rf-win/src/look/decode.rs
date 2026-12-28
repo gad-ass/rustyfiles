@@ -428,6 +428,34 @@ fn wic(path: &Path, max_side: u32) -> anyhow::Result<Decoded> {
     }
 }
 
+/// Why a JPEG XL picture cannot be shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JxlProblem {
+    /// Windows has no JPEG XL codec that works: it comes from the Microsoft Store.
+    NoCodec,
+    /// Not a JPEG XL picture, a damaged one, or a file that cannot be opened.
+    Unreadable,
+}
+
+/// A JPEG XL picture through Windows' codec alone, its longest side at most `max_side`: never the shell's small thumbnail in its place.
+pub fn decode_jxl(path: &Path, max_side: u32) -> Result<Bgra, JxlProblem> {
+    let failed = match wic(path, max_side) {
+        Ok(d) => return d.frames.into_iter().next().map(|(b, _)| b).ok_or(JxlProblem::Unreadable),
+        Err(e) => e,
+    };
+    log::warn!("jpeg xl: {}: {failed:#}", path.display());
+    let whole_header = std::fs::File::open(path).ok().and_then(|f| jxl_size(&mut std::io::BufReader::new(f))).is_some();
+    Err(jxl_problem(failed.downcast_ref::<windows::core::Error>().map(|e| e.code()), whole_header))
+}
+
+/// Windows lists a JPEG XL decoder that does not start until its extension is installed; a Windows without it finds none for the file.
+/// It finds none for a file that is no JPEG XL picture either, so the file's own header has the last word.
+fn jxl_problem(code: Option<windows::core::HRESULT>, whole_header: bool) -> JxlProblem {
+    use windows::Win32::Foundation::{WINCODEC_ERR_COMPONENTINITIALIZEFAILURE, WINCODEC_ERR_COMPONENTNOTFOUND};
+    let no_decoder = code.is_some_and(|c| c == WINCODEC_ERR_COMPONENTINITIALIZEFAILURE || c == WINCODEC_ERR_COMPONENTNOTFOUND);
+    if no_decoder && whole_header { JxlProblem::NoCodec } else { JxlProblem::Unreadable }
+}
+
 /// Kamera RAW dosyasının içine gömülü en büyük JPEG önizleme.
 fn raw_embedded_jpeg(bytes: &[u8], max_side: u32, raw_orientation: u8, manage_jpeg: bool) -> anyhow::Result<Decoded> {
     let mut candidates = Vec::new();
@@ -888,6 +916,31 @@ fn orient_raw_wic(mut decoded: Decoded, orientation: u8, preview_size: Option<(u
     Ok(decoded)
 }
 
+/// One frame per side. Use the pane's orientation and colour handling for ordinary photos.
+/// Large TIFFs can go straight through WIC without reading the entire file into a buffer.
+pub fn comparison_picture(path: &Path, size: u32) -> Option<Bgra> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    if !is_raw(&ext) {
+        if crate::pane_picture::handles(path) {
+            return crate::pane_picture::decode(path, size).ok();
+        }
+        return own_picture_thumbnail(path, size);
+    }
+
+    // Prefer the camera preview. If unavailable, try the installed codec without
+    // buffering the whole RAW or mistaking a shell icon for a photograph.
+    if ext == "cr3" {
+        if let Some(b) = crate::embedded_thumb::thumbnail(path, size) {
+            return Some(b);
+        }
+    } else if let Some(d) = decode_raw_preview(path, size) {
+        return d.frames.into_iter().next().map(|(b, _)| b);
+    }
+    let orientation = raw_container_orientation(path).unwrap_or(1);
+    let d = orient_raw_wic(wic(path, size).ok()?, orientation, None).ok()?;
+    d.frames.into_iter().next().map(|(b, _)| b)
+}
+
 /// A picture's thumbnail from our own decoders alone, its longer side at most `size`, turned upright: for when the shell gives none.
 ///
 /// Bounded on purpose (a private security report, 2026-12-15): this runs for every row of a folder nobody clicked in, so a file is
@@ -990,6 +1043,25 @@ fn decode_full_with_orientation(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_missing_jpeg_xl_codec_is_told_from_a_damaged_file() {
+        use super::{JxlProblem::*, jxl_problem};
+        use windows::Win32::Foundation::{E_FAIL, WINCODEC_ERR_COMPONENTINITIALIZEFAILURE as NOT_STARTED, WINCODEC_ERR_COMPONENTNOTFOUND as NOT_FOUND};
+        for code in [NOT_STARTED, NOT_FOUND] {
+            assert_eq!(jxl_problem(Some(code), true), NoCodec);
+            assert_eq!(jxl_problem(Some(code), false), Unreadable, "no JPEG XL picture: a codec would not help");
+        }
+        assert_eq!(jxl_problem(Some(E_FAIL), true), Unreadable, "the codec is there and gave up on the file");
+        assert_eq!(jxl_problem(None, true), Unreadable);
+        // through Windows, with or without the codec
+        let file = std::env::temp_dir().join(format!("rf-broken-{}.jxl", std::process::id()));
+        std::fs::write(&file, b"not a picture").unwrap();
+        let read = super::decode_jxl(&file, 256).err();
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(read, Some(Unreadable));
+        assert_eq!(super::decode_jxl(&file, 256).err(), Some(Unreadable), "a file that is gone");
+    }
+
     /// 54 bytes that ask for 65,535 x 2,147,483,647 pixels: an error, where the program ended before.
     #[test]
     fn a_header_that_asks_for_terabytes_is_an_error() {

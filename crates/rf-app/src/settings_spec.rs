@@ -878,6 +878,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("sidebar_devices_split", None, Bookkeeping),
     p("whats_new_seen", None, Bookkeeping),
     p("dock_one_switch", None, Bookkeeping),
+    p("dock_bar_before", None, Bookkeeping),
     p("parts_unnamed_in_old_file", None, Bookkeeping),
     p("window", None, Bookkeeping),
     p("window_display", None, Bookkeeping),

@@ -1464,6 +1464,31 @@ pub mod fastcopy {
         pub done: usize,
     }
 
+    /// The two answers of a job that is carried on, as on Windows ([`resume`] does nothing here yet).
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct SourceAway {
+        pub at: PathBuf,
+    }
+    impl std::fmt::Display for SourceAway {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{} is not there; the job is kept", self.at.display())
+        }
+    }
+    impl std::error::Error for SourceAway {}
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ItemsGone {
+        pub kind: Transfer,
+        pub items: Vec<PathBuf>,
+        pub maybe_cut: Vec<PathBuf>,
+    }
+    impl std::fmt::Display for ItemsGone {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{} items are no longer at the source, the rest was done", self.items.len())
+        }
+    }
+    impl std::error::Error for ItemsGone {}
+
     pub fn on_wsl(_p: &Path) -> bool { false }
     pub fn set_journal_dir(_dir: PathBuf) {}
     pub fn interrupted() -> Vec<Interrupted> { Vec::new() }
@@ -2315,7 +2340,7 @@ pub mod foldersize {
                         s.done.store(true, Ordering::Release);
                         s
                     } else {
-                        Slot { seed: shared_cache().provisional(d), ..Default::default() }
+                        Slot { seed: shared_cache().last_known(d), ..Default::default() }
                     }
                 })
                 .collect();
@@ -2457,6 +2482,12 @@ pub mod foldersize {
         pub fn provisional(&self, dir: &Path) -> Option<FolderSize> {
             let g = self.inner.lock().ok()?;
             g.map.get(dir).filter(|e| e.provisional).map(|e| e.size)
+        }
+
+        /// The last size known for `dir`, measured or remembered (issue 7295).
+        pub fn last_known(&self, dir: &Path) -> Option<FolderSize> {
+            let g = self.inner.lock().ok()?;
+            g.map.get(dir).map(|e| e.size)
         }
 
         pub fn insert(&self, dir: &Path, size: FolderSize) {
@@ -3979,6 +4010,9 @@ pub mod handover {
         /// (the return is whether a quit was held back for this request: never here, `Gate::try_leave` holds none back)
         pub fn done(mut self) -> bool { self.answer("ok\n"); false }
         pub fn refuse(mut self) -> bool { trace("first: request refused, the second launch shows it itself"); self.answer("no\n"); false }
+        /// Leaves the second launch waiting until this process has ended: the kernel closes the connection then, which reads as a "no",
+        /// and its next try finds nobody and becomes the first (issue 7293).
+        pub fn until_the_end(self) { std::mem::forget(self); }
     }
     impl Drop for Ack {
         fn drop(&mut self) { let _ = self.answer("ok\n"); }
@@ -4014,6 +4048,17 @@ pub mod handover {
         let mut reply = String::new();
         BufReader::new(&s).read_line(&mut reply).ok()?;
         Some(reply.trim() == "ok")
+    }
+
+    /// Whether an upgrade put another file in place of the program this process runs. A package replaces the file and leaves the process
+    /// alone, so the old version went on in the background and took every launch of the new one (issue 7293).
+    pub fn program_replaced() -> bool { std::env::current_exe().is_ok_and(|exe| replaced(&exe)) }
+    /// `exe` as /proc/self/exe names it: with " (deleted)" once its file is gone. Without a new file there (an uninstall) there is no
+    /// newer version to leave to.
+    fn replaced(exe: &std::path::Path) -> bool {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let Some(path) = exe.as_os_str().as_bytes().strip_suffix(b" (deleted)") else { return false };
+        PathBuf::from(std::ffi::OsString::from_vec(path.to_vec())).is_file()
     }
 
     /// Brings the running window forward: Wayland gives no program that right, Hyprland's own command does.
@@ -4074,6 +4119,24 @@ pub mod handover {
             assert!(matches!(send(&app, "/tmp/some folder", &lim), Some(true)));
             assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "/tmp/some folder");
             let _ = std::fs::remove_file(socket_path(&app));
+        }
+
+        #[test]
+        fn a_replaced_program_is_noticed() {
+            let dir = std::env::temp_dir().join(format!("rf-test-replaced-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let exe = dir.join("sleep");
+            std::fs::copy("/bin/sleep", &exe).unwrap();
+            let mut child = std::process::Command::new(&exe).arg("30").spawn().unwrap();
+            let seen = || std::fs::read_link(format!("/proc/{}/exe", child.id())).unwrap();
+            assert!(!replaced(&seen()), "the same file is still there");
+            std::fs::remove_file(&exe).unwrap();
+            assert!(!replaced(&seen()), "uninstalled: nothing newer to leave to");
+            std::fs::write(&exe, "new").unwrap();
+            assert!(replaced(&seen()));
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_dir_all(&dir);
         }
 
         #[test]
@@ -4551,6 +4614,17 @@ pub mod look {
             pub height: u32,
         }
 
+        /// Why a JPEG XL picture cannot be shown.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum JxlProblem {
+            /// Windows has no JPEG XL codec that works: it comes from the Microsoft Store.
+            NoCodec,
+            /// Not a JPEG XL picture, a damaged one, or a file that cannot be opened.
+            Unreadable,
+        }
+        /// Windows' codec reads these there; nothing here does.
+        pub fn decode_jxl(_path: &Path, _max_side: u32) -> Result<Bgra, JxlProblem> { Err(JxlProblem::Unreadable) }
+
         pub fn is_raw(_ext: &str) -> bool { false }
         pub fn decode_raw_preview(_path: &Path, _max_side: u32) -> Option<Decoded> { None }
         pub fn dimensions(_path: &Path) -> Option<(u32, u32)> { None }
@@ -4602,6 +4676,7 @@ pub mod look {
                 let _ = std::fs::remove_dir_all(&dir);
             }
         }
+        pub fn comparison_picture(_path: &Path, _max_side: u32) -> Option<Bgra> { None }
         pub fn decode_raw_detail(
             _path: &Path,
             _max_side: u32,
