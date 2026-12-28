@@ -1499,6 +1499,27 @@ impl Render for ColumnGhost {
 /// Quick Look is showing (Esc closes it instead of clearing the selection).
 pub static QUICK_LOOK_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The preview was pressed with the pointer since the key that opened it went down (`ToApp::Used`): it is in use, and letting the
+/// key go does not close it (issue 404).
+pub static QUICK_LOOK_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether letting go of the key that opened the preview closes it: held to peek, and not `used` meanwhile.
+pub(crate) fn peek_ends(held: std::time::Duration, used: bool) -> bool {
+    held >= std::time::Duration::from_millis(400) && !used
+}
+
+#[cfg(test)]
+mod peek_tests {
+    use std::time::Duration;
+
+    #[test]
+    fn a_preview_in_use_outlives_the_space_that_opened_it() {
+        assert!(super::peek_ends(Duration::from_millis(900), false), "held to peek, then let go");
+        assert!(!super::peek_ends(Duration::from_millis(900), true), "clicked in the meantime");
+        assert!(!super::peek_ends(Duration::from_millis(120), false), "a short press only opens it");
+    }
+}
+
 /// Filter + sort + grouping result, computable on any thread.
 struct View {
     visible: Vec<u32>,
@@ -2566,6 +2587,9 @@ pub struct FolderView {
     _slow_task: Option<Task<()>>,
     /// Where a left-button press started on a row (for drag-out detection).
     drag_origin: Option<RowPress>,
+    /// Linux: the press that has just become a drag, by its entry, and the files it drags (see [`file_drag_source`]).
+    #[cfg(target_os = "linux")]
+    own_drag: Option<(u32, ExternalPaths)>,
     /// Windows' own menu (Shift and a right click) is open over this list: the items' details cards are held back, as they are
     /// under our own menu (issue 310: the card of the item under the pointer stood behind that menu).
     pub(crate) native_menu: bool,
@@ -3039,6 +3063,8 @@ impl FolderView {
             net_place: Default::default(),
             _rename_sub: None,
             drag_origin: None,
+            #[cfg(target_os = "linux")]
+            own_drag: None,
             native_menu: false,
             prepared_menu: None,
             prefetch_serial: 0,
@@ -3563,6 +3589,16 @@ impl FolderView {
         self.column_cache.insert(dir, Arc::new(rows));
     }
 
+    /// What a listing without a single item says.
+    fn empty_text(&self) -> &'static str {
+        // (a search that found nothing is no empty folder)
+        if self.filter.query.is_empty() && self.filter.picks.is_empty() && !matches!(self.location(), Location::Search { .. }) {
+            t!("Bu klasör boş")
+        } else {
+            t!("Eşleşen öğe yok")
+        }
+    }
+
     /// The rows a side column showed of the list's folder, while the list itself is still being read and has none.
     fn rows_until_read(&self) -> Option<Arc<Vec<Entry>>> {
         if self.view_mode != ViewMode::Columns || !self.loading || !self.visible.is_empty() {
@@ -3744,7 +3780,7 @@ impl FolderView {
                     )
                     .on_mouse_down(MouseButton::Middle, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.middle_open(vi, ev.modifiers.shift, ev.position, cx)))
                     .when_some(self.path_of(ei), |d, path| file_drop_target(d, path, is_dir, &p, Some(cx.entity().downgrade())))
-                    .map(|d| file_drag_source(d, cx))
+                    .map(|d| file_drag_source(d, self.own_drag(ei), cx))
                     .on_hover(cx.listener(move |this, on: &bool, window, cx| {
                         this.item_hover(vi, *on, window, cx);
                         if hover_select {
@@ -3834,11 +3870,13 @@ impl FolderView {
         // `cursor_next` alone would make the right-hand column vanish. Keep the last shown child
         // folder while the current folder is unchanged.
         // (nothing selected, that is: beside a selected file no folder's column stands)
-        let nothing_selected = self.cursor_entry().is_none();
+        // (with Settings → "Keep the next columns open" on only: off, an empty click closes them, as it says there; issue 7353)
+        let keep = self.cursor_entry().is_none() && cx.global::<crate::settings::Settings>().column_view_keep_open;
         let next_dir = cursor_next.clone().or_else(|| {
             self.col_blank_next
                 .as_ref()
-                .filter(|_| nothing_selected)
+                // (nor after the last item is gone: the folder shown there was one of them)
+                .filter(|_| keep && !self.visible.is_empty())
                 .filter(|(parent, _)| Some(parent.as_path()) == cur.as_deref())
                 .map(|(_, child)| child.clone())
         });
@@ -3915,6 +3953,9 @@ impl FolderView {
                         .size_full()
                         .p_1(),
                 )
+                .when(count == 0 && !self.loading, |d| {
+                    d.child(div().absolute().inset_0().child(empty_state(p, L::FolderOpen, self.empty_text().to_string(), "")))
+                })
                 // the thin scrollbar of the other layouts (issue 560)
                 .when(count > 0, |d| d.child(Scrollbar::list("col-cur-scrollbar", &self.scroll, scrollbar_mode())))
                 .into_any_element()
@@ -8680,7 +8721,7 @@ impl FolderView {
             )
             .on_mouse_down(MouseButton::Middle, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.middle_open(vi, ev.modifiers.shift, ev.position, cx)))
             .when_some(self.path_of(ei), |d, path| file_drop_target(d, path, e.is_dir(), &p, Some(cx.entity().downgrade())))
-            .map(|d| file_drag_source(d, cx))
+            .map(|d| file_drag_source(d, self.own_drag(ei), cx))
             // Settings → "Select files and folders on hover"; in a sliced row the tile's fill follows the whole tile.
             .on_hover(cx.listener(move |this, on: &bool, window, cx| {
                 let sliced = part.is_some();
@@ -8881,6 +8922,10 @@ impl FolderView {
         let from_rows = boxes_from_rows(self.view_mode, s.row_selection_box, s.details_box_in_columns);
         let band = row_press_band(self.view_mode, on_name || on_icon || on_text, was_selected, from_rows, plain);
         self.side_press = None;
+        #[cfg(target_os = "linux")]
+        {
+            self.own_drag = None;
+        }
         self.drag_origin = Some(RowPress { origin: ev.position, item: ei, open_on_release: plain && single && !second, on_release, band });
         // Explorer: a click on the name of the item that was already the only one selected
         // renames it, once the double-click time passes without a second click or a drag
@@ -9323,14 +9368,9 @@ impl FolderView {
             self.clear_reselect();
             self.place_back = self.col_scrolls.get(&dir).map(|h| (dir.clone(), h.0.borrow().base_handle.offset().y));
             self.col_no_autoselect = Some(dir.clone());
-            // Activating an ancestor column by clicking its empty space clears the selection;
-            // keep the folder that was shown to its right (the previous current folder).
-            if let Some(c) = self.current_dir()
-                && c.parent() == Some(dir.as_path())
-            {
-                self.col_blank_next = Some((dir.clone(), c));
-            }
             self.navigate(Location::Path(dir), cx);
+            // (the second click comes in the listing this one opened: without this no double click went up here)
+            self.first_click = self.first_click.take().map(|f| f.in_listing(self.load_serial));
         } else if !double {
             self.finish_col_pick(cx);
         } else if cx.global::<crate::settings::Settings>().double_click_up && !(ev.modifiers.control && self.ctrl_double_on(cx)) {
@@ -9410,6 +9450,12 @@ impl FolderView {
             self.slow_click = None;
             self.hover_pick = None;
             self.start_drag_out(grabbed, window, cx);
+            #[cfg(target_os = "linux")]
+            if let Some(ExternalDragPayload::Files(files)) = self.drag_out_payload() {
+                let paths = crate::ops::from_grabbed(files.entries().iter().map(|(p, _)| p.clone()).collect(), self.path_of(grabbed).as_ref());
+                self.own_drag = Some((grabbed, ExternalPaths(paths.into_iter().collect())));
+                cx.notify();
+            }
         }
     }
 
@@ -9701,7 +9747,7 @@ impl FolderView {
             return;
         }
         let Some(pressed) = self.space_hold.take() else { return };
-        if pressed.elapsed() >= std::time::Duration::from_millis(400)
+        if peek_ends(pressed.elapsed(), QUICK_LOOK_USED.load(Ordering::Relaxed))
             && QUICK_LOOK_OPEN.load(Ordering::Relaxed)
             && crate::look::config::LookSettings::load().look_hold_to_close
         {
@@ -9775,6 +9821,7 @@ impl FolderView {
                 // Home keeps its selection in home_selected and has no folder cursor (issue 3024): ask what the preview would show instead.
                 if self.can_preview() || QUICK_LOOK_OPEN.load(Ordering::Relaxed) {
                     self.space_hold = (!QUICK_LOOK_OPEN.load(Ordering::Relaxed)).then_some(now);
+                    QUICK_LOOK_USED.store(false, Ordering::Relaxed);
                     cx.emit(FolderEvent::QuickLook);
                     cx.stop_propagation();
                 }
@@ -12558,7 +12605,7 @@ impl FolderView {
                     }),
                 )
                 .when_some(self.path_of(ei), |d, path| file_drop_target(d, path, e.is_dir(), &p, Some(cx.entity().downgrade())))
-                .map(|d| file_drag_source(d, cx))
+                .map(|d| file_drag_source(d, self.own_drag(ei), cx))
                 .on_mouse_down(MouseButton::Middle, cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                     let hit_name = this.hits_name(ei, ev.position);
                     let middle_up = cx.global::<crate::settings::Settings>().middle_click_up;
@@ -12827,10 +12874,8 @@ impl FolderView {
         } else if shown == 0 && self.loading && self.load_started.elapsed() >= SLOW_LOAD && self.rows_until_read().is_none() {
             let text = self.search_stage.map_or_else(|| t!("Yükleniyor…").to_string(), |s| s.text().to_string());
             empty_state(p, L::LoaderCircle, text, "").into_any_element()
-        } else if shown == 0 && !self.loading {
-            // (a search that found nothing is no empty folder)
-            let msg = if self.filter.query.is_empty() && self.filter.picks.is_empty() && !matches!(self.location(), Location::Search { .. }) { t!("Bu klasör boş") } else { t!("Eşleşen öğe yok") };
-            empty_state(p, L::FolderOpen, msg.to_string(), "").into_any_element()
+        } else if shown == 0 && !self.loading && !empty_keeps_columns(self.view_mode, self.current_dir().is_some()) {
+            empty_state(p, L::FolderOpen, self.empty_text().to_string(), "").into_any_element()
         } else if self.view_mode == ViewMode::Columns {
             self.render_columns(p, cx)
         } else if self.column_list(cx) {
@@ -13542,6 +13587,15 @@ impl FolderView {
             .cloned()
             .collect();
         sort_recent(&mut recent, self.recent_sort);
+        // A settings change in another tab can remove a checked file from Recent.
+        self.recent_selected.retain(|path| all_recent.iter().any(|r| r.target == *path));
+        if self.home_selected.as_ref().is_some_and(|path| {
+            self.home_groups.iter().any(|g| g.kind == 5 && g.items.iter().any(|(p, _)| p == path))
+                && !all_recent.iter().any(|r| r.target == *path)
+        }) {
+            self.home_selected = None;
+            self.home_tile = None;
+        }
         // the ticked rows as the removal will store them: path and the moment it was used
         let selected_removals: Vec<(String, i64)> = all_recent
             .iter()
@@ -15781,10 +15835,26 @@ fn is_earlier_column(current: Option<&Path>, dir: &Path) -> bool {
     current.is_some_and(|c| c != dir && c.starts_with(dir))
 }
 
+/// Whether an empty listing is said in its own column, beside the columns of the folders above it, and not over the whole view. WHY
+/// (discussion 7342): the columns went away with the last file of a folder, and only the address bar led back. A search or a tag has
+/// no columns beside it.
+fn empty_keeps_columns(mode: ViewMode, in_folder: bool) -> bool {
+    mode == ViewMode::Columns && in_folder
+}
+
 #[cfg(test)]
 mod earlier_column_tests {
     use super::is_earlier_column;
     use std::path::Path;
+
+    /// Discussion 7342: an empty folder keeps the columns before it.
+    #[test]
+    fn an_empty_folder_keeps_the_columns() {
+        use super::{ViewMode, empty_keeps_columns};
+        assert!(empty_keeps_columns(ViewMode::Columns, true));
+        assert!(!empty_keeps_columns(ViewMode::Columns, false), "search results");
+        assert!(!empty_keeps_columns(ViewMode::Details, true) && !empty_keeps_columns(ViewMode::Grid, true));
+    }
 
     /// Issue 2670: an item is dragged out of a side column by its path, so one that is no file on this PC is left to the selection's drag.
     #[test]
@@ -16972,6 +17042,13 @@ struct FirstClick {
     name: Option<Arc<str>>,
 }
 
+impl FirstClick {
+    /// The same click, when it opened the listing `load` itself and the second one is made there.
+    fn in_listing(self, load: u64) -> FirstClick {
+        FirstClick { load, ..self }
+    }
+}
+
 /// A click on an item in a column beside the list's own: the item, and when.
 struct ColPick {
     target: PathBuf,
@@ -18155,6 +18232,8 @@ mod double_click_tests {
         let on_empty = first(7, None);
         assert!(completes_double(Some(&on_empty), 7, None));
         assert!(!completes_double(Some(&on_empty), 8, None), "the folder was just opened: it is not left again");
+        // issue 318: the first click on the empty space of another column opens that column's folder, the second goes up from it
+        assert!(completes_double(Some(&on_empty.clone().in_listing(8)), 8, None));
         assert!(!completes_double(Some(&on_msi), 7, None) && !completes_double(Some(&on_empty), 7, Some("MSI")), "a row and the empty area are not the same thing");
     }
 
@@ -18625,26 +18704,62 @@ fn valid_item_drop(sources: &[PathBuf], target: &std::path::Path, is_dir: bool) 
     }
 }
 
-/// Linux: an item is a GPUI drag source as well. The press is followed here as on Windows (`on_drag_motion`), but the OLE drag that
-/// `start_drag_out` asks for does nothing on Linux (`rf_win::dnd::drag_out` is a stub there), so a drag out of the window handed
-/// nothing to the other program. With a GPUI drag running, GPUI gives the dragged files to the compositor as a `text/uri-list` once
-/// the held button leaves the window (Wayland; rf-gpui has no outbound drag on X11 yet). Inside the window the GPUI drag carries
-/// nothing that a drop target here takes, so what a drag does in rustyfiles stays as it was.
+/// Linux: a dragged item is a GPUI drag. The press is followed here as on Windows (`on_drag_motion`), but the OLE drag that
+/// `start_drag_out` asks for does nothing on Linux (`rf_win::dnd::drag_out` is a stub there). So once the press has become a drag, its
+/// item (`files`, see [`FolderView::own_drag`]) gets a GPUI drag of the files, in the type a drag from another program arrives in:
+/// the folders, tabs and sidebar rows here take it the same way (issue 7308: nothing in the window took a dragged item). GPUI starts
+/// it at the next move, from the press it noted; the click listener is there for that alone, since an item without any listener notes
+/// no press. When the held button leaves the window GPUI gives the files to the compositor as a `text/uri-list` (Wayland; rf-gpui has
+/// no outbound drag on X11 yet).
 #[cfg(target_os = "linux")]
-fn file_drag_source(row: Stateful<Div>, cx: &Context<FolderView>) -> Stateful<Div> {
-    let view = cx.entity().downgrade();
-    row.on_drag(DragOut(view), |_, _, _, cx| cx.new(|_| Empty))
-        .external_drag_payload(|d: &DragOut, _, cx| d.0.upgrade()?.read(cx).drag_out_payload())
+fn file_drag_source(row: Stateful<Div>, files: Option<ExternalPaths>, cx: &Context<FolderView>) -> Stateful<Div> {
+    let row = row.on_click(|_, _, _| {});
+    let Some(files) = files else { return row };
+    let (view, dragged) = (cx.entity().downgrade(), cx.entity().downgrade());
+    row.on_drag(files, move |files: &ExternalPaths, at, _, cx| {
+        let _ = view.update(cx, |v, _| v.own_drag = None);
+        let name = files.paths().first().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let label = if files.paths().len() > 1 { format!("{name} +{}", files.paths().len() - 1) } else { name };
+        cx.new(|_| DragLabel { label: label.into(), at })
+    })
+    .external_drag_payload(move |_: &ExternalPaths, _, cx| dragged.upgrade()?.read(cx).drag_out_payload())
 }
 
 #[cfg(not(target_os = "linux"))]
-fn file_drag_source(row: Stateful<Div>, _cx: &Context<FolderView>) -> Stateful<Div> {
+fn file_drag_source(row: Stateful<Div>, _files: Option<ExternalPaths>, _cx: &Context<FolderView>) -> Stateful<Div> {
     row
 }
 
-/// The GPUI drag of [`file_drag_source`]: the view whose selection it hands over.
+/// The dragged files beside the pointer: the first one's name and how many more there are. GPUI draws it where the item stood under
+/// the pointer (`at`), and an item may be as wide as the list, so it is moved to the pointer.
 #[cfg(target_os = "linux")]
-struct DragOut(WeakEntity<FolderView>);
+struct DragLabel {
+    label: SharedString,
+    at: Point<Pixels>,
+}
+
+#[cfg(target_os = "linux")]
+impl Render for DragLabel {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let p = Palette::for_window(window);
+        div().pl(self.at.x + px(14.)).pt(self.at.y + px(10.)).child(
+            div().max_w(px(260.)).px_2().py_1().rounded_md().bg(p.accent).text_sm().text_color(p.accent_text).truncate().child(self.label.clone()),
+        )
+    }
+}
+
+impl FolderView {
+    /// The files a drag of entry `ei` hands over, while its press has become a drag that GPUI has yet to start (Linux).
+    fn own_drag(&self, ei: u32) -> Option<ExternalPaths> {
+        #[cfg(target_os = "linux")]
+        return self.own_drag.as_ref().filter(|(item, _)| *item == ei).map(|(_, files)| files.clone());
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = ei;
+            None
+        }
+    }
+}
 
 #[cfg(target_os = "linux")]
 impl FolderView {

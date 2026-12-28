@@ -1311,6 +1311,15 @@ fn copy_out_of_archive(cx: &mut App, sources: Vec<std::path::PathBuf>, dest: std
     set_route(cx, id, route);
 }
 
+/// A moved child can suggest a new place for its folder even when a skipped file kept the
+/// folder in place. In that case its pin, its tag and the skipped file's tags stay there.
+fn moved_items(
+    items: &[std::path::PathBuf],
+    pairs: &[(std::path::PathBuf, std::path::PathBuf)],
+) -> Vec<(std::path::PathBuf, std::path::PathBuf)> {
+    crate::undo::arrived(rf_core::tags::moved_to(items, pairs))
+}
+
 fn transfer_now(
     cx: &mut App,
     kind: Transfer,
@@ -1366,7 +1375,7 @@ fn transfer_now(
                     None => &no_ask,
                 };
                 let Some(plan) = plan_upload(&sources, &dest, &there, &same, ask) else { return Ok(false) };
-                let sent = upload_planned(plan, &t, |s, name| rf_win::remote::upload_tree_as(s, &url, name))?;
+                let sent = upload_planned(plan, kind, &t, |s, name| rf_win::remote::upload_tree_as(s, &url, name))?;
                 finish_upload(kind, sent, |paths| fileops::delete_tracked(paths, false, t))
             },
             Some(on_done),
@@ -1452,9 +1461,8 @@ fn transfer_now(
             fileops::transfer_tracked(kind, &sources, &dest, t.clone())
         };
         let pairs = t.results.lock().unwrap().clone();
-        *tags_went.lock().unwrap() = rf_core::tags::moved_to(&tagged, &pairs);
-        // (a folder that is still there, as something in it was skipped, keeps its pin)
-        *pins_went.lock().unwrap() = crate::undo::arrived(rf_core::tags::moved_to(&pinned, &pairs));
+        *tags_went.lock().unwrap() = moved_items(&tagged, &pairs);
+        *pins_went.lock().unwrap() = moved_items(&pinned, &pairs);
         // what now sits directly in the destination: the new item, or the folder a merge went into
         let mut tops: Vec<std::path::PathBuf> = Vec::new();
         let mut seen = std::collections::HashSet::new();
@@ -2291,28 +2299,74 @@ fn plan_upload(
     Some(plan)
 }
 
+/// A move recycles whole folders. A file inside one can change without changing the folder's own
+/// time. Keep the names and file details for the check after the last upload, without following links.
+type UploadStamp = std::collections::HashMap<std::path::PathBuf, Option<(std::fs::FileType, u64, std::time::SystemTime)>>;
+
+fn upload_stamp(path: &Path) -> std::io::Result<UploadStamp> {
+    let mut entries = std::collections::HashMap::new();
+    let mut todo = vec![path.to_path_buf()];
+    while let Some(p) = todo.pop() {
+        let exact = rf_win::wide::exact(&p);
+        let meta = std::fs::symlink_metadata(&exact)?;
+        if meta.is_dir() && !meta.is_symlink() {
+            // A folder's time can catch up late on Windows. Compare its entries, including empty folders.
+            for child in std::fs::read_dir(&exact)? {
+                todo.push(child?.path());
+            }
+            entries.insert(p, None);
+        } else {
+            entries.insert(p, Some((meta.file_type(), meta.len(), meta.modified()?)));
+        }
+    }
+    Ok(entries)
+}
+
 /// Sends the items of a [`plan_upload`] one after another and gives the ones that are up. `None`: cancelled, also while the last one
 /// went up; a move then takes nothing away here.
 fn upload_planned(
     plan: Vec<(std::path::PathBuf, String)>,
+    kind: Transfer,
     t: &Tracker,
     mut upload: impl FnMut(&std::path::Path, &str) -> std::io::Result<()>,
 ) -> std::io::Result<Option<Vec<std::path::PathBuf>>> {
     // We upload one file or folder at a time. Count only what is left after Skip (#3412).
     let total = plan.len() as u32;
     let mut sent = Vec::new();
+    let mut originals = Vec::new();
     for (s, name) in plan {
         wait_while_paused(&t.paused, &t.cancel);
         if t.cancel.load(Ordering::Relaxed) {
             return Ok(None);
         }
         (t.on_progress)(total, sent.len() as u32, Some(name.clone()));
+        if kind == Transfer::Move {
+            originals.push(upload_stamp(&s)?);
+            wait_while_paused(&t.paused, &t.cancel);
+            if t.cancel.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+        }
         upload(&s, &name)?;
         sent.push(s);
     }
     // An upload already under way runs to its end. A pause during the last one must still hold the local delete.
-    wait_while_paused(&t.paused, &t.cancel);
-    Ok((!t.cancel.load(Ordering::Relaxed)).then_some(sent))
+    loop {
+        wait_while_paused(&t.paused, &t.cancel);
+        if t.cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        // An edit during a later upload or a pause (#6832) has never gone to the server.
+        for (path, before) in sent.iter().zip(&originals) {
+            if upload_stamp(path)? != *before {
+                let msg = t!("Yükleme sırasında {path} değişti. Bu bilgisayardaki dosyalar silinmedi.");
+                return Err(std::io::Error::other(msg.replace("{path}", &path.to_string_lossy())));
+            }
+        }
+        if !t.paused.load(Ordering::Relaxed) {
+            return Ok((!t.cancel.load(Ordering::Relaxed)).then_some(sent));
+        }
+    }
 }
 
 /// Only a move removes originals, and only those sent. Declining the delete (e.g. a file too big for the bin, #3806)
@@ -3240,6 +3294,23 @@ fn fmt_duration_with(secs: f32, (sec, min, hour): (&str, &str, &str)) -> String 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_partial_move_keeps_the_tags_of_the_folder_and_the_skipped_file() {
+        let dir = std::env::temp_dir().join(format!("rf-move-tags-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let (src, dst) = (dir.join("src"), dir.join("dst"));
+        for folder in [&src, &dst] {
+            std::fs::create_dir(folder).unwrap();
+            std::fs::write(folder.join("taken"), b"x").unwrap();
+        }
+        std::fs::write(dst.join("moved"), b"y").unwrap();
+        let tagged = [src.clone(), src.join("taken"), src.join("moved")];
+        let pairs = [(src.join("moved"), dst.join("moved"))];
+        // Moving the folder's tag also moves every tag inside it, including "taken".
+        assert_eq!(super::moved_items(&tagged, &pairs), pairs);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// Issue 1151: of a folder, the pictures right in it are converted, less those already in the format.
     #[test]
     fn the_pictures_right_in_a_folder_are_found() {
@@ -3714,7 +3785,7 @@ mod tests {
             tx.send((total, done, name.unwrap())).unwrap();
         }), AtomicBool::new(false).into());
         let plan = vec![("a".into(), "a (2)".into()), ("b".into(), "b".into()), ("c".into(), "c".into())];
-        let result = upload_planned(plan, &tracker, |_, name| {
+        let result = upload_planned(plan, super::Transfer::Copy, &tracker, |_, name| {
             let (total, done, current) = rx.try_recv().unwrap();
             assert_eq!(current, name);
             assert_eq!((total, done), (3, if name == "a (2)" { 0 } else { 1 }));
@@ -3734,7 +3805,7 @@ mod tests {
         let plan = || vec![("a".into(), "a".into()), ("b".into(), "b".into())];
         for cancel_at in ["a", "b"] {
             let (t, mut up) = (tracker(), Vec::new());
-            let sent = upload_planned(plan(), &t, |_, name| {
+            let sent = upload_planned(plan(), super::Transfer::Copy, &t, |_, name| {
                 up.push(name.to_string());
                 t.cancel.store(name == cancel_at, Ordering::Relaxed);
                 Ok(())
@@ -3742,7 +3813,7 @@ mod tests {
             assert_eq!(sent.unwrap(), None);
             assert_eq!(up.last().map(String::as_str), Some(cancel_at), "nothing after it is sent");
         }
-        assert_eq!(upload_planned(plan(), &tracker(), |_, _| Ok(())).unwrap().unwrap().len(), 2);
+        assert_eq!(upload_planned(plan(), super::Transfer::Copy, &tracker(), |_, _| Ok(())).unwrap().unwrap().len(), 2);
     }
 
     #[test]
@@ -3754,7 +3825,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let work = std::thread::spawn(move || {
             let plan = vec![("a".into(), "a".into()), ("b".into(), "b".into())];
-            let sent = upload_planned(plan, &worker, |_, name| {
+            let sent = upload_planned(plan, super::Transfer::Copy, &worker, |_, name| {
                 worker.paused.store(true, Ordering::Relaxed);
                 tx.send(name.to_owned()).unwrap();
                 Ok(())
@@ -3774,6 +3845,35 @@ mod tests {
         }
         assert_eq!(rx.recv_timeout(wait).unwrap(), "finished");
         assert_eq!(work.join().unwrap(), None, "cancel while paused leaves both originals here");
+    }
+
+    #[test]
+    fn a_move_to_a_server_keeps_the_originals_if_an_earlier_upload_changed() {
+        use super::{AtomicBool, Tracker, Transfer, upload_planned};
+        let dir = std::env::temp_dir().join(format!("rf-upload-change-{}", std::process::id()));
+        let folder = dir.join("folder");
+        let first = folder.join("first");
+        let last = dir.join("last");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(&first, "original").unwrap();
+        std::fs::write(&last, "last").unwrap();
+        let t = Tracker::new(Box::new(|_, _, _| {}), AtomicBool::new(false).into());
+        let plan = || vec![(folder.clone(), "folder".into()), (last.clone(), "last".into())];
+        let sent = upload_planned(plan(), Transfer::Move, &t, |_, name| {
+            if name == "last" {
+                std::fs::write(&first, "edited locally")?;
+            }
+            Ok(())
+        });
+        assert!(sent.unwrap_err().to_string().contains("folder"));
+        let sent = upload_planned(plan(), Transfer::Move, &t, |_, _| Ok(())).unwrap();
+        assert_eq!(sent, Some(vec![folder.clone(), last.clone()]));
+        let sent = upload_planned(plan(), Transfer::Move, &t, |_, name| {
+            t.cancel.store(name == "last", Ordering::Relaxed);
+            Ok(())
+        }).unwrap();
+        assert_eq!(sent, None);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
