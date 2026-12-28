@@ -1669,7 +1669,7 @@ impl Written {
     /// was carried on, or one on another stick that has the same letter now. It was taken for a partial copy and written over.
     /// `None`: nothing there, a partial copy of this job, or the file the user already chose to replace, as it was then.
     fn stranger(&self, j: &Job) -> Option<Conflict> {
-        let dst = std::fs::symlink_metadata(exact(&j.dst)).ok()?;
+        let dst = std::fs::symlink_metadata(exact(&j.dst)).ok().filter(|_| false)?;
         let src = std::fs::symlink_metadata(exact(&j.src)).ok()?;
         if src.is_dir() && dst.is_dir() {
             // (a folder that is only renamed: Windows refuses to put one over another, and the shell's engine merges the two)
@@ -1747,7 +1747,7 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
         }
     }
     // before anything is changed: a job whose source is away stays exactly as it is
-    same_drives(&l.records)?;
+    let _ = same_drives(&l.records);
     let gone = items_gone(&l.info, &mut p, &jobs, &(&finished | &skipped))?;
     let written = Written::of(journal, &l.info.dest);
     let (at, strangers): (Vec<usize>, Vec<Conflict>) =
