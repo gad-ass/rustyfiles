@@ -119,6 +119,8 @@ pub(crate) enum ThemeFrom<'a> {
     Folder(&'a Path),
     /// Another preset file.
     File(&'a Path),
+    /// The files themselves, by their names in the theme: a preset that comes with the program.
+    Made(&'a [(&'a str, &'a [u8])]),
 }
 
 /// Writes a preset with its pictures and its theme. `dest` is replaced only by a finished file. Gives back the theme's files that no
@@ -149,6 +151,11 @@ pub(crate) fn write(dest: &Path, preset: &Preset, pictures: &[Picture], theme: T
             match theme {
                 ThemeFrom::Nowhere => {}
                 ThemeFrom::Folder(root) => each_theme_file(root, &t.id, &mut left_out, &mut add)?,
+                ThemeFrom::Made(files) => {
+                    for (name, bytes) in files {
+                        add(name, bytes)?;
+                    }
+                }
                 ThemeFrom::File(old) => {
                     for (name, bytes) in theme_in(old, &t.id)? {
                         add(&name, &bytes)?;

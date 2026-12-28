@@ -639,3 +639,75 @@ fn the_settings_import_refuses_a_preset() {
     assert!(crate::settings_bundle::read(&file, Some(&a.themes)).is_err());
     fs::remove_dir_all(d).unwrap();
 }
+
+#[test]
+fn the_ready_made_presets_are_whole() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets").join("presets");
+    let folders: BTreeSet<String> = fs::read_dir(&root).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    assert_eq!(folders, ready::ALL.iter().map(|m| m.key.to_string()).collect());
+    assert_eq!(ready::PRESETS.len(), ready::ALL.len());
+    let mut names_of: Option<BTreeSet<String>> = None;
+    for (made, p) in ready::PRESETS.iter() {
+        let key = made.key;
+        assert_eq!(p.id, format!("rustyfiles-{key}"));
+        assert!(!p.name.is_empty() && crate::i18n_en::EN.iter().any(|(_, en)| *en == p.about), "{key}: its line in the list is not the file's");
+        // (every file of the theme's folder is in the program)
+        if let Some(t) = &p.theme {
+            let mut there = Vec::new();
+            crate::settings_bundle::each_theme_file(&root.join(key).join("themes"), &t.id, &mut Vec::new(), &mut |n, bytes| {
+                there.push((n.to_string(), bytes.to_vec()));
+                Ok(())
+            })
+            .unwrap();
+            there.sort();
+            let mut ours: Vec<_> = made.theme.iter().map(|(n, b)| (n.to_string(), b.to_vec())).collect();
+            ours.sort();
+            assert!(there == ours, "{key}: the theme's files");
+        }
+        // (what one says and another does not would stay behind when someone goes from one to the other)
+        let says: BTreeSet<String> = p.parts.values().flat_map(|v| v.keys().cloned()).collect();
+        assert_eq!(*names_of.get_or_insert_with(|| says.clone()), says, "{key} names other settings than the first");
+    }
+}
+
+#[test]
+fn the_ready_made_presets_go_on_and_off() {
+    let own = crate::settings::ColumnPrefs { properties: vec!["System.Media.Duration:140".into()], ..Default::default() };
+    let plain = || (Settings { columns: own.clone(), ..Default::default() }, LookSettings::default());
+    for (made, _) in ready::PRESETS.iter() {
+        let key = made.key;
+        let (d, a) = device(&format!("ready-{key}"));
+        let file = made.file(&a).unwrap();
+        let (mut s, mut look) = plain();
+        let r = seen(&file, &s, &look, &a);
+        assert_eq!((&r.plan.left[..], &r.weaker[..]), (&[][..], &[][..]), "{key}");
+        assert_eq!(r.theme, if made.theme.is_empty() { ThemeHere::None } else { ThemeHere::New }, "{key}");
+        let back = save_before("Before".into(), Vec::new(), &s, &look, &a).unwrap();
+        let mut ready = prepare(&r, &all(false), &a).unwrap();
+        adopt(&r, &mut ready, &a).unwrap();
+        put(&ready, &mut s, &mut look).unwrap();
+        assert_eq!(s.columns.properties, own.properties, "{key}: the user's own columns");
+        // on, it is one of the user's, with nothing left to change
+        let mine = files::list(&a.presets).unwrap();
+        assert_eq!(mine.len(), 1, "{key}");
+        let active = s.preset_active.clone().unwrap();
+        assert_eq!(mine[0].1.as_ref().unwrap().id, active.id);
+        assert_eq!(changed_since(&seen(&mine[0].0, &s, &look, &a), &active), [""; 0], "{key}");
+        put(&prepare(&seen(&back, &s, &look, &a), &all(false), &a).unwrap(), &mut s, &mut look).unwrap();
+        let was = plain();
+        assert_eq!(held(&s, &look), held(&was.0, &was.1), "{key}: going back");
+        // and after any other it is the same as on its own
+        for (other, _) in ready::PRESETS.iter().filter(|(o, _)| o.key != key) {
+            let on = |made: &ready::Made, s: &mut Settings, look: &mut LookSettings| {
+                let r = seen(&made.file(&a).unwrap(), s, look, &a);
+                put(&prepare(&r, &all(false), &a).unwrap(), s, look).unwrap();
+            };
+            let (mut one, mut both) = (plain(), plain());
+            on(made, &mut one.0, &mut one.1);
+            on(other, &mut both.0, &mut both.1);
+            on(made, &mut both.0, &mut both.1);
+            assert_eq!(held(&both.0, &both.1), held(&one.0, &one.1), "{} and then {key}", other.key);
+        }
+        fs::remove_dir_all(d).unwrap();
+    }
+}

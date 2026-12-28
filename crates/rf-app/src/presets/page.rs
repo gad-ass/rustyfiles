@@ -626,13 +626,18 @@ fn open_file(window: &mut Window, cx: &mut App) {
 
 /// Looks at a preset and shows what it would change.
 fn open(file: PathBuf, origin: AnyWindowHandle, cx: &mut App) {
+    look_at(move |_| Ok(file), origin, cx);
+}
+
+/// [`open`] for the file `find` gives, off the interface thread.
+fn look_at(find: impl FnOnce(&Places) -> anyhow::Result<PathBuf> + Send + 'static, origin: AnyWindowHandle, cx: &mut App) {
     let s = cx.global::<Settings>().clone();
     run(
         origin,
         t!("Ön ayarlar"),
         cx,
         move |places| {
-            let look = LookSettings::load();
+            let (file, look) = (find(places)?, LookSettings::load());
             let r = super::review(&file, &s, &look, places).map_err(|t| anyhow::anyhow!(trouble_words(&t)))?;
             let (parts, left) = (part_lines(&r, &s, &look), left_rows(&r, System::here()));
             let mine = r.saved_here(places);
@@ -815,6 +820,7 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 .child(h_flex().gap_2().flex_wrap().child(primary("preset-save-first", p, t!("Şimdiki düzeni kaydet…").into(), save_new)).child(file_button(p)))
                 .into_any_element(),
         );
+        out.extend(ready_list(p));
         out.push(not_held(p));
         return out;
     }
@@ -857,8 +863,21 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         list = list.when(i > 0, |d| d.child(div().mx(space::LG).h(px(1.)).bg(p.border))).child(entry_row(p, i, e, active));
     }
     out.push(list.into_any_element());
+    out.extend(ready_list(p));
     out.push(not_held(p));
     out
+}
+
+/// The presets that come with the program, under the user's own. One that is put on becomes one of theirs.
+fn ready_list(p: &Palette) -> [AnyElement; 2] {
+    let mut list = shell(p);
+    for (i, (made, preset)) in super::ready::PRESETS.iter().enumerate() {
+        let apply = button(("preset-ready", i), p, t!("Uygula…"), move |window, cx| look_at(move |places| made.file(places), window.window_handle(), cx));
+        list = list
+            .when(i > 0, |d| d.child(div().mx(space::LG).h(px(1.)).bg(p.border)))
+            .child(row(picture(p, &preset.colors, 54.), preset.name.clone(), None, made.about().into(), p, vec![apply]));
+    }
+    [typography::LABEL.apply(div()).pt(space::MD).text_color(p.text).child(t!("Hazır ön ayarlar")).into_any_element(), list.into_any_element()]
 }
 
 /// What a preset does not hold, so that nobody counts on it.

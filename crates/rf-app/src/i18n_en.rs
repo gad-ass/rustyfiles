@@ -4684,6 +4684,13 @@ pub const EN: &[(&str, &str)] = &[
     ("{n} değişiklik", "{n} changes"),
     ("Bu bilgisayara geçmeyecekler", "Will not carry over to this computer"),
     ("Bu değerler ön ayarda kalır ve çalıştıkları yerde kullanılır.", "These values stay in the preset and are used where they work."),
+    ("Hazır ön ayarlar", "Ready-made presets"),
+    ("Yalnızca dosyalarınız, adlarıyla bir kenar çubuğu ve tek ince çubuk. Windows nasılsa öyle: açık ya da koyu.", "Just your files, a sidebar with names and one thin bar. Light or dark, as Windows is."),
+    ("Windows 11'deki Dosya Gezgini'nin düzeni, boyutları ve sütunları.", "The layout, sizes and columns of File Explorer in Windows 11."),
+    ("Yeni sekmeler yan yana iki klasörle açılır; her birinin kendi adres çubuğu ve araması vardır, komut çubuğu yoktur. Düz griler, küçük yazı ve sığabildiği kadar çok satır.", "New tabs open with two folders side by side, each with its own address bar and search, and no command bar. Flat greys, small text and as many rows as fit."),
+    ("Siyah ve nötr griler, büyük küçük resimler ve önizleme bölmesi. Resim ve videolara bakmak için.", "Black and neutral greys, large thumbnails and the preview pane. For looking at pictures and video."),
+    ("Koyu yeşilimsi gri üzerinde adaçayı yeşili, sabit genişlikli yazı tipi, klasör ağacı ve sekmelerde tam yollar.", "Sage green on dark green-grey in a fixed-width font, with the folder tree and full paths on the tabs."),
+    ("Sakin koyu mavi, daha yüksek satırlar ve daha büyük yazı.", "Calm dark blue, taller rows and larger text."),
 ];
 
 

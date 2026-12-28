@@ -228,6 +228,7 @@ drive_place_icons
 drive_places
 dual_pane_close
 dual_pane_new_tabs
+dual_pane_own_address
 dual_pane_paths
 dual_pane_split
 dual_pane_status

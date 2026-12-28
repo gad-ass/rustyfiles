@@ -25,6 +25,7 @@ use crate::theme_bundle::Appearance;
 
 pub(crate) mod files;
 pub(crate) mod page;
+pub(crate) mod ready;
 #[cfg(test)]
 mod tests;
 
