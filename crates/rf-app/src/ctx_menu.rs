@@ -18,6 +18,7 @@ use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
 use crate::fluent_menu::{self, Item, Menu, MenuIcon, Pending, Quick, Sub};
 use crate::folder_view::{FolderEvent, FolderView, GroupBy, ViewMode};
+use crate::settings::MyConversion;
 use crate::t;
 
 /// Shell verbs we show as our own commands (or that make no sense here), hidden from
@@ -982,11 +983,11 @@ impl FolderView {
         // the converter's rows (pictures, archives, text and documents, PDF pages, tables, audio, video): the same rows the convert
         // ring offers while dragging
         let folders = self.selected_are_dirs();
-        if mp.convert && !in_archive && !folders && let Some(rows) = convert_rows(items) {
+        if mp.convert && !in_archive && !folders && let Some(rows) = convert_rows(items, &cx.global::<crate::settings::Settings>().my_conversions) {
             v.push(Item::sub(t!("Dönüştür"), icon(L::Replace), rows));
         }
         // every picture in a folder (issue 1151). In the full menu only: whether the folder has any is not known before it is read
-        if full && mp.convert && !in_archive && folders && let Some(rows) = folder_convert_rows(items) {
+        if full && mp.convert && !in_archive && folders && let Some(rows) = folder_convert_rows(items, &cx.global::<crate::settings::Settings>().my_conversions) {
             v.push(Item::sub(t!("Resimleri dönüştür"), icon(L::Replace), rows));
         }
         // a .torrent file, with HyperDownload installed: downloaded next to it
@@ -1841,11 +1842,12 @@ fn archive_stem(items: &[PathBuf]) -> Option<(PathBuf, String)> {
 
 /// The "Dönüştür" submenu's rows for `items`, or None when the converter has nothing for them. One kind of file at a time, in this
 /// order: pictures (and one PDF of them), archives, text and documents, PDF pages, tables, audio, video. The right-click menu and
-/// the convert ring (`convert_ring`) both take their rows from here.
-pub(crate) fn convert_rows(items: &[PathBuf]) -> Option<Vec<Item>> {
+/// the convert ring (`convert_ring`) both take their rows from here. `own` are the user's own conversions, above the formats.
+pub(crate) fn convert_rows(items: &[PathBuf], own: &[MyConversion]) -> Option<Vec<Item>> {
     let targets = convert_targets(items);
     if !targets.is_empty() {
-        let mut rows = convert_menu(items, &targets);
+        let mut rows = own_rows(items, own);
+        rows.extend(convert_menu(items, &targets));
         // (pictures can also be one PDF: the rows go above the "Shift+click" hint)
         let at = rows.len().saturating_sub(2);
         rows.splice(at..at, picture_pdf_rows(items));
@@ -1886,6 +1888,22 @@ pub(crate) fn convert_rows(items: &[PathBuf]) -> Option<Vec<Item>> {
     (!video_targets.is_empty()).then(|| crate::convert_video::menu(items, &video_targets))
 }
 
+/// The convert ring's slices for `items`: the rows of [`convert_rows`], after as many of the user's own conversions as there is room for.
+pub(crate) fn ring_targets(items: &[PathBuf], cx: &App) -> Vec<crate::convert_ring::Target> {
+    use crate::convert_ring::{MAX_TARGETS, targets_of};
+    let mut targets = targets_of(convert_rows(items, &[]).unwrap_or_default());
+    targets.truncate(MAX_TARGETS);
+    if convert_targets(items).is_empty() {
+        return targets;
+    }
+    let own = &cx.global::<crate::settings::Settings>().my_conversions;
+    let mut all = targets_of(own_rows(items, own));
+    all.truncate(MAX_TARGETS - targets.len());
+    all.iter_mut().for_each(|t| t.own = true);
+    all.extend(targets);
+    all
+}
+
 /// The picture formats the selection `items` can be converted to; empty when one of them is no picture the converter takes.
 /// Told by the names alone (no disk is asked while the menu is built): a folder named like a picture fails in the work, by name.
 fn convert_targets(items: &[PathBuf]) -> Vec<rf_convert::PictureFormat> {
@@ -1895,11 +1913,12 @@ fn convert_targets(items: &[PathBuf]) -> Vec<rf_convert::PictureFormat> {
 
 /// The "Resimleri dönüştür" submenu's rows for `folders`: every picture format, since what is in them is read only when one is
 /// chosen. None for a folder that has no path of its own (on a phone, on an FTP server).
-fn folder_convert_rows(folders: &[PathBuf]) -> Option<Vec<Item>> {
+fn folder_convert_rows(folders: &[PathBuf], own: &[MyConversion]) -> Option<Vec<Item>> {
     if folders.is_empty() || !folders.iter().all(|p| p.is_absolute() && !rf_win::ftp::is_remote(p)) {
         return None;
     }
-    let mut rows = picture_format_rows(folders, &rf_convert::PictureFormat::ALL);
+    let mut rows = own_rows(folders, own);
+    rows.extend(picture_format_rows(folders, &rf_convert::PictureFormat::ALL));
     rows.extend(options_hint());
     Some(rows)
 }
@@ -2195,6 +2214,32 @@ fn archive_convert_menu(items: &[PathBuf], targets: &[rf_archive::Format]) -> Ve
         .collect()
 }
 
+/// The user's own conversions, under their heading: a click converts `items` (pictures, or folders of them) as the row says; with
+/// Shift held it opens the options, to change them this once, to save them anew or to remove the row.
+fn own_rows(items: &[PathBuf], own: &[MyConversion]) -> Vec<Item> {
+    let mut rows: Vec<Item> = own
+        .iter()
+        .filter_map(|own| {
+            let format = crate::convert_pictures::format_of(own)?;
+            let (items, run) = (items.to_vec(), own.clone());
+            let row = Item::action(own.name.clone(), icon(L::Star), move |window, cx| {
+                if shift_down() {
+                    crate::convert_pictures::dialog(items.clone(), format, Some(&run), window, cx);
+                } else {
+                    let answers = crate::convert_pictures::answers_of(&run, format);
+                    crate::status_center::convert_pictures(cx, items.clone(), format, answers.options, answers.output);
+                }
+            });
+            Some(row.hint(crate::convert_pictures::summary(own, format)))
+        })
+        .collect();
+    if !rows.is_empty() {
+        rows.insert(0, Item::action(t!("Dönüştürmelerim"), MenuIcon::None, |_, _| {}).enabled(false));
+        rows.push(Item::Separator);
+    }
+    rows
+}
+
 /// One row a target format. A click converts every picture of `items` (pictures, or folders of them), next to its original or where
 /// the kept defaults say; a click with Shift held asks for the options first (quality, size).
 fn picture_format_rows(items: &[PathBuf], targets: &[rf_convert::PictureFormat]) -> Vec<Item> {
@@ -2204,7 +2249,7 @@ fn picture_format_rows(items: &[PathBuf], targets: &[rf_convert::PictureFormat])
             let items = items.to_vec();
             Item::action(format.label(), icon(L::FileImage), move |window, cx| {
                 if shift_down() {
-                    crate::convert_pictures::dialog(items.clone(), format, window, cx);
+                    crate::convert_pictures::dialog(items.clone(), format, None, window, cx);
                 } else {
                     let kept = crate::convert_pictures::kept(cx, format).unwrap_or_default();
                     crate::status_center::convert_pictures(cx, items.clone(), format, kept.options, kept.output);
@@ -2227,7 +2272,7 @@ fn convert_menu(items: &[PathBuf], targets: &[rf_convert::PictureFormat]) -> Vec
     let exts: Vec<String> = items.iter().map(|p| rf_convert::ext_of(p)).collect();
     if let Some(own) = rf_convert::picture_own_format(exts.iter().map(String::as_str)) {
         let items = items.to_vec();
-        rows.push(Item::action(format!("{}…", own.label()), icon(L::FileImage), move |window, cx| crate::convert_pictures::dialog(items.clone(), own, window, cx)));
+        rows.push(Item::action(format!("{}…", own.label()), icon(L::FileImage), move |window, cx| crate::convert_pictures::dialog(items.clone(), own, None, window, cx)));
     }
     rows.extend(options_hint());
     rows
@@ -2235,7 +2280,8 @@ fn convert_menu(items: &[PathBuf], targets: &[rf_convert::PictureFormat]) -> Vec
 
 #[cfg(test)]
 mod convert_tests {
-    use super::{archive_convert_targets, folder_convert_rows};
+    use super::{archive_convert_targets, convert_rows, folder_convert_rows};
+    use crate::settings::MyConversion;
 
     #[test]
     fn archives_are_offered_the_other_archive_formats() {
@@ -2253,10 +2299,26 @@ mod convert_tests {
     #[test]
     fn a_folder_is_offered_every_picture_format() {
         let here = std::env::temp_dir();
-        let rows = folder_convert_rows(&[here.join("a"), here.join("b.png")]).unwrap();
+        let rows = folder_convert_rows(&[here.join("a"), here.join("b.png")], &[]).unwrap();
         assert_eq!(rows.len(), rf_convert::PictureFormat::ALL.len() + 2);
-        assert!(folder_convert_rows(&[here, "ftp://nas/photos".into()]).is_none());
-        assert!(folder_convert_rows(&[]).is_none());
+        assert!(folder_convert_rows(&[here, "ftp://nas/photos".into()], &[]).is_none());
+        assert!(folder_convert_rows(&[], &[]).is_none());
+    }
+
+    #[test]
+    fn own_conversions_are_above_the_formats_and_only_for_pictures() {
+        use crate::fluent_menu::Item;
+        let own = |name: &str, to: &str| MyConversion { name: name.into(), to: to.into(), ..Default::default() };
+        let own = [own("Client", "picture:JPEG"), own("From a newer version", "hologram:X"), own("Thumb", "picture:PNG")];
+        let labels = |rows: Vec<Item>| -> Vec<(String, bool)> {
+            rows.into_iter().filter_map(|r| if let Item::Action { label, enabled, .. } = r { Some((label.to_string(), enabled)) } else { None }).collect()
+        };
+        let plain = labels(convert_rows(&["a.exr".into()], &[]).unwrap());
+        let with = labels(convert_rows(&["a.exr".into()], &own).unwrap());
+        assert!(!with[0].1, "their heading does nothing");
+        assert_eq!(with[1..3], [("Client".to_string(), true), ("Thumb".to_string(), true)], "one of an unknown kind is not offered");
+        assert_eq!(with[3..], plain, "the formats are as they were");
+        assert_eq!(labels(convert_rows(&["a.zip".into()], &own).unwrap()), labels(convert_rows(&["a.zip".into()], &[]).unwrap()));
     }
 }
 

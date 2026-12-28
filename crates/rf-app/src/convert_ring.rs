@@ -138,6 +138,8 @@ pub fn still(a: Point<Pixels>, b: Point<Pixels>) -> bool {
 pub struct Target {
     pub label: SharedString,
     pub run: Run,
+    /// One of the user's own conversions: its slice is tinted, and its name (of any length) kept inside it.
+    pub own: bool,
 }
 
 /// An open ring: its centre (in the list's own coordinates), its targets, the one under the pointer.
@@ -180,7 +182,7 @@ pub fn targets_of(rows: Vec<Item>) -> Vec<Target> {
     let mut out = Vec::new();
     for row in rows {
         match row {
-            Item::Action { label, enabled: true, run, .. } => out.push(Target { label, run }),
+            Item::Action { label, enabled: true, run, .. } => out.push(Target { label, run, own: false }),
             // (a submenu inside the Convert menu: its own rows join the ring)
             Item::Sub { items: Sub::Items(items), .. } => out.extend(targets_of(items.to_vec())),
             _ => {}
@@ -305,6 +307,7 @@ impl Ring {
         let hole = p.content_bg;
         let shadow = gpui::black().opacity(if p.dark { 0.35 } else { 0.14 });
 
+        let own: Vec<bool> = self.targets.iter().map(|t| t.own).collect();
         let painter = canvas(
             |_, _, _| {},
             move |bounds, _, window, _| {
@@ -344,6 +347,9 @@ impl Ring {
                     let body = if is_hot { accent } else { surface };
                     if let Some(path) = fill(&pts) {
                         window.paint_path(path, body.opacity(t * if is_hot { 1.0 } else { 0.97 }));
+                    }
+                    if own[i] && !is_hot && let Some(path) = fill(&pts) {
+                        window.paint_path(path, accent.opacity(0.22 * t));
                     }
                     if !is_hot && let Some(path) = stroke(&pts, 1.0, true) {
                         window.paint_path(path, line.opacity(t));
@@ -427,7 +433,7 @@ impl Ring {
                             .flex()
                             .flex_col()
                             .items_center()
-                            .whitespace_nowrap()
+                            .map(|d| if t.own { d.w(px(56.)).text_center().line_clamp(2) } else { d.whitespace_nowrap() })
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(if is_hot { p.accent_text } else { p.text })

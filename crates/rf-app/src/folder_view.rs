@@ -10747,8 +10747,7 @@ impl FolderView {
             return;
         }
         let Some((paths, true)) = r.paths.clone() else { return };
-        let mut targets = cr::targets_of(crate::ctx_menu::convert_rows(&paths).unwrap_or_default());
-        targets.truncate(cr::MAX_TARGETS);
+        let targets = crate::ctx_menu::ring_targets(&paths, cx);
         if targets.is_empty() {
             return;
         }
@@ -10812,8 +10811,7 @@ impl FolderView {
             return false;
         }
         let paths = if self.selected.contains(&ei) { self.selection_paths() } else { self.path_of(ei).into_iter().collect() };
-        let mut targets = cr::targets_of(crate::ctx_menu::convert_rows(&paths).unwrap_or_default());
-        targets.truncate(cr::MAX_TARGETS);
+        let targets = crate::ctx_menu::ring_targets(&paths, cx);
         if targets.is_empty() {
             return false;
         }

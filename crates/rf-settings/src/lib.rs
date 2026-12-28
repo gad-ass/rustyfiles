@@ -897,6 +897,18 @@ pub enum QuickCompress {
     Rar,
 }
 
+/// A conversion kept under a name of the user's own ("Dönüştürmelerim"): a click in the Convert menu, or on the convert ring, runs it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MyConversion {
+    pub name: String,
+    /// What it makes, by family and format ("picture:JPEG"). One this version does not know is not offered and stays in the file.
+    pub to: String,
+    /// How, for the picture family. (Another family gets a field of its own beside it.)
+    pub picture: rf_convert::PictureOptions,
+    pub output: rf_convert::Output,
+}
+
 /// What the "Create archive" dialog last made, for the next one to start with (never the password).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -1703,6 +1715,8 @@ pub struct Settings {
     /// The folder, name and date the converter's results get, by family and format ("picture:JPEG"), for the formats that are not
     /// written the usual way.
     pub convert_outputs: std::collections::BTreeMap<String, rf_convert::Output>,
+    /// In the order the menu shows them.
+    pub my_conversions: Vec<MyConversion>,
     pub smooth_scroll: bool,
 
     // ---- Appearance
@@ -3165,6 +3179,7 @@ impl Default for Settings {
             convert_defaults: Default::default(),
             convert_pictures: Default::default(),
             convert_outputs: Default::default(),
+            my_conversions: Vec::new(),
             smooth_scroll: true,
             show_scrollbar: true,
             scrollbar_always: false,

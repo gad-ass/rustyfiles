@@ -23,7 +23,7 @@ use rf_ui::input::{InputEvent, InputState};
 use rf_ui::{h_flex, v_flex};
 
 use crate::prompt::{Body, Button, Check, Kind, SideButton, segmented, text_box};
-use crate::settings::Settings;
+use crate::settings::{MyConversion, Settings};
 use crate::t;
 use crate::theme::{self, Palette};
 
@@ -32,6 +32,8 @@ use crate::theme::{self, Palette};
 pub(crate) struct Answers {
     pub options: PictureOptions,
     pub output: Output,
+    /// The name to save them under in the user's own conversions; `None`: they are not saved.
+    pub save_as: Option<String>,
 }
 
 /// What is kept for `format`, `None` when nothing is.
@@ -45,7 +47,38 @@ fn kept_in(s: &Settings, format: PictureFormat) -> Option<Answers> {
         None => s.convert_defaults.get(&old_key(format)).and_then(|v| old_rows(format, v)),
     };
     let output = s.convert_outputs.get(&output_key(format)).cloned();
-    (options.is_some() || output.is_some()).then(|| Answers { options: options.unwrap_or_default(), output: output.unwrap_or_default() })
+    (options.is_some() || output.is_some()).then(|| Answers { options: options.unwrap_or_default(), output: output.unwrap_or_default(), save_as: None })
+}
+
+/// The picture format one of the user's own conversions makes; `None` for one of another family, or of a newer version.
+pub(crate) fn format_of(own: &MyConversion) -> Option<PictureFormat> {
+    PictureFormat::ALL.into_iter().find(|f| output_key(*f) == own.to)
+}
+
+pub(crate) fn answers_of(own: &MyConversion, format: PictureFormat) -> Answers {
+    Answers { options: sound(own.picture, format), output: own.output.clone(), save_as: None }
+}
+
+/// What the menu says beside its name: "JPEG 85, 1920 px".
+pub(crate) fn summary(own: &MyConversion, format: PictureFormat) -> String {
+    let o = sound(own.picture, format);
+    let quality = if format.lossy() { format!(" {}", o.quality) } else { String::new() };
+    let side = o.max_side.map(|s| format!(", {s} px")).unwrap_or_default();
+    format!("{}{quality}{side}", format.label())
+}
+
+/// The place of the conversion called `name`, letter case aside: two rows that read alike could not be told apart.
+fn place_of(own: &[MyConversion], name: &str) -> Option<usize> {
+    own.iter().position(|o| o.name.to_lowercase() == name.to_lowercase())
+}
+
+/// Saves `answers` as the conversion `name`: in the place of the one called that, or after the others.
+fn save_own(own: &mut Vec<MyConversion>, name: &str, format: PictureFormat, answers: &Answers) {
+    let new = MyConversion { name: name.to_string(), to: output_key(format), picture: answers.options, output: answers.output.clone() };
+    match place_of(own, name) {
+        Some(at) => own[at] = new,
+        None => own.push(new),
+    }
 }
 
 /// The options with what no dialog could have kept put right: the settings file can be edited by hand.
@@ -110,6 +143,8 @@ enum Row {
     /// The name of the folder made beside the originals.
     Subfolder,
     Name,
+    /// The name in the user's own conversions.
+    SaveAs,
 }
 
 impl Row {
@@ -123,7 +158,7 @@ impl Row {
         if !format.keeps_transparency() {
             rows.push(Row::Background);
         }
-        rows.extend([Row::Subfolder, Row::Name]);
+        rows.extend([Row::Subfolder, Row::Name, Row::SaveAs]);
         rows
     }
 
@@ -136,6 +171,7 @@ impl Row {
             Row::Background => t!("Arka plan (saydam yerler)"),
             Row::Subfolder => t!("Kayıt yeri"),
             Row::Name => t!("Dosya adı"),
+            Row::SaveAs => t!("Dönüştürmelerimdeki adı"),
         }
     }
 
@@ -148,7 +184,7 @@ impl Row {
                 std::iter::once((t!("Asıl boyut").into(), String::new())).chain(sides.iter().map(|s| (format!("{s} px").into(), s.to_string()))).collect()
             }
             Row::Background => vec![(t!("Beyaz").into(), "#FFFFFF".to_string()), (t!("Siyah").into(), "#000000".to_string())],
-            Row::Subfolder | Row::Name => Vec::new(),
+            Row::Subfolder | Row::Name | Row::SaveAs => Vec::new(),
         }
     }
 
@@ -168,6 +204,7 @@ impl Row {
                 _ => format.label().to_string(),
             },
             Row::Name => answers.output.name.clone(),
+            Row::SaveAs => answers.save_as.clone().unwrap_or_default(),
         }
     }
 
@@ -200,6 +237,8 @@ impl Row {
                 file_name(&text.replace(NAME, "x"))?;
                 answers.output.name = text.to_string();
             }
+            // (left empty: not saved after all)
+            Row::SaveAs => answers.save_as = (!text.is_empty()).then(|| text.to_string()),
         }
         Ok(())
     }
@@ -236,11 +275,16 @@ enum Where {
     Chosen,
 }
 
-/// The options dialog, then the conversion of `items` to `format`.
-pub(crate) fn dialog(items: Vec<PathBuf>, format: PictureFormat, window: &mut Window, cx: &mut App) {
-    let kept = kept(cx, format);
+/// The options dialog, then the conversion of `items` to `format`. It opens with what `own`, one of the user's own conversions, says,
+/// else with the format's kept defaults. What is changed in it is for this once; only a name in the "save" box saves it.
+pub(crate) fn dialog(items: Vec<PathBuf>, format: PictureFormat, own: Option<&MyConversion>, window: &mut Window, cx: &mut App) {
+    let kept = if own.is_none() { kept(cx, format) } else { None };
     let was_kept = kept.is_some();
-    let first = kept.unwrap_or_default();
+    let first = match own {
+        // (its name is in the box when "save" is clicked)
+        Some(own) => Answers { save_as: Some(own.name.clone()), ..answers_of(own, format) },
+        None => kept.unwrap_or_default(),
+    };
     let date = Rc::new(Cell::new(first.output.keep_date));
     let form: Rc<RefCell<Option<WeakEntity<Form>>>> = Rc::default();
     let made = form.clone();
@@ -257,6 +301,19 @@ pub(crate) fn dialog(items: Vec<PathBuf>, format: PictureFormat, window: &mut Wi
     });
 
     let (check, keep) = crate::convert_defaults::check();
+    // one of the user's own is removed where the kept defaults are reset
+    let remove = own.map(|own| {
+        let name = own.name.clone();
+        SideButton {
+            icon: rf_ui::IconName::Trash,
+            tip: t!("Dönüştürmelerimden kaldır").into(),
+            run: Rc::new(move |_: &mut Window, cx: &mut App| {
+                let name = name.clone();
+                crate::settings::update(cx, move |s| s.my_conversions.retain(|o| o.name != name));
+                false
+            }),
+        }
+    });
     let reset = was_kept.then(|| {
         let form = form.clone();
         SideButton {
@@ -282,11 +339,15 @@ pub(crate) fn dialog(items: Vec<PathBuf>, format: PictureFormat, window: &mut Wi
             let answers = answers.clone();
             crate::settings::update(cx, move |s| keep_in(s, format, answers));
         }
+        if let Some(name) = answers.save_as.clone() {
+            let answers = answers.clone();
+            crate::settings::update(cx, move |s| save_own(&mut s.my_conversions, &name, format, &answers));
+        }
         crate::status_center::convert_pictures(cx, items.clone(), format, answers.options, answers.output);
         Ok(())
     });
     let date = Check { label: t!("Asıl dosyanın değiştirilme tarihi kalsın").into(), note: SharedString::default(), on: date };
-    crate::prompt::show_form_with(title, Some(message), body, vec![date, check], vec![go, Button::cancel()], reset, window, cx);
+    crate::prompt::show_form_with(title, Some(message), body, vec![date, check], vec![go, Button::cancel()], remove.or(reset), window, cx);
 }
 
 /// The rows under the dialog's message: those with a box, then the camera's notes and the frames.
@@ -297,6 +358,8 @@ struct Form {
     first_frame_only: bool,
     /// "Show more options" was clicked, or what is behind it is not the usual: where the results go and their name.
     more: bool,
+    /// "Save to My conversions" was clicked.
+    saving: bool,
     place: Where,
     /// The folder picked in Windows' dialog, for [`Where::Chosen`].
     chosen: String,
@@ -332,6 +395,7 @@ impl Form {
             metadata: Metadata::default(),
             first_frame_only: false,
             more: false,
+            saving: false,
             place: Where::Same,
             chosen: String::new(),
             keep_date,
@@ -376,6 +440,7 @@ impl Form {
         match row {
             Row::Subfolder => self.more && self.place == Where::Below,
             Row::Name => self.more,
+            Row::SaveAs => self.saving,
             _ => true,
         }
     }
@@ -453,6 +518,11 @@ impl Form {
     }
 }
 
+/// A text that does something when clicked, as "Show more options" in the archive dialog.
+fn link(id: &'static str, text: &'static str, p: &Palette) -> Stateful<Div> {
+    div().id(id).text_xs().text_color(p.accent).cursor_pointer().hover(|s| s.underline()).child(text)
+}
+
 impl Render for Form {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::for_window(window);
@@ -470,20 +540,22 @@ impl Render for Form {
                 p.border
             };
             let suffix = match row {
-                Row::Quality | Row::Subfolder | Row::Name => None,
+                Row::Quality | Row::Subfolder | Row::Name | Row::SaveAs => None,
                 Row::Side => Some(div().flex_shrink_0().pl_1().text_sm().text_color(p.text_tertiary).child("px").into_any_element()),
                 Row::Background => rf_win::accent::parse_hex(&text)
                     .map(|c| div().flex_shrink_0().size(px(16.)).rounded(theme::RADIUS_SM).border_1().border_color(p.border).bg(rgb(c)).into_any_element()),
             };
             let fault = wrong.map(|e| div().text_xs().text_color(p.danger).child(e));
             // (a name takes the whole width; the folder's label is over the buttons it belongs to)
-            if matches!(row, Row::Subfolder | Row::Name) {
+            if matches!(row, Row::Subfolder | Row::Name | Row::SaveAs) {
+                let taken = row == Row::SaveAs && place_of(&cx.global::<Settings>().my_conversions, text.trim()).is_some();
                 last.push(
                     v_flex()
                         .gap_1()
-                        .when(row == Row::Name, |d| d.child(div().text_xs().text_color(p.text_secondary).child(row.label(self.format))))
+                        .when(row != Row::Subfolder, |d| d.child(div().text_xs().text_color(p.text_secondary).child(row.label(self.format))))
                         .child(text_box(input, false, None, border, &p))
-                        .children(fault),
+                        .children(fault)
+                        .when(taken, |d| d.child(div().text_xs().text_color(p.text_secondary).child(t!("Bu addaki dönüştürmenin yerini alır")))),
                 );
                 continue;
             }
@@ -557,23 +629,28 @@ impl Render for Form {
                 self.place == Where::Chosen,
                 |d| d.child(div().text_xs().text_color(p.text_secondary).child(self.chosen.clone())),
             ));
-            rows.extend(last);
-        } else {
-            rows.push(
-                h_flex().child(
-                    div()
-                        .id("pic-more")
-                        .text_xs()
-                        .text_color(p.accent)
-                        .cursor_pointer()
-                        .hover(|s| s.underline())
-                        .child(t!("Diğer seçenekleri göster"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.more = true;
-                            cx.notify();
-                        })),
-                ),
+        }
+        rows.extend(last);
+        let mut links = Vec::new();
+        if !self.more {
+            links.push(
+                link("pic-more", t!("Diğer seçenekleri göster"), &p).on_click(cx.listener(|this, _, _, cx| {
+                    this.more = true;
+                    cx.notify();
+                })),
             );
+        }
+        if !self.saving {
+            links.push(link("pic-save", t!("Dönüştürmelerime kaydet…"), &p).on_click(cx.listener(|this, _, window, cx| {
+                this.saving = true;
+                if let Some(ix) = this.boxes.iter().position(|(row, _)| *row == Row::SaveAs) {
+                    this.go(ix, window, cx);
+                }
+                cx.notify();
+            })));
+        }
+        if !links.is_empty() {
+            rows.push(h_flex().flex_wrap().gap_4().children(links));
         }
         v_flex()
             .id("picture-form")
@@ -587,12 +664,12 @@ impl Render for Form {
 #[cfg(test)]
 mod tests {
     // named one by one: `super::*` would bring in GPUI's `test` attribute
-    use super::{Answers, Row, forget_in, keep_in, kept_in, old_rows};
-    use crate::settings::Settings;
+    use super::{Answers, Row, answers_of, forget_in, format_of, keep_in, kept_in, old_rows, save_own, summary};
+    use crate::settings::{MyConversion, Settings};
     use rf_convert::{Folder, Metadata, Output, PictureFormat as F, PictureOptions};
 
     fn plain(options: PictureOptions) -> Answers {
-        Answers { options, output: Output::default() }
+        Answers { options, ..Default::default() }
     }
 
     fn old(key: &str, rows: &[usize]) -> Settings {
@@ -646,12 +723,12 @@ mod tests {
         let own = PictureOptions { quality: 82, max_side: None, background: [0x20, 0, 0xFF], metadata: Metadata::Keep, first_frame_only: true };
         let below = Output { folder: Folder::Below("preview".into()), name: "{name}_small".into(), keep_date: true };
         let at = Output { folder: Folder::At(r"D:\out put".into()), ..Default::default() };
-        keep_in(&mut s, F::Jpeg, Answers { options: own, output: below.clone() });
-        keep_in(&mut s, F::Jxl, Answers { options: PictureOptions { max_side: Some(1600), ..own }, output: at.clone() });
+        keep_in(&mut s, F::Jpeg, Answers { options: own, output: below.clone(), save_as: None });
+        keep_in(&mut s, F::Jxl, Answers { options: PictureOptions { max_side: Some(1600), ..own }, output: at.clone(), save_as: None });
         keep_in(&mut s, F::Png, plain(own));
         assert!(!s.convert_outputs.contains_key("picture:PNG"), "the usual output is not written");
         let mut back = Settings::parse_lenient_pub(&toml::to_string(&s).unwrap()).unwrap();
-        assert_eq!(kept_in(&back, F::Jpeg), Some(Answers { options: own, output: below }));
+        assert_eq!(kept_in(&back, F::Jpeg), Some(Answers { options: own, output: below, save_as: None }));
         assert_eq!(kept_in(&back, F::Jxl).map(|a| (a.options.max_side, a.output)), Some((Some(1600), at)));
         assert_eq!(kept_in(&back, F::Png), Some(plain(own)));
         // kept again with the usual output: the other one is gone
@@ -659,6 +736,29 @@ mod tests {
         assert_eq!(kept_in(&back, F::Jpeg), Some(plain(own)));
         forget_in(&mut back, F::Jxl);
         assert_eq!(kept_in(&back, F::Jxl), None);
+    }
+
+    #[test]
+    fn own_conversions_are_saved_by_name_and_survive_the_settings_file() {
+        let mut s = Settings::default();
+        let small = Answers {
+            options: PictureOptions { quality: 85, max_side: Some(1920), background: [0; 3], ..Default::default() },
+            output: Output { folder: Folder::Below("preview".into()), ..Default::default() },
+            save_as: None,
+        };
+        save_own(&mut s.my_conversions, "Client", F::Jpeg, &small);
+        save_own(&mut s.my_conversions, "Thumb", F::Png, &plain(PictureOptions { max_side: Some(512), ..Default::default() }));
+        s.my_conversions.push(MyConversion { name: "Later".into(), to: "hologram:X".into(), ..Default::default() });
+        let mut back = Settings::parse_lenient_pub(&toml::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.my_conversions, s.my_conversions);
+        let own = &back.my_conversions;
+        assert_eq!([0, 1, 2].map(|i| format_of(&own[i])), [Some(F::Jpeg), Some(F::Png), None]);
+        assert_eq!(answers_of(&own[0], F::Jpeg), small);
+        assert_eq!([summary(&own[0], F::Jpeg), summary(&own[1], F::Png)], ["JPEG 85, 1920 px", "PNG, 512 px"]);
+        assert_eq!(summary(&MyConversion::default(), F::Webp), "WebP 90");
+        // the same name again takes the place of the first
+        save_own(&mut back.my_conversions, "client", F::Webp, &plain(PictureOptions::default()));
+        assert_eq!(back.my_conversions.iter().map(|o| (o.name.as_str(), o.to.as_str())).collect::<Vec<_>>(), [("client", "picture:WebP"), ("Thumb", "picture:PNG"), ("Later", "hologram:X")]);
     }
 
     #[test]
@@ -675,10 +775,10 @@ mod tests {
 
     #[test]
     fn each_format_is_asked_only_what_it_can_use() {
-        assert_eq!(Row::of(F::Jpeg), [Row::Quality, Row::Side, Row::Background, Row::Subfolder, Row::Name]);
-        assert_eq!(Row::of(F::Webp), [Row::Quality, Row::Side, Row::Subfolder, Row::Name]);
-        assert_eq!(Row::of(F::Bmp), [Row::Side, Row::Background, Row::Subfolder, Row::Name]);
-        assert_eq!(Row::of(F::Ico), [Row::Side, Row::Subfolder, Row::Name]);
+        assert_eq!(Row::of(F::Jpeg), [Row::Quality, Row::Side, Row::Background, Row::Subfolder, Row::Name, Row::SaveAs]);
+        assert_eq!(Row::of(F::Webp), [Row::Quality, Row::Side, Row::Subfolder, Row::Name, Row::SaveAs]);
+        assert_eq!(Row::of(F::Bmp), [Row::Side, Row::Background, Row::Subfolder, Row::Name, Row::SaveAs]);
+        assert_eq!(Row::of(F::Ico), [Row::Side, Row::Subfolder, Row::Name, Row::SaveAs]);
     }
 
     #[test]
@@ -702,6 +802,8 @@ mod tests {
         assert_eq!([folder(""), folder("a/b"), folder(".."), folder("nul"), folder("x.")], [const { None::<Folder> }; 5]);
         let name = |t: &str| read(Row::Name, F::Jpeg, t).map(|a| a.output.name);
         assert_eq!(name("{name}_small").as_deref(), Some("{name}_small"));
+        let save_as = |t: &str| read(Row::SaveAs, F::Jpeg, t).map(|a| a.save_as);
+        assert_eq!([save_as(" For the client "), save_as("  ")], [Some(Some("For the client".into())), Some(None)]);
         assert_eq!([name(""), name("small"), name(r"..\{name}"), name("{name}?")], [const { None::<String> }; 4]);
     }
 
