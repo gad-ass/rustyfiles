@@ -160,6 +160,14 @@ fn alpha_byte(a: f32) -> u8 {
     (a.clamp(0., 1.) * 255. + HALF) as u8
 }
 
+/// How much of what is behind it a pixel of an EXR (red, green, blue, alpha) covers when it is shown.
+///
+/// A glow or a flame has colour where its alpha is little or nothing: it adds light and covers nothing. Our pictures can only cover, so
+/// it covers as much as it shines.
+pub(super) fn cover(p: [f32; 4]) -> f32 {
+    p[3].max(p[0]).max(p[1]).max(p[2]).clamp(0., 1.)
+}
+
 /// OpenEXR and Radiance pictures keep light as it is (linear), the screen wants sRGB: put on it unchanged, a render looks far too
 /// dark. An EXR's colours are also already multiplied by its alpha, which our pictures are not.
 pub(super) fn linear_to_srgb(img: DynamicImage) -> RgbaImage {
@@ -171,9 +179,7 @@ pub(super) fn linear_to_srgb(img: DynamicImage) -> RgbaImage {
     match &img {
         DynamicImage::ImageRgb32F(img) => img.pixels().for_each(|p| put(p[0], p[1], p[2], 255)),
         DynamicImage::ImageRgba32F(img) => img.pixels().for_each(|p| {
-            // (a glow or a flame has colour where its alpha is little or nothing: it adds light and covers nothing. Our pictures can
-            // only cover, so it covers as much as it shines)
-            let a = p[3].max(p[0]).max(p[1]).max(p[2]).clamp(0., 1.);
+            let a = cover(p.0);
             let k = if a > 0. { 1. / a } else { 1. };
             put(p[0] * k, p[1] * k, p[2] * k, alpha_byte(a));
         }),

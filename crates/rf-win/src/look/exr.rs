@@ -20,7 +20,7 @@ use exr::meta::header::Header;
 use exr::meta::{BlockDescription, MetaData};
 use exr::prelude::{SampleType, f16};
 
-use super::decode::{Decoded, DecodedSource, fit, linear_to_srgb};
+use super::decode::{Decoded, DecodedSource, cover, fit, linear_to_srgb};
 use crate::thumbs::Bgra;
 
 /// What one reading may hold: the unpacked strips, and apart from them the picture. The same number the `image` crate stops at.
@@ -599,8 +599,8 @@ impl Plan {
                 let mut v = self.pixel(&lines, x);
                 if averaged && self.kind == Kind::Colour {
                     // (what the screen shows is averaged: one lamp a hundred times as bright as white would make white of every pixel it is in)
-                    let white = if v[3] > 0. && v[3] < 1. { v[3] } else { 1. };
-                    v[..3].iter_mut().for_each(|c| *c = c.clamp(0., white));
+                    v[3] = cover(v);
+                    v[..3].iter_mut().for_each(|c| *c = c.clamp(0., 1.));
                 }
                 for (sum, v) in sums[place * n..][..n].iter_mut().zip(v) {
                     // (one sample that is not a number would make a hole of the whole pixel)
@@ -972,9 +972,9 @@ pub(super) mod tests {
         assert_eq!((small.width, small.height), (4, 4));
         assert!(small.data.chunks_exact(4).all(|p| p == [188, 188, 188, 255]), "{:?}", small.data);
         std::fs::remove_file(path).unwrap();
-        // a lamp far brighter than white, one of four samples, counts as white: a quarter of the light. Half of it seen through an alpha
-        // of a half is as white, and the pixel is an eighth there
-        for (lamp, alpha, shown) in [(50., 1., [137, 137, 137, 255]), (50., 0.5, [255, 255, 255, 32])] {
+        // a lamp far brighter than white, one of four samples, counts as white: a quarter of the light, or a quarter of the pixel where
+        // nothing is behind it. White that covers a half of its sample covers an eighth, and so does a glow as bright without an alpha
+        for (lamp, alpha, shown) in [(50., 1., [137, 137, 137, 255]), (50., 0.5, [255, 255, 255, 64]), (0.5, 0.5, [255, 255, 255, 32]), (0.5, 0., [255, 255, 255, 32])] {
             let one = |v: f32, rest: f32| row(&[v, rest, rest, rest]);
             let rest = if alpha == 1. { 1. } else { 0. };
             let path = save("lamp", IntegerBounds::from_dimensions((2, 2)), vec![part("", (2, 2), ZIP, vec![("R", one(lamp, 0.)), ("G", one(lamp, 0.)), ("B", one(lamp, 0.)), ("A", one(alpha, rest))])]);
