@@ -258,6 +258,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Hareketi oynat ya da duraklat (K)", "Play or pause the motion (K)"),
     ("Dosyadaki hareketler", "Motions in the file"),
     ("Hareket {n}", "Motion {n}"),
+    ("Hepsi birlikte", "All together"),
     ("saniyede {n} kare", "{n} fps"),
     ("Hareketi önizleme için çok büyük, model duruyor", "Its motion is too large for the preview, so the model stands still"),
     ("Hareketi okunamadı, model duruyor", "Its motion could not be read, so the model stands still"),

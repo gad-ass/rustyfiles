@@ -72,6 +72,8 @@ pub struct Motion {
     places: Vec<(u32, Place)>,
     points: Vec<Point>,
     held: Vec<Held>,
+    /// Where the places of `stands` are without motion, if points hung on their bones then too. Empty: every part stood as a whole.
+    pub still: Vec<Place>,
     corners: Vec<[u32; 3]>,
     /// Where the surface faces at the corners, within the part. Empty: the file does not say.
     normals: Vec<[u32; 3]>,
@@ -82,7 +84,7 @@ impl Motion {
     pub fn new(takes: Vec<Take>, rate: f64, stands: Box<dyn Stands>, count: usize, room: &mut Room) -> Result<Self> {
         // (a rate that cannot be is the usual one)
         let rate = if (1. ..=1000.).contains(&rate) { rate } else { 30. };
-        Ok(Self { takes, rate, stands, parts: vec![], places: vec![], points: vec![], held: vec![], corners: room.list(count)?, normals: room.list(count)? })
+        Ok(Self { takes, rate, stands, parts: vec![], places: vec![], points: vec![], held: vec![], still: vec![], corners: room.list(count)?, normals: room.list(count)? })
     }
 
     /// How many triangles the parts have so far.
@@ -196,9 +198,32 @@ impl Moving {
             // worked out for the model as it stands: brought back into the parts, they go with them
             let mut normals = std::mem::take(&mut motion.normals);
             normals.resize(count, [0; 3]);
+            let mut stood: Vec<Place> = Vec::new();
+            if !motion.still.is_empty() {
+                stood = room.list(motion.places.len())?;
+                stood.extend(motion.places.iter().map(|(by, inner)| motion.still.get(*by as usize).unwrap_or(&Place::HERE).of(inner)));
+            }
             motion.across(0, count, |p| p.triangles, |part, from, to| {
-                let back = part.rest.turned_back();
-                for i in from..to { normals[i] = smooth[i].map(|n| if n == 0 { 0 } else { pack(back.direction(unpack(n).map(f64::from)).map(|v| v as f32)) }); }
+                let whole = part.rest.turned_back();
+                for i in from..to {
+                    normals[i] = std::array::from_fn(|c| {
+                        if smooth[i][c] == 0 { return 0; }
+                        let n = unpack(smooth[i][c]).map(f64::from);
+                        let back = match part.held.filter(|_| !stood.is_empty()) {
+                            None => whole.direction(n),
+                            Some(first) => {
+                                let held = &motion.held[first+motion.corners[i][c] as usize-part.points];
+                                let mut sum = [0.; 3];
+                                for (by, share) in held.by.iter().zip(held.share).take_while(|(_, share)| *share > 0.) {
+                                    let back = stood[part.places+*by as usize].turned_back().direction(n);
+                                    for r in 0..3 { sum[r] += back[r]*share as f64; }
+                                }
+                                sum
+                            }
+                        };
+                        pack(back.map(|v| v as f32))
+                    });
+                }
             });
             motion.normals = normals;
         }

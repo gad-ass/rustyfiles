@@ -2,8 +2,11 @@
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 use std::{collections::HashMap, path::{Path, PathBuf}, sync::atomic::Ordering::Relaxed};
-use super::{FILE, read_all, mesh::{Alpha, Corner, Material, Mesh, MAX, PARTS, Point, TooLarge, xyz, u32_at}};
-use super::{folder::Folder, place::Place, room::Room, texture::Source};
+use super::{FILE, read_all, mesh::{Alpha, Corner, Material, Mesh, MAX, PARTS, Point, Shown, TooLarge, xyz, u32_at}};
+use super::{folder::Folder, place::{Place, Vec3}, room::Room, texture::Source};
+use std::{borrow::Cow, cell::{Cell, OnceCell}, sync::atomic::AtomicBool};
+
+pub mod motion;
 
 fn base64(s: &str) -> Result<Vec<u8>> {
     let mut out = Vec::new();
@@ -62,10 +65,8 @@ fn cost(json: &[u8]) -> usize { json.iter().map(|b| match b { b'{' => 250, b'[' 
 
 fn num(v: &Value) -> Result<usize> { Ok(v.as_u64().context("number")?.try_into()?) }
 
-fn accessor<'a>(doc: &Value, data: &'a [u8], id: &Value, kind: &str) -> Result<(usize, impl Iterator<Item=&'a [u8]> + use<'a>)> {
+fn accessor<'a>(doc: &Value, data: &'a Data, id: &Value, kind: &str) -> Result<(usize, impl Iterator<Item=&'a [u8]> + use<'a>)> {
     let a = &doc["accessors"][num(id)?];
-    let view = &doc["bufferViews"][num(&a["bufferView"])?];
-    ensure!(view["buffer"] == 0 && a["sparse"].is_null());
     ensure!(a["type"] == kind, "type");
     let size = match (num(&a["componentType"])?, kind) {
         (5126, "VEC3") => 12, (5126, "VEC2") => 8,
@@ -74,19 +75,48 @@ fn accessor<'a>(doc: &Value, data: &'a [u8], id: &Value, kind: &str) -> Result<(
         (5121, "VEC4") => 4, (5123, "VEC4") => 8, (5126, "VEC4") => 16, (5126, "MAT4") => 64,
         _ => anyhow::bail!("type"),
     };
+    Ok((size, elements(doc, data, a, size)?))
+}
+
+/// The pieces of `size` bytes that an accessor counts.
+fn elements<'a>(doc: &Value, data: &'a Data, a: &Value, size: usize) -> Result<impl Iterator<Item=&'a [u8]> + use<'a>> {
+    let view = &doc["bufferViews"][num(&a["bufferView"])?];
+    ensure!(a["sparse"].is_null());
     let stride = num(&view["byteStride"]).unwrap_or(size);
     let count = num(&a["count"])?;
     ensure!(stride >= size && stride <= 252 && count > 0);
     ensure!(count <= 3*MAX, TooLarge);
-    let b = data.get(num(&view["byteOffset"]).unwrap_or(0)..).context("offset")?
-        .get(..num(&view["byteLength"])?).context("length")?
-        .get(num(&a["byteOffset"]).unwrap_or(0)..).context("accessor")?;
+    let b = data.view(view)?.get(num(&a["byteOffset"]).unwrap_or(0)..).context("accessor")?;
     ensure!(b.len() >= (count-1)*stride+size);
-    Ok((size, b.chunks(stride).take(count)))
+    Ok(b.chunks(stride).take(count))
 }
 
-/// Where a node stands in its parent: a matrix, or a shift, a turn (a quaternion) and a scale.
-fn place(node: &Value) -> Result<Place> {
+/// A whole number of 1, 2 or 4 bytes.
+fn whole(b: &[u8], size: usize) -> usize {
+    match size {
+        1 => b[0] as usize, 2 => u16::from_le_bytes([b[0],b[1]]) as usize,
+        _ => u32::from_le_bytes([b[0],b[1],b[2],b[3]]) as usize,
+    }
+}
+
+/// A shift, a turn (a quaternion) and a scale.
+#[derive(Clone, Copy)]
+struct Said { shift: Vec3, turn: [f64; 4], scale: Vec3 }
+
+impl Said {
+    fn place(&self) -> Place {
+        let [x,y,z,w] = self.turn;
+        let turn = Place { m: [
+            [1.-2.*(y*y+z*z), 2.*(x*y-z*w), 2.*(x*z+y*w)],
+            [2.*(x*y+z*w), 1.-2.*(x*x+z*z), 2.*(y*z-x*w)],
+            [2.*(x*z-y*w), 2.*(y*z+x*w), 1.-2.*(x*x+y*y)],
+        ], t: self.shift };
+        turn.of(&Place::scale(self.scale))
+    }
+}
+
+/// Where a node stands in its parent: a matrix, or what [`Said`] has.
+fn place(node: &Value) -> Result<(Place, Option<Said>)> {
     fn list<const N: usize>(v: &Value, or: [f64; N]) -> Result<[f64; N]> {
         let Some(v) = v.as_array() else { return Ok(or) };
         ensure!(v.len() == N);
@@ -96,18 +126,13 @@ fn place(node: &Value) -> Result<Place> {
     }
     if !node["matrix"].is_null() {
         let m = list(&node["matrix"], [0.; 16])?;
-        return Ok(Place { m: std::array::from_fn(|r| [m[r], m[4+r], m[8+r]]), t: [m[12],m[13],m[14]] });
+        return Ok((Place { m: std::array::from_fn(|r| [m[r], m[4+r], m[8+r]]), t: [m[12],m[13],m[14]] }, None));
     }
-    let [x,y,z,w] = list(&node["rotation"], [0.,0.,0.,1.])?;
-    let turn = Place { m: [
-        [1.-2.*(y*y+z*z), 2.*(x*y-z*w), 2.*(x*z+y*w)],
-        [2.*(x*y+z*w), 1.-2.*(x*x+z*z), 2.*(y*z-x*w)],
-        [2.*(x*z-y*w), 2.*(y*z+x*w), 1.-2.*(x*x+y*y)],
-    ], t: list(&node["translation"], [0.; 3])? };
-    Ok(turn.of(&Place::scale(list(&node["scale"], [1.; 3])?)))
+    let said = Said { turn: list(&node["rotation"], [0.,0.,0.,1.])?, shift: list(&node["translation"], [0.; 3])?, scale: list(&node["scale"], [1.; 3])? };
+    Ok((said.place(), Some(said)))
 }
 
-/// The meshes of the scene and their places, and the number of the node if points of it hang on joints. A mesh can stand in many places.
+/// The meshes of the scene, their places and the nodes that stand there. A mesh can stand in many places.
 /// `stand`: where every node is that a skin can name.
 fn scene(doc: &Value, stand: &mut HashMap<usize, Place>, room: &mut Room) -> Result<Vec<(usize, Place, Option<usize>)>> {
     let skins = doc["skins"].is_array();
@@ -128,8 +153,8 @@ fn scene(doc: &Value, stand: &mut HashMap<usize, Place>, room: &mut Room) -> Res
     while let Some((id, parent)) = open.pop() {
         let node = nodes.get(id).context("node")?;
         if node["extensions"]["KHR_node_visibility"]["visible"] == false { continue; }
-        let here = parent.of(&place(node)?);
-        if !node["mesh"].is_null() { shown.push((num(&node["mesh"])?, here, node["skin"].is_u64().then_some(id))); }
+        let here = parent.of(&place(node)?.0);
+        if !node["mesh"].is_null() { shown.push((num(&node["mesh"])?, here, Some(id))); }
         if skins {
             room.take(size_of::<(usize, Place)>()*2)?;
             stand.insert(id, here);
@@ -146,7 +171,10 @@ fn scene(doc: &Value, stand: &mut HashMap<usize, Place>, room: &mut Room) -> Res
 
 /// The points of a mesh that hang on joints. Where its own node stands says nothing about them.
 struct Skin {
+    /// Where the points stand that hang on a joint.
     joints: Vec<Place>,
+    /// The node of each joint, and how the points stand in it.
+    nodes: Vec<(usize, Place)>,
     /// For every point `sets` times four joints, and how much of it hangs on each.
     sets: usize,
     held: Vec<([u16; 4], [f32; 4])>,
@@ -154,18 +182,24 @@ struct Skin {
 
 impl Skin {
     /// `p`: the primitive, which has `count` points.
-    fn read(doc: &Value, bytes: &[u8], node: usize, stand: &HashMap<usize, Place>, p: &Value, count: usize, room: &mut Room) -> Result<Self> {
+    fn read(doc: &Value, bytes: &Data, node: usize, stand: &HashMap<usize, Place>, p: &Value, count: usize, room: &mut Room) -> Result<Self> {
         let skin = &doc["skins"][num(&doc["nodes"][node]["skin"])?];
         let list = skin["joints"].as_array().context("joints")?;
         let mut joints = room.list(list.len())?;
-        for joint in list { joints.push(*stand.get(&num(joint)?).context("joint")?); }
+        let mut nodes = room.list(list.len())?;
+        for joint in list {
+            let node = num(joint)?;
+            joints.push(*stand.get(&node).context("joint")?);
+            nodes.push((node, Place::HERE));
+        }
         // (without them the points already are where the joints count from)
         if !skin["inverseBindMatrices"].is_null() {
             let (_, binds) = accessor(doc, bytes, &skin["inverseBindMatrices"], "MAT4")?;
             ensure!(binds.size_hint().0 >= joints.len(), "matrices");
-            for (joint, b) in joints.iter_mut().zip(binds) {
+            for ((joint, (_, inner)), b) in joints.iter_mut().zip(&mut nodes).zip(binds) {
                 let c = [xyz(b,0)?, xyz(b,16)?, xyz(b,32)?, xyz(b,48)?].map(|c| c.map(f64::from));
-                *joint = joint.of(&Place { m: std::array::from_fn(|r| [c[0][r], c[1][r], c[2][r]]), t: c[3] });
+                *inner = Place { m: std::array::from_fn(|r| [c[0][r], c[1][r], c[2][r]]), t: c[3] };
+                *joint = joint.of(inner);
             }
         }
         // (eight joints for one point are as many as programs write)
@@ -184,7 +218,7 @@ impl Skin {
                 }));
             }
         }
-        Ok(Self { joints, sets, held })
+        Ok(Self { joints, nodes, sets, held })
     }
 
     /// Where a point stands, if a joint holds it.
@@ -204,7 +238,53 @@ impl Skin {
     }
 }
 
-pub fn read(path: &Path, data: &[u8], mesh: &mut Mesh) -> Result<()> {
+/// The numbers of a file: in it, in files beside it, or both. A file beside it is read when something in it is needed first: the motion
+/// can have one of its own, and the picture of the model does not wait for it.
+struct Data<'a> {
+    path: &'a Path,
+    closed: &'a AtomicBool,
+    buffers: Vec<(Option<String>, OnceCell<Cow<'a, [u8]>>)>,
+    /// So many bytes the files beside it can still have together.
+    left: Cell<u64>,
+}
+
+impl Data<'_> {
+    fn view(&self, view: &Value) -> Result<&[u8]> {
+        let (uri, bytes) = self.buffers.get(num(&view["buffer"])?).context("buffer")?;
+        let bytes = match bytes.get() {
+            Some(bytes) => bytes,
+            None => {
+                let (read, wrong) = match self.beside(uri.as_deref()) { Ok(read) => (read, None), Err(e) => (Vec::new(), Some(e)) };
+                // (one that cannot be read is empty from then on, and not tried again)
+                let kept = bytes.get_or_init(|| Cow::Owned(read));
+                if let Some(e) = wrong { return Err(e); }
+                kept
+            }
+        };
+        bytes.get(num(&view["byteOffset"]).unwrap_or(0)..).context("offset")?.get(..num(&view["byteLength"])?).context("length")
+    }
+
+    fn beside(&self, uri: Option<&str>) -> Result<Vec<u8>> {
+        let left = self.left.get();
+        let uri = uri.context("buffer")?;
+        let bytes = if uri.starts_with("data:") {
+            base64(uri.split_once(";base64,").context("data uri")?.1)?
+        } else {
+            // (looked at as it will be opened: `%2F` is a slash too)
+            let name = plain(uri);
+            ensure!(name.to_ascii_lowercase().ends_with(".bin"));
+            let side = inside(self.path,&name).context("side file")?;
+            let meta = side.symlink_metadata()?;
+            ensure!(meta.len() <= left, TooLarge);
+            read_all(std::fs::File::open(side)?,meta.len(),left,self.closed)?
+        };
+        self.left.set(left.saturating_sub(bytes.len() as u64));
+        Ok(bytes)
+    }
+}
+
+/// The text of a file and its numbers.
+fn open<'a>(path: &'a Path, data: &'a [u8], closed: &'a AtomicBool, room: &mut Room) -> Result<(Value, Data<'a>)> {
     let (json, bin) = if data.starts_with(b"glTF") {
         ensure!(u32_at(data,4)? == 2 && u32_at(data,16)? == 0x4e4f534a);
         let end = 20+u32_at(data,12)? as usize;
@@ -213,23 +293,21 @@ pub fn read(path: &Path, data: &[u8], mesh: &mut Mesh) -> Result<()> {
         (json, data.get(end+8..).context("bin")?)
     } else { (data, &[][..]) };
     ensure!(json.len() <= 32<<20, TooLarge);
-    mesh.room.take(cost(json))?;
+    room.take(cost(json))?;
     let doc: Value = serde_json::from_slice(json)?;
-    let owned;
-    let bytes = if let Some(uri) = doc["buffers"][0]["uri"].as_str() {
-        owned = if uri.starts_with("data:") {
-            base64(uri.split_once(";base64,").context("data uri")?.1)?
-        } else {
-            // (looked at as it will be opened: `%2F` is a slash too)
-            let name = plain(uri);
-            ensure!(name.to_ascii_lowercase().ends_with(".bin"));
-            let side = inside(path,&name).context("side file")?;
-            let meta = side.symlink_metadata()?;
-            ensure!(meta.len() <= FILE, TooLarge);
-            read_all(std::fs::File::open(side)?,meta.len(),FILE,&mesh.closed)?
-        };
-        owned.as_slice()
-    } else { bin };
+    let buffers = doc["buffers"].as_array().into_iter().flatten().enumerate().map(|(i, buffer)| {
+        let uri = buffer["uri"].as_str().map(str::to_string);
+        // (only the first one can be in the file itself)
+        let own = if i == 0 && uri.is_none() { OnceCell::from(Cow::Borrowed(bin)) } else { OnceCell::new() };
+        (uri, own)
+    }).collect();
+    Ok((doc, Data { path, closed, buffers, left: Cell::new(FILE) }))
+}
+
+pub fn read(path: &Path, data: &[u8], mesh: &mut Mesh) -> Result<()> {
+    let closed = mesh.closed.clone();
+    let (doc, bytes) = open(path, data, &closed, &mut mesh.room)?;
+    let bytes = &bytes;
     let mut folder = None;
     let mut load = |mesh: &mut Mesh, image: &Value| -> Option<usize> {
         let source = if let Some(uri) = image["uri"].as_str() {
@@ -242,9 +320,7 @@ pub fn read(path: &Path, data: &[u8], mesh: &mut Mesh) -> Result<()> {
             }
         } else {
             let view = &doc["bufferViews"][image["bufferView"].as_u64()? as usize];
-            if view["buffer"] != 0 { return None; }
-            let from = view["byteOffset"].as_u64().unwrap_or(0) as usize;
-            let part = bytes.get(from..)?.get(..view["byteLength"].as_u64()? as usize)?;
+            let part = bytes.view(view).ok()?;
             // (a damaged file can give the same bytes to thousands of pictures)
             mesh.room.take(part.len()).ok()?;
             Source::bytes(part.to_vec())
@@ -276,11 +352,17 @@ pub fn read(path: &Path, data: &[u8], mesh: &mut Mesh) -> Result<()> {
     let mut stand = HashMap::new();
     let shown = scene(&doc, &mut stand, &mut mesh.room)?;
     let room = mesh.room;
-    for (id, place, skinned) in shown {
-        for p in doc["meshes"][id]["primitives"].as_array().context("primitives")? {
+    // (read after the model is shown)
+    if motion::any(&doc) { mesh.shown = Some(Vec::new()); }
+    for (id, place, node) in shown {
+        let skinned = node.filter(|&n| doc["nodes"][n]["skin"].is_u64());
+        for (number, p) in doc["meshes"][id]["primitives"].as_array().context("primitives")?.iter().enumerate() {
             ensure!(!mesh.closed.load(Relaxed), "closed");
             parts = parts.checked_sub(1).ok_or(TooLarge)?;
             if p["mode"].as_u64().unwrap_or(4) != 4 { continue; }
+            // (without a scene there are no nodes that could move)
+            if node.is_none() { mesh.shown = None; }
+            if let (Some(shown), Some(part)) = (&mut mesh.shown, node) { shown.push(Shown { shape: number, part, first: mesh.triangles.len() }); }
             let (_, positions) = accessor(&doc, bytes, &p["attributes"]["POSITION"], "VEC3")?;
             budget = budget.checked_sub(positions.size_hint().0).ok_or(TooLarge)?;
             // (the lists of the part before are gone)
@@ -297,10 +379,7 @@ pub fn read(path: &Path, data: &[u8], mesh: &mut Mesh) -> Result<()> {
                 let (size, indices) = accessor(&doc, bytes, &p["indices"], "SCALAR")?;
                 budget = budget.checked_sub(indices.size_hint().0).ok_or(TooLarge)?;
                 ids = mesh.room.list(indices.size_hint().0)?;
-                ids.extend(indices.map(|b| match size {
-                    1 => b[0] as usize, 2 => u16::from_le_bytes([b[0],b[1]]) as usize,
-                    _ => u32::from_le_bytes([b[0],b[1],b[2],b[3]]) as usize,
-                }));
+                ids.extend(indices.map(|b| whole(b,size)));
             }
             // (what is missing or written in a way not read here costs the looks, not the model)
             let facing = place.facing();

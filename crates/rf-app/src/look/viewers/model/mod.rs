@@ -145,10 +145,14 @@ fn read(path: &Path, ext: &str, closed: Arc<AtomicBool>, quality: &Quality) -> a
 }
 
 /// The same model as `mesh` with what moves in it, or `None` if nothing does. `bytes`: its file.
-fn moving(mesh: &Mesh, bytes: Vec<u8>, quality: &Quality) -> anyhow::Result<Option<Moving>> {
+fn moving(mesh: &Mesh, path: &Path, ext: &str, bytes: Vec<u8>, quality: &Quality) -> anyhow::Result<Option<Moving>> {
     let mut room = room::Room::of(motion::ROOM);
     let shown = mesh.shown.as_deref().unwrap_or_default();
-    let motion: Option<Motion> = fbx::motion::read(&bytes, shown, mesh.triangles.len(), &mesh.closed, &mut room)?;
+    let count = mesh.triangles.len();
+    let motion: Option<Motion> = match ext {
+        "fbx" => fbx::motion::read(&bytes, shown, count, &mesh.closed, &mut room)?,
+        _ => gltf::motion::read(path, &bytes, shown, count, &mesh.closed, &mut room)?,
+    };
     drop(bytes);
     motion.map(|m| Moving::of(m, mesh, quality, &mut room)).transpose()
 }
@@ -187,8 +191,8 @@ impl Viewer for ModelViewer {
                             v.awaited = bytes.is_some();
                             v.draw(cx);
                             if let Some(bytes) = bytes {
-                                let mesh = mesh.clone();
-                                v.set_moving(cx.background_spawn(async move { moving(&mesh, bytes, &quality) }), cx);
+                                let (mesh, path, ext) = (mesh.clone(), path.clone(), ext.clone());
+                                v.set_moving(cx.background_spawn(async move { moving(&mesh, &path, &ext, bytes, &quality) }), cx);
                             }
                             let work = cx.background_spawn(async move { mesh.finish(&quality).then_some(Thing::Mesh(mesh)) });
                             v.finish(work, cx);
