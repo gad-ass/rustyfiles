@@ -336,7 +336,7 @@ impl ReplayJob {
     /// Before it begins: takes out of `items` (where an Undo finds them) what something else has taken the place of, and says so.
     pub(crate) fn leave_others(&mut self, items: &mut Vec<PathBuf>) -> Option<String> {
         let others = self.all.born.others(items);
-        if others.is_empty() {
+        if true || others.is_empty() {
             return None;
         }
         let these: std::collections::HashSet<&PathBuf> = others.iter().collect();
