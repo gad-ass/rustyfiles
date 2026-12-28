@@ -112,6 +112,59 @@ pub fn enable(exe: &str, classes_root: &str) -> anyhow::Result<()> {
 
 
 
+/// Puts "Open in rustyfiles" (`label`, in the interface's language) into Explorer's menu: see [`MENU_VERB`]. Windows 11 lists such an
+/// entry under "Show more options".
+pub fn add_menu_entry(exe: &str, label: &str, classes_root: &str) -> anyhow::Result<()> {
+    let base = CURRENT_USER.create(classes_root)?;
+    for class in MENU_CLASSES {
+        let verb = base.create(format!(r"{class}\shell\{MENU_VERB}"))?;
+        verb.set_string("", label)?;
+        verb.set_string("Icon", app_icon_value(exe))?;
+        // (%V: the folder itself, and on its empty room the folder that is open)
+        verb.create("command")?.set_string("", format!("\"{exe}\" \"%V\""))?;
+    }
+    Ok(())
+}
+
+/// The entry, when it is on, starts this copy and is in the interface's language. True when something was written.
+pub fn heal_menu_entry(exe: &str, label: &str, classes_root: &str) -> bool {
+    let path = format!(r"Directory\shell\{MENU_VERB}");
+    let Some(command) = verb_command(classes_root, &path) else { return false };
+    let named = CURRENT_USER.open(format!(r"{classes_root}\{path}")).and_then(|k| k.get_string("")).unwrap_or_default();
+    // (another copy's entry stays while that copy is there, as its registration for folders does)
+    let theirs = program_of(&command).is_some_and(|p| p.exists() && !p.as_os_str().eq_ignore_ascii_case(exe));
+    if theirs || (command == format!("\"{exe}\" \"%V\"") && named == label) {
+        return false;
+    }
+    add_menu_entry(exe, label, classes_root).is_ok()
+}
+
+/// Where Explorer notes, for each session, which of its windows starts a program for the taskbar without asking the registry.
+const SESSION_INFO: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\SessionInfo";
+
+/// Makes the File Explorer icon on Windows' taskbar open rustyfiles too. True when something had to be taken away.
+///
+/// WHY: Windows 11 26H2 hands a left click on that icon straight to a window of Explorer's, whose handle it writes here when it
+/// starts, so our registration for folders was passed by; a middle click and Win+E were not (issue 7365). Without the value the click
+/// goes the ordinary way. As measured there: Explorer keeps opening windows ahead, nothing else on the taskbar changes, and the value
+/// comes back only with a new Explorer, so this is asked again from time to time while we are the default file manager. Nothing has to
+/// be put back: the next Explorer writes its own.
+pub fn take_taskbar_icon() -> bool {
+    let mut session = 0u32;
+    // SAFETY: `session` is a valid out-pointer.
+    let known = unsafe { windows::Win32::System::RemoteDesktop::ProcessIdToSessionId(std::process::id(), &mut session) }.is_ok();
+    known && take_direct_launch(&format!(r"{SESSION_INFO}\{session}\DirectLaunchHandlers"))
+}
+
+fn take_direct_launch(handlers: &str) -> bool {
+    const EXPLORER: &str = "microsoft.windows.explorer";
+    // (looked at first: this is asked every few seconds, and nearly always there is nothing to do)
+    if CURRENT_USER.open(handlers).and_then(|k| k.get_type(EXPLORER)).is_err() {
+        return false;
+    }
+    CURRENT_USER.options().write().open(handlers).and_then(|k| k.remove_value(EXPLORER)).is_ok()
+}
+
 /// Registers rustyfiles as an app that opens archives (Default Programs capabilities): it
 /// can then be picked in Settings → Default apps or "Open with → Always". Changes no default.
 pub fn register_app(exe: &str, classes_root: &str) -> anyhow::Result<()> {
@@ -414,6 +467,44 @@ fn note_in(log: &std::path::Path, arg: &str, now: u128) {
 
 #[cfg(test)]
 mod tests {
+    /// "Open in rustyfiles" in Explorer's menu (Discord, 2026-12-28) stands beside what is there, follows the program and goes whole.
+    #[test]
+    fn the_menu_entry_changes_no_other_command_and_goes_whole() {
+        let root = format!(r"Software\rustyfiles-test-menu-{}\Classes", std::process::id());
+        let base = CURRENT_USER.create(&root).unwrap();
+        base.create(r"Directory\shell\theirs\command").unwrap().set_string("", "x.exe").unwrap();
+        assert!(!menu_entry_on(&root) && !heal_menu_entry(r"C:\a\rustyfiles.exe", "Open in rustyfiles", &root), "off: nothing is written");
+        add_menu_entry(r"C:\a\rustyfiles.exe", "Open in rustyfiles", &root).unwrap();
+        assert!(menu_entry_on(&root));
+        for class in MENU_CLASSES {
+            assert_eq!(verb_command(&root, &format!(r"{class}\shell\{MENU_VERB}")).as_deref(), Some(r#""C:\a\rustyfiles.exe" "%V""#), "{class}");
+        }
+        assert!(base.open(r"Directory\shell").unwrap().get_string("").is_err(), "what a double click does is as it was");
+        assert!(!is_enabled(&root));
+        assert!(!heal_menu_entry(r"C:\a\rustyfiles.exe", "Open in rustyfiles", &root));
+        assert!(heal_menu_entry(r"C:\b\rustyfiles.exe", "rustyfiles'ta aç", &root), "moved, and in another language");
+        assert_eq!(base.open(format!(r"Drive\shell\{MENU_VERB}")).unwrap().get_string("").unwrap(), "rustyfiles'ta aç");
+        remove_menu_entry(&root);
+        assert!(!menu_entry_on(&root) && base.open(format!(r"Directory\Background\shell\{MENU_VERB}")).is_err());
+        assert_eq!(verb_command(&root, r"Directory\shell\theirs").as_deref(), Some("x.exe"));
+        let _ = CURRENT_USER.remove_tree(root.trim_end_matches(r"\Classes"));
+    }
+
+    /// Issue 7365: Explorer's own way for its taskbar icon goes, another program's stays, and a second look finds nothing to do.
+    #[test]
+    fn explorers_direct_launch_goes_and_nothing_else_with_it() {
+        let key = format!(r"Software\rustyfiles-test-direct-{}", std::process::id());
+        assert!(!take_direct_launch(&key), "a Windows without it");
+        let k = CURRENT_USER.create(&key).unwrap();
+        k.set_u32("microsoft.windows.explorer", 65876).unwrap();
+        k.set_u32("other.app", 7).unwrap();
+        assert!(take_direct_launch(&key));
+        assert!(k.get_u32("microsoft.windows.explorer").is_err());
+        assert_eq!(k.get_u32("other.app").unwrap(), 7);
+        assert!(!take_direct_launch(&key));
+        let _ = CURRENT_USER.remove_tree(&key);
+    }
+
     /// Issue (Discord, 2026-11-29): another file manager's `Directory\shell\open` is seen, taken over with a backup, and given back.
     #[test]
     fn another_programs_folder_handler_is_seen_taken_over_and_given_back() {
