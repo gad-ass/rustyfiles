@@ -108,7 +108,7 @@ impl Progress {
 }
 
 impl Lesson for Progress {
-    const PRACTICE: Practice = Practice { name: "QuickSearch practice", files: &FILES };
+    const PRACTICE: Practice = Practice { name: "QuickSearch practice", files: &FILES, saved: None };
 
     fn flag() -> &'static AtomicBool {
         static RUNS: AtomicBool = AtomicBool::new(false);
@@ -205,7 +205,7 @@ fn drawn(progress: &Progress, keys: &str, p: &Palette) -> AnyElement {
         ]
     };
     let sign = if step == Step::Done { L::CircleCheck } else { L::Keyboard };
-    tour::card("quick-tour", (progress.step, STEPS.len()), sign, title, line, buttons, p)
+    tour::card("quick-tour", (progress.step, STEPS.len()), sign, title.to_string(), line, None, buttons, p)
 }
 
 #[cfg(test)]

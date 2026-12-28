@@ -544,7 +544,7 @@ fn targets_first(moves: Vec<rename::Step>, orig: &std::collections::HashMap<Stri
     order.into_iter().filter_map(|k| moves[k].take()).collect()
 }
 
-fn checkbox(id: &'static str, label: &'static str, on: bool, p: &Palette) -> Stateful<Div> {
+pub(crate) fn checkbox(id: &'static str, label: impl Into<SharedString>, on: bool, p: &Palette) -> Stateful<Div> {
     h_flex()
         .id(id)
         .gap_2()
@@ -563,7 +563,7 @@ fn checkbox(id: &'static str, label: &'static str, on: bool, p: &Palette) -> Sta
                 .when(on, |d| d.bg(p.accent))
                 .when(on, |d| d.child(Icon::new(L::Check).size(icon::XS).text_color(p.accent_text))),
         )
-        .child(label)
+        .child(label.into())
 }
 
 fn chip(id: impl Into<ElementId>, label: &'static str, on: bool, p: &Palette) -> Stateful<Div> {
