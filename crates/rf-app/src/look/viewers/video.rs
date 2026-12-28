@@ -1109,6 +1109,28 @@ impl Render for MediaView {
                 .p_4()
                 .child(div().text_color(p.text).child(t!("Bu dosya oynatılamıyor")))
                 .child(div().text_xs().text_color(p.text_secondary).child(e.clone()))
+                // (not for a file still being downloaded: what is shown is HyperDownload's stream, no file another program could open)
+                .children(crate::look::stream::parse(&self.path).is_none().then(|| {
+                    div()
+                        .id("media-open-outside")
+                        .mt_2()
+                        .px_3()
+                        .py_1p5()
+                        .rounded(crate::theme::RADIUS_SM)
+                        .border_1()
+                        .border_color(p.border)
+                        .text_sm()
+                        .text_color(p.text)
+                        .hover(|s| s.bg(p.hover))
+                        .active(|s| s.bg(p.pressed))
+                        // (a press here is not the start of dragging the file out of the preview)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(t!("Varsayılan programla aç"))
+                        .on_click(cx.listener(|v, _, window, _| {
+                            crate::look::window::open_as_usual(v.path.clone());
+                            window.remove_window();
+                        }))
+                }))
                 .into_any_element();
         }
         if !self.video {

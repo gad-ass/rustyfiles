@@ -2073,6 +2073,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Açılmış:", "Unpacked:"),
     ("Bu arşiv parolalı; içeriğini görmek için klasör olarak açın", "This archive is password protected; open it as a folder to see its contents"),
     ("Bu dosya oynatılamıyor", "This file cannot be played"),
+    ("Varsayılan programla aç", "Open in the default program"),
     ("Bu biçim desteklenmiyor (ne FilmCraft ne de Windows çözebildi)", "This format is not supported (neither FilmCraft nor Windows could decode it)"),
     ("Hızlı Bakış", "Quick Look"),
     ("Explorer ve masaüstünde de Boşluk ile önizle", "Preview with Space in Explorer and on the desktop too"),

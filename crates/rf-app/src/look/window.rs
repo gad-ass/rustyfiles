@@ -225,6 +225,16 @@ pub(crate) fn prepare_viewer(path: &std::path::Path, cx: &mut App) -> (Box<dyn V
     (viewer, prepared)
 }
 
+/// Opens the shown file the way a double click in the list does (the bar's Open, Enter, a video that cannot be played here).
+pub(crate) fn open_as_usual(p: PathBuf) {
+    rf_win::sta::run(move |_| {
+        crate::open_rules_page::follow_file();
+        if let Err(e) = rf_win::openrules::open(&p) {
+            log::warn!("look open: {e:#}");
+        }
+    });
+}
+
 impl LookWindow {
     pub(crate) fn new(
         path: PathBuf,
@@ -605,13 +615,7 @@ impl LookWindow {
     }
 
     fn open_file(&self) {
-        let p = self.path.clone();
-        rf_win::sta::run(move |_| {
-            crate::open_rules_page::follow_file();
-            if let Err(e) = rf_win::openrules::open(&p) {
-                log::warn!("look open: {e:#}");
-            }
-        });
+        open_as_usual(self.path.clone());
     }
 
     /// Windows' share sheet for the shown file, over DirectLook's window (`rf_win::share`, issue 48).
