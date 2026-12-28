@@ -394,7 +394,7 @@ pub(crate) fn rename_all(dir: &std::path::Path, pairs: &[(String, String)]) -> (
     (done, errors)
 }
 
-fn checkbox(id: &'static str, label: &'static str, on: bool, p: &Palette) -> Stateful<Div> {
+pub(crate) fn checkbox(id: &'static str, label: impl Into<SharedString>, on: bool, p: &Palette) -> Stateful<Div> {
     h_flex()
         .id(id)
         .gap_2()
@@ -413,7 +413,7 @@ fn checkbox(id: &'static str, label: &'static str, on: bool, p: &Palette) -> Sta
                 .when(on, |d| d.bg(p.accent))
                 .when(on, |d| d.child(Icon::new(L::Check).size(icon::XS).text_color(p.accent_text))),
         )
-        .child(label)
+        .child(label.into())
 }
 
 fn chip(id: impl Into<ElementId>, label: &'static str, on: bool, p: &Palette) -> Stateful<Div> {

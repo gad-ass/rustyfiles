@@ -7046,7 +7046,7 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         L::Lightbulb,
         t!("QuickSearch'ü deneyin"),
         Some(t!("Bir alıştırma klasörü açar ve adım adım gösterir: yazarak bulmak, oklarla seçmek, önizlemek. Dosyalarınıza dokunmaz; sonunda klasör silinir.")),
-        button("quick-tour-start", p, t!("Başlat"), |_, cx| crate::workspace::Workspace::start_tour(cx)),
+        button("quick-tour-start", p, t!("Başlat"), |_, cx| crate::workspace::Workspace::start_tour::<crate::quick_tour::Progress>(cx)),
     ));
     v.push(section(p, t!("Seçim")));
     v.push(card(p, L::MousePointer, t!("Üzerine gelince seç"), None, sw("hover-sel", p, s.select_on_hover, |s, v| s.select_on_hover = v)));
@@ -9537,6 +9537,7 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     {
         let (keys, at_start, follow) = (crate::keymap_editor::pretty(&crate::dialog_jump::keys(s)), s.dialog_windows_jump_at_start, s.dialog_windows_follow);
         let how_open = ui(cx).open.contains("dialog-windows-how");
+        let tour_keys = keys.clone();
         out.push(toggle_expander(
             "dialog-windows-jump",
             p,
@@ -9578,6 +9579,16 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             },
             cx,
         ));
+        // (offered while it is off too: the tour shows it without turning it on)
+        let tour = card(
+            p,
+            L::Lightbulb,
+            &t!("Bir Kaydet penceresinde {keys} deneyin").replace("{keys}", &tour_keys),
+            Some(t!("Bir alıştırma klasörü ve bir Kaydet penceresi açar, adım adım gösterir. Dosyalarınıza dokunmaz; sonunda klasör silinir.")),
+            button("dialog-tour-start", p, t!("Başlat"), |_, cx| crate::workspace::Workspace::start_tour::<crate::dialog_tour::Progress>(cx)),
+        );
+        // (one process holds the keys, and only there the tour can show them)
+        out.push(if crate::quick_search::hotkey_owner() { tour } else { inert_with_line(p, 50., t!("Kısayollar başka bir rustyfiles'ta: turu oradan başlatın."), tour) });
     }
     // the apps whose Open / Save windows stay Windows' own (added with the dialog's own button, issue 371), in a card of their own
     // that opens: one card per program made the page long (the reporter: "a sub-section ... to keep the menu clean"). A program can

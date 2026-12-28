@@ -180,6 +180,8 @@ mod stopped_drives;
 mod usb_hotkey;
 #[cfg(windows)]
 mod dialog_jump;
+#[cfg(windows)]
+mod dialog_tour;
 mod transfer_view;
 mod tags;
 mod undo;
@@ -869,6 +871,8 @@ pub(crate) fn activate_main_services(cx: &mut App) {
     // the folder organizer's watchers (only if a rule runs by itself); not in helper processes
     organizer::init(cx);
     tour::init::<quick_tour::Progress>(cx);
+    #[cfg(windows)]
+    tour::init::<dialog_tour::Progress>(cx);
     // Ferry (off until the user turns it on): only the main process listens
     ferry::init(cx);
     cx.background_spawn(async { crate::admin_helper::check_version() }).detach();
@@ -1639,6 +1643,12 @@ pub fn main() {
     if std::env::args().nth(1).as_deref() == Some(rf_win::dialog_jump::ARG) {
         let rest: Vec<std::ffi::OsString> = std::env::args_os().skip(2).collect();
         std::process::exit(rf_win::dialog_jump::helper_main(&rest));
+    }
+    // `--practice-save <place> <title>`: the Save window of that shortcut's tour (dialog_tour), in a process of its own
+    #[cfg(windows)]
+    if std::env::args().nth(1).as_deref() == Some(rf_win::practice_save::ARG) {
+        let rest: Vec<std::ffi::OsString> = std::env::args_os().skip(2).collect();
+        std::process::exit(dialog_tour::window_main(&rest));
     }
     // `--release-taskbar-autohide`: started by the beside-guard after the Dock dies (issue 4697), puts the user's own
     // taskbar auto-hide value back and exits before the single-instance wait or any window is opened.
@@ -2526,6 +2536,8 @@ pub fn main() {
         cx.on_window_closed(move |cx, id| {
             workspace::save_closed_placement(id, cx);
             tour::window_closed::<quick_tour::Progress>(id, cx);
+            #[cfg(windows)]
+            tour::window_closed::<dialog_tour::Progress>(id, cx);
             last_window::settle(cx, switcher_preview);
         })
         .detach();
