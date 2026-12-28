@@ -155,11 +155,11 @@ pub enum TreeEvent {
     /// Ctrl+click, middle click, a click with `sidebar_in_new_tab` on: open it in a new tab (Shift held: the other way round from the setting, this once).
     OpenTab(PathBuf, bool),
     /// Right click: the same menu a sidebar folder gets (Shift held: Windows' own menu, as on the sidebar's rows).
-    Menu(PathBuf),
+    Menu(NodeId, PathBuf),
     /// The menu key, Shift+F10: the sidebar's folder menu next to the row (the point), never Windows' classic menu.
-    KeyMenu(PathBuf, Point<Pixels>),
-    /// F2, the Rename command: rename this folder (the same box as the sidebar menu's Rename).
-    Rename(PathBuf),
+    KeyMenu(NodeId, PathBuf, Point<Pixels>),
+    /// F2, the Rename command: rename this folder (in its row, as the sidebar menu's Rename).
+    Rename(NodeId, PathBuf),
     /// Delete, Shift+Delete, the Delete command: delete this folder (true: for good, past the Recycle Bin).
     Delete(PathBuf, bool),
     /// Ctrl+V, Shift+Insert, the Paste command: paste into this folder, as the folder menu Paste row does.
@@ -251,6 +251,8 @@ pub struct SidebarTree {
     watchers: HashMap<String, DirWatch>,
     /// Typing a folder's first letters moves the keyboard to it, as in Explorer's tree and our file list (Discord, 2026-12-09).
     typed: crate::shell::desktop::typeahead::TypeSelect,
+    /// The row that is being renamed, and what it shows in place of its name (see `sidebar_rename`).
+    renamed: Option<(NodeId, sidebar_rename::RowName)>,
     pending_watch: HashSet<String>,
     wanted: HashSet<String>,
     tx: mpsc::UnboundedSender<Msg>,
@@ -491,6 +493,7 @@ impl SidebarTree {
             was_home: false,
             to_top: false,
             typed: Default::default(),
+            renamed: None,
             watchers: HashMap::new(),
             pending_watch: HashSet::new(),
             wanted: HashSet::new(),
@@ -756,7 +759,29 @@ impl SidebarTree {
         self.after_change(cx);
     }
 
+    /// Whether `id` is still the folder `path` and has a row (its branch is open).
+    pub(super) fn has_row(&self, id: NodeId, path: &Path) -> bool {
+        self.model.path_of(id) == Some(path) && self.model.row_index(id).is_some()
+    }
+
+    /// Brings a folder's row into view.
+    pub(super) fn show_node(&mut self, id: NodeId, cx: &mut Context<Self>) {
+        if let Some(row) = self.model.row_index(id) {
+            self.goal = Some(Goal { row, centre: false, tries: 2 });
+            cx.notify();
+        }
+    }
+
+    /// A row's name is a box now: the keys are the box's.
+    fn has_name_box(&self) -> bool {
+        matches!(self.renamed, Some((_, sidebar_rename::RowName::Box(_))))
+    }
+
     fn on_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        // (they come by here on their way from it, and a letter that is stopped is not typed)
+        if self.has_name_box() {
+            return;
+        }
         let m = &ev.keystroke.modifiers;
         let key = ev.keystroke.key.as_str();
         if m.control || m.alt || m.platform {
@@ -764,10 +789,11 @@ impl SidebarTree {
         }
         if key == "menu" || (key == "f10" && m.shift) {
             if let Some(row) = self.model.cursor_row()
-                && let Some(path) = self.model.rows().get(row).and_then(|r| self.model.path_of(r.id)).map(Path::to_path_buf)
+                && let Some(id) = self.model.rows().get(row).map(|r| r.id)
+                && let Some(path) = self.model.path_of(id).map(Path::to_path_buf)
             {
                 cx.stop_propagation();
-                cx.emit(TreeEvent::KeyMenu(path, self.row_anchor(row)));
+                cx.emit(TreeEvent::KeyMenu(id, path, self.row_anchor(row)));
             }
             return;
         }
@@ -850,17 +876,20 @@ impl SidebarTree {
 
     /// Asks the window to rename the folder under the keyboard's row (a drive's root has no name to change: the window ignores it).
     fn rename_cursor(&mut self, cx: &mut Context<Self>) {
-        if let Some(row) = self.model.cursor_row()
-            && let Some(path) = self.model.rows().get(row).and_then(|r| self.model.path_of(r.id)).map(Path::to_path_buf)
+        if !self.has_name_box()
+            && let Some(row) = self.model.cursor_row()
+            && let Some(id) = self.model.rows().get(row).map(|r| r.id)
+            && let Some(path) = self.model.path_of(id).map(Path::to_path_buf)
         {
-            cx.emit(TreeEvent::Rename(path));
+            cx.emit(TreeEvent::Rename(id, path));
         }
     }
 
     /// Asks the window to paste into the folder under the keyboard's row, the way the folder menu Paste row does.
     /// A drive root can be pasted into. The quiet error line under a folder is left alone.
     fn paste_cursor(&mut self, cx: &mut Context<Self>) {
-        if let Some(row) = self.model.cursor_row()
+        if !self.has_name_box()
+            && let Some(row) = self.model.cursor_row()
             && let Some(r) = self.model.rows().get(row)
             && r.kind == RowKind::Node
             && let Some(path) = self.model.path_of(r.id).map(Path::to_path_buf)
@@ -872,7 +901,8 @@ impl SidebarTree {
     /// Asks the window to delete the folder under the keyboard's row, the way the folder menu's Trash row does.
     /// A drive's root and the quiet error line under a folder are left alone.
     fn delete_cursor(&mut self, permanent: bool, cx: &mut Context<Self>) {
-        if let Some(row) = self.model.cursor_row()
+        if !self.has_name_box()
+            && let Some(row) = self.model.cursor_row()
             && let Some(r) = self.model.rows().get(row)
             && r.kind == RowKind::Node
             && let Some(path) = self.model.path_of(r.id).and_then(delete_target)
@@ -1160,6 +1190,8 @@ impl SidebarTree {
             .flatten();
         let eject_hover = p.pressed;
         let row_h = row_height(ix, self.row_h, &self.taller);
+        let renamed = self.renamed.as_ref().filter(|(node, _)| *node == id).map(|(_, name)| name);
+        let label = sidebar_rename::RowName::label(renamed, info.label.to_string());
         let space = root.and_then(|_| self.drive_at(info.path, cx)).and_then(|d| DriveSpace::of(cx.global::<crate::settings::Settings>()).lines(d, p));
         h_flex()
             .id(("tree-row", id as usize))
@@ -1226,16 +1258,20 @@ impl SidebarTree {
                     })
                     .when_some(tag_dot, |d, c| d.child(crate::tags::corner_dot(c, p.card_bg))),
             )
-            .child(
-                div()
+            .child({
+                let name = div()
                     .flex_1()
                     .min_w_0()
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .when(hidden, |d| d.opacity(0.7))
-                    .map(|d| crate::rtl::cut_name(d, crate::rtl::display_text(&info.label)))
-                    .children(space),
-            )
+                    .map(|d| crate::rtl::cut_name(d, crate::rtl::display_text(&label)))
+                    .children(space);
+                match renamed {
+                    Some(sidebar_rename::RowName::Box(name_box)) => name_box.over(name, px(crate::settings::text_rem() * 0.875), phi(), row_h, 4., p),
+                    _ => name,
+                }
+            })
             .when_some(eject_letter, |d, letter| {
                 d.child(
                     div()
@@ -1271,7 +1307,7 @@ impl SidebarTree {
                     window.focus(&this.focus, cx);
                     this.model.set_cursor(id);
                     if let Some(path) = this.model.path_of(id).map(Path::to_path_buf) {
-                        cx.emit(TreeEvent::Menu(path));
+                        cx.emit(TreeEvent::Menu(id, path));
                     }
                     cx.notify();
                 }),
@@ -1356,6 +1392,17 @@ impl Render for SidebarTree {
                 self.render_row(ix, row, &frame, &p, cx)
             })
             .collect();
+        // The row with the name box is there however far the tree is scrolled: a box that is not drawn loses the keyboard, and half a
+        // name would be taken.
+        let renamed = self
+            .renamed
+            .as_ref()
+            .and_then(|(id, _)| self.model.row_index(*id))
+            .filter(|ix| !(first..last).contains(ix))
+            .map(|ix| {
+                let row = self.model.rows()[ix];
+                div().absolute().top(px(row_top(ix, self.row_h, &self.taller))).left_0().w_full().child(self.render_row(ix, row, &frame, &p, cx))
+            });
         let me = cx.entity();
         let scroll = self.scroll.clone();
         let top = self.tree_top.clone();
@@ -1428,6 +1475,7 @@ impl Render for SidebarTree {
             }))
             .child(probe)
             .child(v_flex().absolute().top(px(row_top(first, self.row_h, &self.taller))).left_0().w_full().children(rows))
+            .children(renamed)
     }
 }
 
@@ -1513,9 +1561,9 @@ impl Workspace {
                 self.search.update(cx, |s, cx| s.set_value("", window, cx));
             }
             TreeEvent::OpenTab(path, shift) => self.open_tab_as_set(Location::Path(path.clone()), *shift, window, cx),
-            TreeEvent::Menu(path) => self.sidebar_menu(path.clone(), window, cx),
+            TreeEvent::Menu(id, path) => self.sidebar_menu(path.clone(), Some(sidebar_rename::RenameRow::Tree(*id)), window, cx),
             // from the keyboard: not the physical Shift key's classic menu, and next to the row, not at the mouse
-            TreeEvent::KeyMenu(path, at) => self.sidebar_menu_at(path.clone(), false, *at, window, cx),
+            TreeEvent::KeyMenu(id, path, at) => self.sidebar_menu_at(path.clone(), Some(sidebar_rename::RenameRow::Tree(*id)), false, *at, window, cx),
             TreeEvent::Leave => {
                 // (Settings → "tab_focus_cycle": the round goes on from the tree to the left pane)
                 if cx.global::<crate::settings::Settings>().tab_focus_cycle {
@@ -1524,7 +1572,7 @@ impl Workspace {
                 self.focus_active(window, cx);
                 self.active_tab().clone().update(cx, |v, cx| v.keyboard_entered(cx));
             }
-            TreeEvent::Rename(path) => self.rename_place(path.clone(), window, cx),
+            TreeEvent::Rename(id, path) => self.rename_in_row(path.clone(), Some(sidebar_rename::RenameRow::Tree(*id)), window, cx),
             // the same delete the folder menu's Trash row runs, question and all
             TreeEvent::Delete(path, permanent) => {
                 self.active_tab().clone().update(cx, |v, cx| v.delete_paths(vec![path.clone()], *permanent, window, cx));
@@ -1583,8 +1631,10 @@ impl Workspace {
         });
         // (the rail's peek scrolls on its own handle, issue 3054: the tree measures itself against the list it is drawn in)
         let scroll = self.side_tree.scroll_handle().clone();
+        let renamed = self.tree_row_name(view.read(cx), cx);
         view.update(cx, |t, cx| {
             t.scroll = scroll.clone();
+            t.renamed = renamed;
             t.sync(path.as_deref(), matches!(cur, Location::Home), shown_elsewhere, lens, cx)
         });
         // (room for the sideways bar under the last row, so that the bar never covers a folder)
