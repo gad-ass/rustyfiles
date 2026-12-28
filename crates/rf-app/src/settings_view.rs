@@ -5736,6 +5736,13 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     )));
     v.push((ag(AppearanceGroup::Preview), card(
         p,
+        L::Images,
+        t!("Zaman çizgisinin üstünde karenin resmi"),
+        Some(t!("Bir kare dizisi oynarken fare zaman çizgisindeyken, o karenin numarasının yanında küçük resmi de görünür; kare bellekteyse")),
+        sw("preview-sequence-pictures", p, s.preview_sequence_pictures, |s, v| s.preview_sequence_pictures = v),
+    )));
+    v.push((ag(AppearanceGroup::Preview), card(
+        p,
         L::Volume2,
         t!("Ses dosyaları kendiliğinden oynasın"),
         Some(t!("Önizleme panelinde seçilen ses dosyaları kendiliğinden oynamaya başlar")),
@@ -8849,6 +8856,13 @@ fn look(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 ],
                 |s, v| s.look_sequence_open = v,
             ),
+        )),
+        dl(card(
+            p,
+            L::Images,
+            t!("Zaman çizgisinin üstünde karenin resmi"),
+            Some(t!("Bir kare dizisi oynarken fare zaman çizgisindeyken, o karenin numarasının yanında küçük resmi de görünür; kare bellekteyse")),
+            lsw("look-sequence-pictures", p, l.look_sequence_pictures, |s, v| s.look_sequence_pictures = v),
         )),
         dl(card(p, L::VolumeX, t!("Videoları sessiz başlat"), Some(t!("Önizlemede video seçildiğinde ses kapalı başlar; oynatma denetiminden açabilirsiniz")), lsw("look-muted", p, l.look_muted, |s, v| s.look_muted = v))),
         dl(card(p, L::List, t!("Metinde satır numaraları"), Some(t!("Önizlemede Alt+L")), lsw("look-lines", p, l.look_text_line_numbers, |s, v| s.look_text_line_numbers = v))),

@@ -36,7 +36,7 @@ impl Preview {
             if let Some(f) = &mut self.film {
                 f.side = side;
                 if let Some(player) = f.player.clone() {
-                    player.update(cx, |p, _| p.set_shape(shape(side)));
+                    player.update(cx, |p, cx| p.set_shape(shape(side), cx));
                 }
             }
             return;
@@ -112,7 +112,8 @@ impl Preview {
 
     pub(super) fn film_bar(&self, light: bool, width: f32, cx: &mut Context<Self>) -> Option<AnyElement> {
         let player = self.film.as_ref()?.player.clone()?;
-        Some(bar::bar(&player, light, width, cx))
+        let pictures = cx.global::<crate::settings::Settings>().preview_sequence_pictures;
+        Some(bar::bar(&player, light, width, pictures, cx))
     }
 }
 

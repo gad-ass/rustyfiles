@@ -1474,6 +1474,9 @@ pub struct Settings {
     pub preview_sequence_end: SequenceEnd,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub preview_sequence_every_frame: bool,
+    /// Resting on the line of time shows a small picture of the frame there, not only its number. Off.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub preview_sequence_pictures: bool,
     /// Audio files selected in the preview pane start playing automatically (issue 6383). Off.
     pub preview_autoplay_audio: bool,
     pub preview_narrow_mode: NarrowPreviewMode,
@@ -3359,6 +3362,7 @@ impl Default for Settings {
             preview_sequence_fps: 24.,
             preview_sequence_end: SequenceEnd::Loop,
             preview_sequence_every_frame: false,
+            preview_sequence_pictures: false,
             preview_autoplay_audio: false,
             preview_narrow_mode: NarrowPreviewMode::Hide,
             renderer: RendererPref::Auto,

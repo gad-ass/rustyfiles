@@ -694,7 +694,7 @@ impl ImageView {
             self.player_side = ((fitted / 128.).ceil() * 128.).min(whole);
         }
         let shape = Shape { max_side: self.player_side as u32, turned: self.turned, inverted: self.inverted };
-        player.update(cx, |p, _| p.set_shape(shape));
+        player.update(cx, |p, cx| p.set_shape(shape, cx));
     }
 
     fn load_with_thumbnail(&mut self, raw: bool, cx: &mut Context<Self>) {
@@ -1203,7 +1203,7 @@ impl Render for ImageView {
         let root = root.when(matches!(self.state, State::Loading) && self.thumb.is_none() && self.frames.is_empty(), |d| {
             d.child(div().absolute().inset_0().flex().items_center().justify_center().text_color(fg).opacity(0.6).child(t!("Yükleniyor…")))
         });
-        let strip = self.player.clone().map(|p| crate::sequence::bar::bar(&p, light, area.0, cx));
+        let strip = self.player.clone().map(|p| crate::sequence::bar::bar(&p, light, area.0, cx.global::<LookSettings>().look_sequence_pictures, cx));
         if self.layers.is_none() {
             return v_flex().size_full().bg(bg).child(root).children(strip).into_any_element();
         }

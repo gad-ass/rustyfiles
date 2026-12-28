@@ -55,6 +55,8 @@ pub struct LookSettings {
     /// What a sequence does at its end, and whether it shows every frame even where that makes it slower, as last chosen.
     pub look_sequence_end: SequenceEnd,
     pub look_sequence_every_frame: bool,
+    /// Resting on the line of time shows a small picture of the frame there, not only its number.
+    pub look_sequence_pictures: bool,
     /// Start video previews without audio.
     pub look_muted: bool,
     pub look_volume: f32,
@@ -96,6 +98,7 @@ impl Default for LookSettings {
             look_sequence_fps: 24.0,
             look_sequence_end: SequenceEnd::Loop,
             look_sequence_every_frame: false,
+            look_sequence_pictures: false,
             look_muted: false,
             look_volume: 1.0,
             look_text_line_numbers: true,

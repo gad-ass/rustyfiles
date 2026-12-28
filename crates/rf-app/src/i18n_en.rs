@@ -245,8 +245,11 @@ pub const EN: &[(&str, &str)] = &[
     ("Kareler yetişmezse film yavaşlar", "The film slows down when frames do not come in time"),
     ("Önceki kare (←)\n10 kare geri: Shift+←\nÖnceki dosya: ↑", "Previous frame (←)\n10 frames back: Shift+←\nPrevious file: ↑"),
     ("Sonraki kare (→)\n10 kare ileri: Shift+→\nSonraki dosya: ↓", "Next frame (→)\n10 frames on: Shift+→\nNext file: ↓"),
+    ("Kare {n} / {total}", "Frame {n} of {total}"),
     ("Kare numarası yaz (F)\nİlk ve son kare: Home, End", "Type a frame number (F)\nFirst and last frame: Home, End"),
     ("Kare dizilerini kendiliğinden oynat", "Play image sequences by themselves"),
+    ("Zaman çizgisinin üstünde karenin resmi", "Picture of the frame above the timeline"),
+    ("Bir kare dizisi oynarken fare zaman çizgisindeyken, o karenin numarasının yanında küçük resmi de görünür; kare bellekteyse", "With the pointer on the timeline of an image sequence, a small picture of the frame there is shown beside its number, where the frame is in memory already"),
     (
         "Önizleme panelinde numaralı karelerden biri (kare.0001.png, kare.0002.png…) seçilince dizinin tamamı film gibi oynar",
         "Selecting one of the numbered frames (frame.0001.png, frame.0002.png…) plays the whole sequence like a film in the preview pane",

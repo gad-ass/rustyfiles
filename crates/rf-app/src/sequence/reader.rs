@@ -560,11 +560,11 @@ impl Reader {
     }
 
     /// The size, the turn and the colours to make pictures in. Pictures that are only too small are shown until the sharper ones are
-    /// there, so a film that is zoomed into runs on; pictures turned or coloured otherwise are let go.
-    pub fn set_shape(&self, shape: Shape) {
+    /// there, so a film that is zoomed into runs on; pictures turned or coloured otherwise are let go, and then the answer is true.
+    pub fn set_shape(&self, shape: Shape) -> bool {
         let mut s = self.shared.state.lock();
         if s.shape == shape {
-            return;
+            return false;
         }
         let same = (s.shape.turned, s.shape.inverted) == (shape.turned, shape.inverted);
         s.shape = shape;
@@ -578,6 +578,7 @@ impl Reader {
         drop(s);
         free_elsewhere(old);
         self.shared.turn.notify_all();
+        !same
     }
 
     /// Whether the film would run as evenly in pictures of this size: all of them fit into the memory, or a second of them does beside

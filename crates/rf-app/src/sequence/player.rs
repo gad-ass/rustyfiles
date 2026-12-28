@@ -13,7 +13,8 @@ use parking_lot::Mutex;
 use rf_ui::input::InputState;
 use rf_win::look::frame::Fault;
 
-use super::bar::Field;
+use super::bar::{Field, note_text};
+use super::bubble::{Smalls, Under};
 use super::clock::{Clock, Rate};
 use super::route::Route;
 use super::reader::{Event, Folder, Found, Mode, Reader, Shape, Shot, Source};
@@ -138,10 +139,14 @@ pub struct Player {
     settle: Option<Task<()>>,
     forget: Option<Task<()>>,
     /// The slot under the pointer, and whether the list of speeds is open (the bar's own).
-    pub(super) hover: Option<usize>,
+    hover: Option<usize>,
+    /// The small pictures for the bubble over the bar.
+    pub(super) smalls: Smalls,
     pub(super) speeds_open: bool,
     /// When a press outside closed the list: the same press on its button does not open it again.
     speeds_closed: Option<Instant>,
+    /// Which frame of how many is on the screen, for the bar's hint.
+    pub(super) count: std::rc::Rc<std::cell::Cell<(i64, i64)>>,
     /// The bar's place on the screen, for the pointer.
     pub(super) track: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     _listen: Task<()>,
@@ -213,6 +218,7 @@ impl Player {
             if let Some((_, shot)) = p.shown.take() {
                 cx.drop_image(shot.image.clone(), None);
             }
+            p.smalls.let_go(cx);
         })
         .detach();
         let listen = Self::listen(events, cx);
@@ -241,6 +247,8 @@ impl Player {
             settle: None,
             forget: None,
             hover: None,
+            smalls: Smalls::default(),
+            count: Default::default(),
             speeds_open: false,
             speeds_closed: None,
             track: Default::default(),
@@ -532,6 +540,29 @@ impl Player {
         }
     }
 
+    /// The frame under the pointer, for the bubble over it. Nothing is read for it, and what is kept in memory does not depend on it: a
+    /// picture is made only of a frame the film has there anyway.
+    pub(super) fn under_the_pointer(&mut self, pictures: bool, cx: &mut Context<Self>) -> Option<Under> {
+        let under = self.hover.and_then(|slot| self.line.number_at(slot).map(|number| (slot, number)));
+        if under.is_none() || !pictures {
+            self.smalls.let_go(cx);
+        }
+        let (slot, number) = under?;
+        let found = self.reader.at(slot);
+        let picture = match &found {
+            // (while the pointer drags, the frame itself is on the screen)
+            _ if !pictures || self.scrubbing.is_some() => None,
+            Found::Ready(shot) => self.small_picture(number, Some(shot), cx),
+            Found::Waiting => self.small_picture(number, None, cx),
+            Found::Faulty(_) => None,
+        };
+        let (text, wrong) = match found {
+            Found::Faulty(fault) => (note_text(&self.line, Note { number, fault }), true),
+            _ => (self.line.number_text(number), false),
+        };
+        Some(Under { slot, text: text.into(), wrong, picture })
+    }
+
     pub fn scrubbing(&self) -> bool {
         self.scrubbing.is_some()
     }
@@ -684,8 +715,10 @@ impl Player {
         }
     }
 
-    pub fn set_shape(&mut self, shape: Shape) {
-        self.reader.set_shape(shape);
+    pub fn set_shape(&mut self, shape: Shape, cx: &mut Context<Self>) {
+        if self.reader.set_shape(shape) {
+            self.smalls.let_go(cx);
+        }
     }
 
     /// Whether pictures of this size would not make the film stumble. While it stands there is nothing to stumble.

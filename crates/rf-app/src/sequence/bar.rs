@@ -11,6 +11,7 @@ use rf_ui::input::InputState;
 use rf_ui::{FluentBuilder as _, Icon, IconName as L, h_flex, v_flex};
 use rf_win::look::frame::Fault;
 
+use super::bubble::{self, Under};
 use super::player::{Halt, Note, Options, Player, SPEEDS};
 use super::timeline::Timeline;
 use crate::settings::SequenceEnd;
@@ -22,7 +23,10 @@ pub const HEIGHT: f32 = 40.;
 /// Below this width only the button, the frame and the line are left.
 const NARROW: f32 = 520.;
 
-/// Below this one there is no room for the button for the film's end either.
+/// Below this one there is no room for the last frame's number either.
+const ROOM_FOR_THE_LAST: f32 = 360.;
+
+/// Below this one the button for the film's end goes too.
 const NARROWEST: f32 = 280.;
 
 /// The field that is open in the place of what it changes.
@@ -42,8 +46,10 @@ pub struct Shown {
     /// The frame's number, and the letters the longest number has.
     pub number: SharedString,
     pub digits: usize,
-    /// Which frame of how many it is.
-    pub count: (i64, i64),
+    /// The last frame's number, and which frame of how many is on the screen (kept by the player: the hint that says it goes on
+    /// counting while it is up).
+    pub last: SharedString,
+    pub count: Rc<Cell<(i64, i64)>>,
     /// The runs of frames that wait ready (first, how many), and of the ones that are missing or damaged (the last is true).
     pub ready: Vec<(usize, usize)>,
     pub marks: Vec<(usize, usize, bool)>,
@@ -51,8 +57,8 @@ pub struct Shown {
     pub problems: usize,
     /// What there is to say, and how much it matters.
     pub words: Option<(SharedString, Weight)>,
-    /// The frame under the pointer: its place, its number, and whether it is missing.
-    pub hover: Option<(usize, String, bool)>,
+    /// The frame under the pointer.
+    pub hover: Option<Under>,
     pub field: Option<(Field, Entity<InputState>)>,
     pub speeds_open: bool,
     /// Where the line of time is on the screen; the strip writes it down for the pointer.
@@ -155,17 +161,19 @@ fn marks(line: &Timeline, faulty: &[(usize, Fault)]) -> Vec<(usize, usize, bool)
     out
 }
 
-/// The strip of a player. `width` is what it has.
-pub fn bar(player: &Entity<Player>, light: bool, width: f32, cx: &mut App) -> AnyElement {
-    let shown = player.update(cx, |p, cx| p.on_the_bar(cx));
+/// The strip of a player. `width` is what it has; `pictures`, whether the bubble over the line has a picture of the frame too.
+pub fn bar(player: &Entity<Player>, light: bool, width: f32, pictures: bool, cx: &mut App) -> AnyElement {
+    let shown = player.update(cx, |p, cx| p.on_the_bar(pictures, cx));
     let player = player.clone();
     strip(shown, light, width, Rc::new(move |ask, window, cx| player.update(cx, |p, cx| p.asked_for(ask, window, cx))), cx)
 }
 
 impl Player {
     /// What its strip shows now. It is asked for this whenever the strip is drawn, so the film is known to be seen.
-    fn on_the_bar(&mut self, cx: &mut Context<Self>) -> Shown {
+    fn on_the_bar(&mut self, pictures: bool, cx: &mut Context<Self>) -> Shown {
         self.seen(cx);
+        self.count.set(self.line().count_at(self.slot()));
+        let hover = self.under_the_pointer(pictures, cx);
         let slow = self.too_slow(std::time::Instant::now());
         let line = self.line();
         let faulty = self.faulty();
@@ -187,12 +195,13 @@ impl Player {
             options: self.options(),
             number: line.number_text(self.number()).into(),
             digits: line.number_text(line.range.0).len().max(line.number_text(line.range.1).len()),
-            count: line.count_at(self.slot()),
+            last: line.number_text(line.range.1).into(),
+            count: self.count.clone(),
             ready: self.in_memory(),
             marks: marks(line, &faulty),
             problems,
             words,
-            hover: self.hover.and_then(|s| line.number_at(s).map(|number| (s, line.number_text(number), line.file_at(s).is_none()))),
+            hover,
             field: self.field(),
             speeds_open: self.speeds_open,
             track: self.track.clone(),
@@ -333,14 +342,18 @@ fn strip(shown: Shown, light: bool, width: f32, answer: Answer, cx: &App) -> Any
                     .child(words),
             )
         })
-        .when(!narrow, |d| {
+        .when(!narrow || (!say && width >= ROOM_FOR_THE_LAST), |d| {
+            let count = shown.count.clone();
             d.child(
                 div()
+                    .id("sequence-last")
                     .flex_shrink_0()
-                    .min_w(px(7.2 * (shown.count.1.to_string().len() * 2 + 2) as f32))
-                    .text_right()
                     .text_color(c.faint)
-                    .child(format!("{} / {}", shown.count.0, shown.count.1)),
+                    .tooltip(move |_, cx| {
+                        let count = count.clone();
+                        rf_ui::tooltip::live(move |_| SharedString::from(count_text(count.get())), cx)
+                    })
+                    .child(shown.last.clone()),
             )
         })
         .when(!narrow || !say, |d| {
@@ -362,6 +375,12 @@ fn strip(shown: Shown, light: bool, width: f32, answer: Answer, cx: &App) -> Any
         })
         .when(!narrow || (!say && width >= NARROWEST), |d| {
             d.child(button("sequence-end", end_icon, t!("Sonunda: baştan başla, geri dön ya da dur")).on_click(ask(Ask::Choose(Options { end: next_end, ..options }))))
+        })
+        .when_some(shown.hover, |d, under| {
+            // (the bubble has the colours of the program's hints, whatever the picture's background is)
+            let wrong = Colours::new(!cx.global::<rf_ui::Theme>().dark).wrong;
+            let at = part_of(under.slot, shown.len);
+            d.child(bubble::bubble(under, at, &shown.track, wrong, cx))
         })
         .when(shown.speeds_open, |d| d.child(speed_menu(options, field_of(Field::Speed), c, light, &answer)))
         .into_any_element()
@@ -450,19 +469,30 @@ fn speed_menu(options: Options, field_open: Option<Entity<InputState>>, c: Colou
     .into_any_element()
 }
 
+/// Which frame it is, of how many: the missing ones are counted too.
+fn count_text((nth, all): (i64, i64)) -> String {
+    t!("Kare {n} / {total}").replace("{n}", &nth.to_string()).replace("{total}", &all.to_string())
+}
+
+/// A frame's place on the line of time, from 0 to 1.
+fn part_of(slot: usize, len: usize) -> f32 {
+    slot as f32 / len.saturating_sub(1).max(1) as f32
+}
+
+/// The frame at a place on the line: the one a click there goes to, and the one the bubble names.
+fn slot_at(part: f32, len: usize) -> usize {
+    (part.clamp(0., 1.) * len.saturating_sub(1) as f32).round() as usize
+}
+
 /// The line of time: how far the film is, which frames wait ready, and where something is wrong.
 fn track(shown: &Shown, c: Colours, accent: Hsla, answer: &Answer) -> AnyElement {
     let n = shown.len.max(1);
-    let last = n.saturating_sub(1).max(1) as f32;
-    let at = shown.at as f32 / last;
+    let at = part_of(shown.at, n);
     let (ready, marks) = (shown.ready.clone(), shown.marks.clone());
-    let slot_at = move |x: Pixels, b: Bounds<Pixels>| {
-        let part = (f32::from(x - b.origin.x) / f32::from(b.size.width).max(1.)).clamp(0., 1.);
-        (part * last).round() as usize
-    };
+    let slot_under = move |x: Pixels, b: Bounds<Pixels>| slot_at(f32::from(x - b.origin.x) / f32::from(b.size.width).max(1.), n);
     let (keep, place, place_now) = (shown.track.clone(), shown.track.clone(), shown.track.clone());
     let (down, moved, dragged, up, out, away) = (answer.clone(), answer.clone(), answer.clone(), answer.clone(), answer.clone(), answer.clone());
-    let label = shown.hover.clone().map(|(s, number, missing)| (s as f32 / last, number, missing));
+    let under = shown.hover.as_ref().map(|under| part_of(under.slot, n));
     div()
         .id("sequence-track")
         .relative()
@@ -491,6 +521,11 @@ fn track(shown: &Shown, c: Colours, accent: Hsla, answer: &Answer) -> AnyElement
                         // (a damaged frame stands higher than a hole)
                         fill_part(from, from + *count as f32 / n as f32, if *damaged { 12. } else { 6. }, c.wrong);
                     }
+                    // where a click goes to: with few frames in a long line that is not where the pointer is
+                    if let Some(part) = under {
+                        let mark = Bounds::centered_at(point(b.origin.x + px(part * w), middle), size(px(2.), px(20.)));
+                        window.paint_quad(fill(mark, c.text).corner_radii(px(1.)));
+                    }
                     let knob = Bounds::centered_at(point(b.origin.x + px(at * w), middle), size(px(12.), px(12.)));
                     window.paint_quad(fill(knob, c.text).corner_radii(px(6.)));
                 },
@@ -498,22 +533,15 @@ fn track(shown: &Shown, c: Colours, accent: Hsla, answer: &Answer) -> AnyElement
             .absolute()
             .size_full(),
         )
-        .children(label.map(|(x, number, missing)| {
-            div()
-                .absolute()
-                .top(px(0.))
-                .left(relative(x))
-                .child(div().ml(px(-16.)).text_size(px(10.)).text_color(if missing { c.wrong } else { c.faint }).child(number))
-        }))
         .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
             cx.stop_propagation();
             if let Some(b) = place.get() {
-                down(Ask::Press(slot_at(ev.position.x, b)), window, cx);
+                down(Ask::Press(slot_under(ev.position.x, b)), window, cx);
             }
         })
         .on_mouse_move(move |ev: &MouseMoveEvent, window, cx| {
             if let Some(b) = place_now.get() {
-                moved(Ask::Hover(Some(slot_at(ev.position.x, b))), window, cx);
+                moved(Ask::Hover(Some(slot_under(ev.position.x, b))), window, cx);
             }
         })
         .on_hover(move |inside, window, cx| {
@@ -525,10 +553,13 @@ fn track(shown: &Shown, c: Colours, accent: Hsla, answer: &Answer) -> AnyElement
         .on_drag(FrameDrag, |_, _, _, cx| cx.new(|_| FrameGhost))
         .on_drag_move(move |ev: &DragMoveEvent<FrameDrag>, window, cx| {
             let held = ev.event.pressed_button == Some(MouseButton::Left);
-            dragged(Ask::Drag(held.then(|| slot_at(ev.event.position.x, ev.bounds))), window, cx);
+            dragged(Ask::Drag(held.then(|| slot_under(ev.event.position.x, ev.bounds))), window, cx);
         })
         .on_mouse_up(MouseButton::Left, move |_, window, cx| up(Ask::LetGo, window, cx))
-        .on_mouse_up_out(MouseButton::Left, move |_, window, cx| out(Ask::LetGo, window, cx))
+        .on_mouse_up_out(MouseButton::Left, move |_, window, cx| {
+            out(Ask::LetGo, window, cx);
+            out(Ask::Hover(None), window, cx);
+        })
         .into_any_element()
 }
 
@@ -536,7 +567,7 @@ fn track(shown: &Shown, c: Colours, accent: Hsla, answer: &Answer) -> AnyElement
 mod tests {
     use rf_win::look::frame::Fault;
 
-    use super::{marks, note_text, speed_text};
+    use super::{count_text, marks, note_text, part_of, slot_at, speed_text};
     use crate::sequence::player::Note;
     use crate::sequence::timeline::{Stamp, Timeline};
 
@@ -546,6 +577,38 @@ mod tests {
         let line = Timeline::find(std::path::Path::new("d"), "a.0001.png", &files).unwrap();
         assert_eq!(marks(&line, &[(7, Fault::Damaged), (8, Fault::Locked)]), [(3, 3, false), (7, 2, true)]);
         assert_eq!(note_text(&line, Note { number: 4, fault: Fault::Missing }).matches("0004").count(), 1);
+    }
+
+    #[test]
+    fn a_click_goes_to_the_frame_the_bubble_names() {
+        for len in [3, 200, 2000] {
+            // (also where several frames share a pixel, the mark stands over the frame it is for)
+            assert!((0..len).all(|slot| slot_at(part_of(slot, len), len) == slot), "{len}");
+            assert_eq!([-0.2, 0., 1., 1.2].map(|part| slot_at(part, len)), [0, 0, len - 1, len - 1]);
+        }
+        assert_eq!((part_of(0, 1), slot_at(0.7, 1), slot_at(0.5, 0)), (0., 0, 0));
+    }
+
+    /// The number of the frame at a slot, the last one, and which one it is, as they stand on the strip.
+    fn told(names: &[String], slot: usize) -> (String, String, String) {
+        let files: Vec<_> = names.iter().map(|n| (n.clone(), Stamp::default())).collect();
+        let line = Timeline::find(std::path::Path::new("d"), &names[0], &files).unwrap();
+        (line.number_text(line.number_at(slot).unwrap()), line.number_text(line.range.1), count_text(line.count_at(slot)))
+    }
+
+    #[test]
+    fn the_numbers_are_the_ones_in_the_names() {
+        let named = |numbers: &mut dyn Iterator<Item = i64>, width: usize| -> Vec<String> { numbers.map(|n| format!("a.{n:0width$}.png")).collect() };
+        let both = |a: &str, b: &str, nth: i64, all: i64| (a.to_string(), b.to_string(), count_text((nth, all)));
+        assert_eq!(told(&named(&mut (1001..=1200), 4), 35), both("1036", "1200", 36, 200));
+        // every second one
+        assert_eq!(told(&named(&mut (1001..=1199).step_by(2), 4), 2), both("1005", "1199", 3, 100));
+        // a hole counts as frames
+        assert_eq!(told(&named(&mut (1001..=1200).filter(|n| !(1010..1020).contains(n)), 4), 20), both("1021", "1200", 21, 200));
+        assert_eq!(told(&named(&mut (1..=9), 1), 4), both("5", "9", 5, 9));
+        assert_eq!(told(&named(&mut (100_001..=100_200), 6), 199), both("100200", "100200", 200, 200));
+        assert_eq!(told(&named(&mut (1..=120), 4), 6), both("0007", "0120", 7, 120));
+        assert_eq!(told(&["a.-0002.png", "a.-0001.png", "a.0000.png", "a.0001.png"].map(String::from), 1), both("-0001", "0001", 2, 4));
     }
 
     #[test]
