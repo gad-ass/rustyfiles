@@ -3,7 +3,7 @@ use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 use std::{collections::HashMap, path::{Path, PathBuf}, sync::atomic::Ordering::Relaxed};
 use super::{FILE, read_all, mesh::{Alpha, Corner, Material, Mesh, MAX, PARTS, Point, TooLarge, xyz, u32_at}};
-use super::{folder::Folder, place::Place, texture::Source};
+use super::{folder::Folder, place::Place, room::Room, texture::Source};
 
 fn base64(s: &str) -> Result<Vec<u8>> {
     let mut out = Vec::new();
@@ -70,6 +70,8 @@ fn accessor<'a>(doc: &Value, data: &'a [u8], id: &Value, kind: &str) -> Result<(
     let size = match (num(&a["componentType"])?, kind) {
         (5126, "VEC3") => 12, (5126, "VEC2") => 8,
         (5121, "SCALAR") => 1, (5123, "SCALAR") => 2, (5125, "SCALAR") => 4,
+        // (joints, their shares, and their matrices)
+        (5121, "VEC4") => 4, (5123, "VEC4") => 8, (5126, "VEC4") => 16, (5126, "MAT4") => 64,
         _ => anyhow::bail!("type"),
     };
     let stride = num(&view["byteStride"]).unwrap_or(size);
@@ -105,8 +107,10 @@ fn place(node: &Value) -> Result<Place> {
     Ok(turn.of(&Place::scale(list(&node["scale"], [1.; 3])?)))
 }
 
-/// The meshes of the scene and their places. A mesh can stand in many of them.
-fn scene(doc: &Value) -> Result<Vec<(usize, Place)>> {
+/// The meshes of the scene and their places, and the number of the node if points of it hang on joints. A mesh can stand in many places.
+/// `stand`: where every node is that a skin can name.
+fn scene(doc: &Value, stand: &mut HashMap<usize, Place>, room: &mut Room) -> Result<Vec<(usize, Place, Option<usize>)>> {
+    let skins = doc["skins"].is_array();
     let mut shown = Vec::new();
     let none = Vec::new();
     let nodes = doc["nodes"].as_array().unwrap_or(&none);
@@ -125,15 +129,79 @@ fn scene(doc: &Value) -> Result<Vec<(usize, Place)>> {
         let node = nodes.get(id).context("node")?;
         if node["extensions"]["KHR_node_visibility"]["visible"] == false { continue; }
         let here = parent.of(&place(node)?);
-        if !node["mesh"].is_null() { shown.push((num(&node["mesh"])?, here)); }
+        if !node["mesh"].is_null() { shown.push((num(&node["mesh"])?, here, node["skin"].is_u64().then_some(id))); }
+        if skins {
+            room.take(size_of::<(usize, Place)>()*2)?;
+            stand.insert(id, here);
+        }
         open.extend(take(&node["children"])?.into_iter().map(|id| (id, here)));
     }
     // a file of meshes only, without a scene
     if shown.is_empty() {
         let meshes = doc["meshes"].as_array().context("meshes")?.len();
-        shown.extend((0..meshes).map(|i| (i, Place::HERE)));
+        shown.extend((0..meshes).map(|i| (i, Place::HERE, None)));
     }
     Ok(shown)
+}
+
+/// The points of a mesh that hang on joints. Where its own node stands says nothing about them.
+struct Skin {
+    joints: Vec<Place>,
+    /// For every point `sets` times four joints, and how much of it hangs on each.
+    sets: usize,
+    held: Vec<([u16; 4], [f32; 4])>,
+}
+
+impl Skin {
+    /// `p`: the primitive, which has `count` points.
+    fn read(doc: &Value, bytes: &[u8], node: usize, stand: &HashMap<usize, Place>, p: &Value, count: usize, room: &mut Room) -> Result<Self> {
+        let skin = &doc["skins"][num(&doc["nodes"][node]["skin"])?];
+        let list = skin["joints"].as_array().context("joints")?;
+        let mut joints = room.list(list.len())?;
+        for joint in list { joints.push(*stand.get(&num(joint)?).context("joint")?); }
+        // (without them the points already are where the joints count from)
+        if !skin["inverseBindMatrices"].is_null() {
+            let (_, binds) = accessor(doc, bytes, &skin["inverseBindMatrices"], "MAT4")?;
+            ensure!(binds.size_hint().0 >= joints.len(), "matrices");
+            for (joint, b) in joints.iter_mut().zip(binds) {
+                let c = [xyz(b,0)?, xyz(b,16)?, xyz(b,32)?, xyz(b,48)?].map(|c| c.map(f64::from));
+                *joint = joint.of(&Place { m: std::array::from_fn(|r| [c[0][r], c[1][r], c[2][r]]), t: c[3] });
+            }
+        }
+        // (eight joints for one point are as many as programs write)
+        let sets = (0..2).take_while(|i| !p["attributes"][format!("JOINTS_{i}")].is_null()).count();
+        let mut held = room.list(count*sets)?;
+        held.resize(count*sets, ([0; 4], [0.; 4]));
+        for set in 0..sets {
+            let (size, by) = accessor(doc, bytes, &p["attributes"][format!("JOINTS_{set}")], "VEC4")?;
+            let (wide, shares) = accessor(doc, bytes, &p["attributes"][format!("WEIGHTS_{set}")], "VEC4")?;
+            ensure!(size < 16 && by.size_hint().0 >= count && shares.size_hint().0 >= count, "joints");
+            for ((held, by), share) in held.iter_mut().skip(set).step_by(sets).zip(by).zip(shares) {
+                *held = (std::array::from_fn(|k| match size { 4 => by[k] as u16, _ => u16::from_le_bytes([by[k*2],by[k*2+1]]) }), std::array::from_fn(|k| match wide {
+                    4 => share[k] as f32/255.,
+                    8 => u16::from_le_bytes([share[k*2],share[k*2+1]]) as f32/65535.,
+                    _ => f32::from_le_bytes([share[k*4],share[k*4+1],share[k*4+2],share[k*4+3]]),
+                }));
+            }
+        }
+        Ok(Self { joints, sets, held })
+    }
+
+    /// Where a point stands, if a joint holds it.
+    fn place(&self, point: usize) -> Option<Place> {
+        let (mut sum, mut all) = (Place { m: [[0.; 3]; 3], t: [0.; 3] }, 0.);
+        for (by, share) in self.held[point*self.sets..(point+1)*self.sets].iter().flat_map(|(by, share)| by.iter().zip(share)) {
+            let share = *share as f64;
+            if !(share > 0. && share.is_finite()) { continue; }
+            let Some(joint) = self.joints.get(*by as usize) else { continue };
+            for r in 0..3 {
+                for c in 0..3 { sum.m[r][c] += joint.m[r][c]*share; }
+                sum.t[r] += joint.t[r]*share;
+            }
+            all += share;
+        }
+        (all > 0.).then(|| Place { m: sum.m.map(|r| r.map(|v| v/all)), t: sum.t.map(|v| v/all) })
+    }
 }
 
 pub fn read(path: &Path, data: &[u8], mesh: &mut Mesh) -> Result<()> {
@@ -205,8 +273,10 @@ pub fn read(path: &Path, data: &[u8], mesh: &mut Mesh) -> Result<()> {
         Ok(mesh.add(Material { color: std::array::from_fn(|k| factor[k].as_f64().unwrap_or(1.) as f32), texture, alpha }))
     }).collect::<Result<Vec<u16>>>()?;
     let (mut budget, mut parts) = (12*MAX, PARTS);
+    let mut stand = HashMap::new();
+    let shown = scene(&doc, &mut stand, &mut mesh.room)?;
     let room = mesh.room;
-    for (id, place) in scene(&doc)? {
+    for (id, place, skinned) in shown {
         for p in doc["meshes"][id]["primitives"].as_array().context("primitives")? {
             ensure!(!mesh.closed.load(Relaxed), "closed");
             parts = parts.checked_sub(1).ok_or(TooLarge)?;
@@ -216,7 +286,12 @@ pub fn read(path: &Path, data: &[u8], mesh: &mut Mesh) -> Result<()> {
             // (the lists of the part before are gone)
             mesh.room = room;
             let mut points = mesh.room.list(positions.size_hint().0)?;
-            for b in positions { points.push(place.point(xyz(b,0)?.map(f64::from)).map(|v| v as f32)); }
+            // (a skin that cannot be read leaves the mesh where its node is)
+            let before = mesh.room;
+            let skin = skinned.and_then(|node| Skin::read(&doc, bytes, node, &stand, p, positions.size_hint().0, &mut mesh.room).ok());
+            if skin.is_none() { mesh.room = before; }
+            let held = |i: usize| skin.as_ref().and_then(|s| s.place(i));
+            for (i, b) in positions.enumerate() { points.push(held(i).unwrap_or(place).point(xyz(b,0)?.map(f64::from)).map(|v| v as f32)); }
             let mut ids: Vec<usize>;
             if p["indices"].is_null() { ids = mesh.room.list(points.len())?; ids.extend(0..points.len()); } else {
                 let (size, indices) = accessor(&doc, bytes, &p["indices"], "SCALAR")?;
@@ -232,7 +307,9 @@ pub fn read(path: &Path, data: &[u8], mesh: &mut Mesh) -> Result<()> {
             let mut normals: Vec<Point> = Vec::new();
             if let Ok((_, all)) = accessor(&doc, bytes, &p["attributes"]["NORMAL"], "VEC3") {
                 normals = mesh.room.list(points.len())?;
-                for b in all.take(points.len()) { normals.push(facing.direction(xyz(b,0)?.map(f64::from)).map(|v| v as f32)); }
+                for (i, b) in all.take(points.len()).enumerate() {
+                    normals.push(held(i).map_or(facing, |p| p.facing()).direction(xyz(b,0)?.map(f64::from)).map(|v| v as f32));
+                }
             }
             let set = p["material"].as_u64().map_or(0, |m| doc["materials"][m as usize]["pbrMetallicRoughness"]["baseColorTexture"]["texCoord"].as_u64().unwrap_or(0));
             let mut uvs: Vec<[f32; 2]> = Vec::new();
