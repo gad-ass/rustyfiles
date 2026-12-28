@@ -23,6 +23,8 @@ path = "src/main.rs"
 ureq = { version = "~3.5", features = ["socks-proxy", "win-system-proxy", "platform-verifier"] }
 sha2.workspace = true
 flate2.workspace = true
+# (3D previews: a .blend file and its saved picture can be zstd-compressed)
+zstd.workspace = true
 rf-core.workspace = true
 rf-i18n.workspace = true
 rf-settings.workspace = true
@@ -81,7 +83,6 @@ ashpd = { version = "0.14", default-features = false, features = ["async-io", "s
 rf-i18n = { workspace = true, features = ["test-threads"] }
 png = "0.18"
 memchr = "2"
-zstd.workspace = true
 
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3"
