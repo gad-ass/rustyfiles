@@ -97,6 +97,9 @@ impl SettingsExt for Settings {
         }
         rf_win::glass::set_freeze_when_behind(self.hg_freeze_behind);
         gpui_platform_windows::SMOOTH_SCROLL.store(self.smooth_scroll, Ordering::Relaxed);
+        // (not in the Dock: nothing to move there, and its middle clicks act on the press)
+        let hand = self.middle_drag_scroll && !crate::background::DOCK_PROCESS.load(Ordering::Relaxed);
+        rf_ui::wheel_pan::ON.store(hand, Ordering::Relaxed);
         WINDOWS_FILE_EXPLORER_THEME.store(self.windows_file_explorer_theme, Ordering::Relaxed);
         SHORTCUT_ARROWS_HIDDEN.store(self.hide_shortcut_arrows, Ordering::Relaxed);
         SHORT_SHORTCUT_NAMES.store(self.short_shortcut_names, Ordering::Relaxed);
@@ -1958,6 +1961,15 @@ dock_own_notifications = 3
         let custom = Settings { middle_click_up: true, ..Default::default() };
         let text = toml::to_string_pretty(&custom).unwrap();
         assert!(Settings::parse_lenient(&text).unwrap().middle_click_up);
+    }
+
+    #[test]
+    fn middle_drag_scroll_defaults_off_and_round_trips() {
+        assert!(!Settings::default().middle_drag_scroll);
+        assert!(!Settings::parse_lenient("theme = \"dark\"\n").unwrap().middle_drag_scroll);
+        let custom = Settings { middle_drag_scroll: true, ..Default::default() };
+        let text = toml::to_string_pretty(&custom).unwrap();
+        assert!(Settings::parse_lenient(&text).unwrap().middle_drag_scroll);
     }
 }
 

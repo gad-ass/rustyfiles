@@ -7026,6 +7026,13 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     ));
     v.push(card(
         p,
+        L::MoveVertical,
+        t!("Tekerleği basılı tutarak listeyi kaydır"),
+        Some(t!("Farenin orta tuşuna (tekerlek) basıp fareyi oynatın: imlecin altındaki liste ya da sayfa, Blender'daki gibi onunla birlikte kayar. Orta tıklama önceki işini yine yapar, ama tuş bırakılınca. Dönüştürme halkası o zaman basıp sürükleyerek değil, tıklayarak açılır.")),
+        sw("mid-drag", p, s.middle_drag_scroll, |s, v| s.middle_drag_scroll = v),
+    ));
+    v.push(card(
+        p,
         L::MousePointerClick,
         t!("Ctrl+çift tıklamayla klasörü yeni sekmede aç"),
         Some(t!("Bir klasöre Ctrl ile çift tıklamak onu yeni sekmede açar; dosyalar normal şekilde açılır. Kapalıyken Ctrl+çift tıklama Explorer’daki gibi davranır.")),

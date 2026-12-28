@@ -2558,6 +2558,7 @@ impl Render for QuickSearch {
         };
         v_flex()
             .size_full()
+            .children(rf_ui::wheel_pan::in_window(window, cx))
             .when(!bar, |d| d.bg(fill))
             // the transparent margin around the card is not the search: a click there closes it, as a click beside it does
             .when(bar, |d| {

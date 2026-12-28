@@ -784,6 +784,8 @@ impl Render for BulkRename {
                 Some(surface) => d.size_full().bg(p.popup_fill(surface, self.glass.as_ref())),
                 None => d.w(px(CARD_W)).h(px(CARD_H)).rounded(px(12.)).bg(p.card_bg).border_1().border_color(p.border).shadow_lg(),
             })
+            // (in the window of its own; the main window has the layer already)
+            .children(self.surface.and_then(|_| rf_ui::wheel_pan::in_window(window, cx)))
             .text_color(p.text)
             .track_focus(&self.focus)
             // Escape leaves, as in every other dialog (the inputs keep their other keys; a text

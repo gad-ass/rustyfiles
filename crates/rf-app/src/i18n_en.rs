@@ -1716,6 +1716,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Boş alana çift tıklayınca üst klasöre çık", "Double-click empty space to go up a folder"),
     ("Orta tuşa tıklayınca üst klasöre çık", "Middle-click to go up a folder"),
     ("Boş alana ya da Ayrıntılar görünümünde bir satırın ad dışındaki yerine orta tuşla tıklayınca üst klasöre çıkılır. Bir öğenin üstüne orta tuşla tıklamak onu yine yeni sekmede açar.", "A middle-click on empty space, or in Details view on a row outside its name, goes up to the parent folder. A middle-click on an item still opens it in a new tab."),
+    ("Tekerleği basılı tutarak listeyi kaydır", "Hold the wheel to move the list"),
+    ("Farenin orta tuşuna (tekerlek) basıp fareyi oynatın: imlecin altındaki liste ya da sayfa, Blender'daki gibi onunla birlikte kayar. Orta tıklama önceki işini yine yapar, ama tuş bırakılınca. Dönüştürme halkası o zaman basıp sürükleyerek değil, tıklayarak açılır.", "Press the mouse wheel and move the mouse: the list or page under the pointer goes with it, as in Blender. A click of the wheel does what it did before, once the wheel is let go. The convert ring opens with a click then, not by pressing and dragging."),
     ("Ctrl+çift tıklamayla klasörü yeni sekmede aç", "Ctrl+double-click a folder to open it in a new tab"),
     ("Bir klasöre Ctrl ile çift tıklamak onu yeni sekmede açar; dosyalar normal şekilde açılır. Kapalıyken Ctrl+çift tıklama Explorer’daki gibi davranır.", "Ctrl+double-clicking a folder opens it in a new tab; files open normally. Off: Ctrl+double-click behaves like in Explorer."),
     ("Çift bölmede Ctrl+çift tıklamayla klasörü diğer bölmede aç", "In dual pane, Ctrl+double-click a folder to open it in the other pane"),

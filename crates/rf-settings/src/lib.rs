@@ -2125,6 +2125,9 @@ pub struct Settings {
     pub double_click_up: bool,
     /// Middle-clicking empty space (or a Details row outside its name when `details_name_only` is on) goes up to the parent folder (#4349). Off by default.
     pub middle_click_up: bool,
+    /// The wheel held and moved takes the list or page under the pointer along, as in Blender; a click of the wheel then acts when it
+    /// is let go. Off by default.
+    pub middle_drag_scroll: bool,
     /// A ".." row first in the file list, the folder above, as in Total Commander: a double click or Enter on it goes up. It is no
     /// item (nothing selects, counts, drags or deletes it). Off.
     pub parent_row: bool,
@@ -3387,6 +3390,7 @@ impl Default for Settings {
             ctrl_double_other_pane: false,
             double_click_up: true,
             middle_click_up: false,
+            middle_drag_scroll: false,
             parent_row: false,
             row_selection_box: true,
             details_box_in_columns: false,
