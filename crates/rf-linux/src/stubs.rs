@@ -515,6 +515,8 @@ pub mod dock {
             pub fn from_xywh(x: i32, y: i32, w: i32, h: i32) -> Self {
                 Self { left: x, top: y, right: x + w, bottom: y + h }
             }
+            pub fn width(&self) -> i32 { self.right - self.left }
+            pub fn height(&self) -> i32 { self.bottom - self.top }
             pub fn contains(&self, x: i32, y: i32) -> bool {
                 x >= self.left && x < self.right && y >= self.top && y < self.bottom
             }
@@ -944,6 +946,7 @@ pub mod overlays {
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
     pub fn indexes(_dir: &Path, _names: Vec<String>, _cancel: Arc<AtomicBool>) -> Vec<(String, i32)> { Vec::new() }
+    pub fn is_shortcut_arrow(_index: i32) -> bool { false }
     pub fn picture(_index: i32, _size: u32) -> Option<crate::thumbs::Bgra> { None }
 }
 
