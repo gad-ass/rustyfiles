@@ -487,6 +487,20 @@ mod tests {
         assert!(matches!(film(&bad, 64), Err(No::Broken)));
     }
 
+    /// The width in the header is what a strip is measured by, so it has to be refused before anything is unpacked.
+    #[test]
+    fn a_header_that_asks_for_terabytes_is_a_damaged_frame() {
+        for compression in [Compression::DWAA(None), Compression::DWAB(None), Compression::PIZ] {
+            let encoding = Encoding { compression, ..ZIP };
+            let mut bytes = file("wide", IntegerBounds::from_dimensions(SIZE), vec![part("", SIZE, encoding, channels("RGB", half))]);
+            assert!(film(&bytes, 64).is_ok());
+            let name = b"dataWindow\0box2i\0";
+            let window = bytes.windows(name.len()).position(|w| w == name).unwrap() + name.len() + 4;
+            bytes[window + 8..][..4].copy_from_slice(&(1i32 << 29).to_le_bytes());
+            assert!(matches!(film(&bytes, 64), Err(No::Broken)), "{compression:?}");
+        }
+    }
+
     #[test]
     fn a_frame_plays_as_it_stands() {
         let whole = IntegerBounds::from_dimensions(SIZE);
