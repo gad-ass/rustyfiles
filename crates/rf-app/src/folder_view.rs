@@ -7713,6 +7713,10 @@ impl FolderView {
                 if d.x.abs() > px(0.5) || d.y.abs() < px(0.5) {
                     return;
                 }
+                // (the wheel held and moved is a hand on the list: down is not sideways)
+                if rf_ui::wheel_pan::sending() {
+                    return;
+                }
                 let base = this.scroll.0.borrow().base_handle.clone();
                 let most = base.max_offset().x;
                 let mut o = base.offset();
@@ -13168,7 +13172,8 @@ impl FolderView {
                                         // (a wheel set to one screen at a time: a page is the width and the height of the list)
                                     };
                                     let dx = if x != 0. { x } else if ev.modifiers.shift { y } else { 0. };
-                                    if dx == 0. {
+                                    // (the wheel held and moved down says a trace of sideways, see `rf_ui::wheel_pan`)
+                                    if dx.abs() < 0.01 {
                                         return;
                                     }
                                     let used = side
@@ -16952,6 +16957,12 @@ fn autoscroll_layer(anchor: Point<Pixels>, p: &Palette, cx: &mut Context<FolderV
                 if moved && a.began.elapsed() > Duration::from_millis(350) {
                     this.end_autoscroll(cx);
                 }
+            }
+        }))
+        // the wheel pressed again and moved, not clicked (Settings: it moves the list): the hand has it from here
+        .on_scroll(cx.listener(|this, _: &ScrollEvent, _, cx| {
+            if rf_ui::wheel_pan::sending() {
+                this.end_autoscroll(cx);
             }
         }))
         .child(mark)

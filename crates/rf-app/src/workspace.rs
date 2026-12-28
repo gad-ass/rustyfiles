@@ -7291,6 +7291,10 @@ impl Workspace {
             .track_scroll(&self.tab_scroll)
             .when(wheel_switches_tabs, |d| {
                 d.on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
+                    // (the wheel held and moved takes the strip along, it does not go from tab to tab)
+                    if rf_ui::wheel_pan::sending() {
+                        return;
+                    }
                     let dy = match ev.delta {
                         ScrollDelta::Lines(p) => rf_win::appvolume::notches_of_lines(p.y, rf_win::appvolume::wheel_lines()) * TAB_WHEEL_STEP,
                         ScrollDelta::Pixels(p) => f32::from(p.y),
