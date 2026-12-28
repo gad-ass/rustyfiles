@@ -112,6 +112,8 @@ struct MonAnim {
     turn: u32,
     /// The look the bar had, while the present one takes its place.
     change: Option<Change>,
+    /// Since when the islands' shapes are coming or going on the bar.
+    shapes: Option<Instant>,
 }
 
 /// One look of the whole bar taking another's place. The new bar comes in over the old one with a soft front, from the side chosen in
@@ -149,7 +151,7 @@ impl Change {
     /// The islands' glass is still going from the solid bar. Until it is gone the new bar is not made: it takes the solid one out of the
     /// picture the islands show, and they would light up in the colours of the desktop.
     fn islands_going(&self, now: Instant) -> bool {
-        self.from.style == Style::Solid && ms_since(self.since, now) < ISLANDS_MS + ISLANDS_REST_MS
+        self.from.style == Style::Solid && !self.from.no_islands && ms_since(self.since, now) < ISLANDS_MS + ISLANDS_REST_MS
     }
 
     /// 0 to 1: how far the front is.
@@ -158,7 +160,7 @@ impl Change {
     }
 
     fn over(&self, to: &MonInput, now: Instant) -> bool {
-        self.runs.is_some_and(|r| ms_since(r, now) >= self.takes() + if to.style == Style::Solid { PICTURE_MS + ISLANDS_MS } else { 0.0 })
+        self.runs.is_some_and(|r| ms_since(r, now) >= self.takes() + if to.style == Style::Solid && !to.no_islands { PICTURE_MS + ISLANDS_MS } else { 0.0 })
     }
 
     /// The front, in the band's own px.
@@ -228,6 +230,9 @@ fn change_the_look(entry: &mut MonAnim, inp: MonInput, how: DockBarChange, anima
 /// What the three islands show over a whole bar of this look: their glass, whether an island without glass leaves its fill out, and the
 /// tone it is held at.
 fn islands_over(inp: &MonInput) -> (GlassEffects, bool, Option<bool>) {
+    if inp.no_islands {
+        return (AWAY, true, Some(inp.dark));
+    }
     match inp.style {
         Style::MergeBar if inp.use_glass => (AWAY, false, None),
         Style::MergeBar => (GlassEffects::default(), true, None),
@@ -241,6 +246,39 @@ fn islands_over(inp: &MonInput) -> (GlassEffects, bool, Option<bool>) {
 /// Nothing of the island's own glass.
 const AWAY: GlassEffects =
     GlassEffects { rim_edges: [1.0; 4], clip_rect: Some([0.0; 4]), opacity: 1.0, acrylic: 0.0, blur_under: 0.0, blur_under_dark: 0.0, sweep: None };
+
+/// How long the islands' shapes take to come or go when "No islands on the one bar" is switched under a bar that stands.
+const SHAPES_MS: f32 = 800.0;
+
+/// Begins or ends that, and says since when it runs. Switched back in the middle, the shapes turn round where they are.
+fn switch_the_shapes(entry: &mut MonAnim, inp: &MonInput, animations_on: bool, now: Instant) {
+    let whole = entry.progress >= 0.999 && entry.target >= 0.999 && entry.change.is_none() && entry.pending_style.is_none();
+    if !whole || !inp.wanted || inp.style != entry.last.style || inp.style == Style::MergeBar {
+        entry.shapes = None;
+    } else if animations_on && inp.no_islands != entry.last.no_islands {
+        // (the landing the other way round: the time at which the new way has done what the old one had left)
+        let left = entry.shapes.map_or(0.0, |at| 1.0 - landing((ms_since(at, now) / SHAPES_MS).min(1.0)));
+        let t = -(1.0 - left * (1.0 - (-10.0f32).exp2())).log2() / 10.0;
+        let gone = Duration::from_secs_f32(t.clamp(0.0, 1.0) * SHAPES_MS / 1000.0);
+        entry.shapes = Some(now.checked_sub(gone).unwrap_or(now));
+    } else if entry.shapes.is_some_and(|at| ms_since(at, now) >= SHAPES_MS) {
+        entry.shapes = None;
+    }
+}
+
+/// One island (its window `win`) on the way: its shape opens from its middle to both ends, or closes the same way.
+fn shape_on_the_way(since: Instant, inp: &MonInput, win: Option<Rect>, now: Instant) -> (GlassEffects, bool, Option<bool>) {
+    let (whole, _, tone) = islands_over(&MonInput { no_islands: false, ..*inp });
+    let Some(win) = win else { return islands_over(inp) };
+    let p = landing((ms_since(since, now) / SHAPES_MS).clamp(0.0, 1.0));
+    let shown = if inp.no_islands { 1.0 - p } else { p };
+    let vertical = matches!(inp.edge, DockEdge::Left | DockEdge::Right);
+    let (long, soft) = if vertical { (win.height() as f32, win.width() as f32) } else { (win.width() as f32, win.height() as f32) };
+    let front = (long * 0.5 + soft) * shown;
+    let sweep = Sweep { from: long * 0.5, clear: front, full: front - soft, vertical };
+    // (not handed over while it moves: that takes the island's glass away at once)
+    (GlassEffects { sweep: Some(sweep), ..whole }, false, if inp.no_islands { Some(inp.dark) } else { tone })
+}
 
 /// One island (its window `win`) while the front passes it: its old glass goes with the old bar, its new one comes with the new bar.
 fn island_on_the_way(c: &Change, to: &MonInput, win: Option<Rect>, now: Instant) -> (GlassEffects, bool, Option<bool>) {
@@ -286,6 +324,7 @@ impl MonAnim {
             last: input,
             turn: 0,
             change: None,
+            shapes: None,
         }
     }
 
@@ -294,7 +333,7 @@ impl MonAnim {
     }
 
     fn is_animating(&self) -> bool {
-        self.change.is_some() || self.arming_since.is_some() || self.disarming.is_some() || self.pending_style.is_some() || (self.progress - self.target).abs() > 0.001
+        self.change.is_some() || self.shapes.is_some() || self.arming_since.is_some() || self.disarming.is_some() || self.pending_style.is_some() || (self.progress - self.target).abs() > 0.001
     }
 
     fn uses_glass_surface(&self) -> bool {
@@ -427,6 +466,7 @@ fn should_hide_immediately(
 fn hide_immediately(entry: &mut MonAnim, inp: MonInput) {
     let next_style = entry.pending_style.take().unwrap_or(inp.style);
     entry.change = None;
+    entry.shapes = None;
     entry.style = next_style;
     entry.progress = 0.0;
     entry.from = 0.0;
@@ -672,6 +712,7 @@ pub(super) fn refresh(cx: &mut App) {
                         continue;
                     }
 
+                    switch_the_shapes(entry, &inp, animations_on, now);
                     let (mon, turn) = (entry.mon.0, entry.turn);
                     if change_the_look(entry, inp, how, animations_on, || band_backdrop::glass_ready(mon, turn), now) {
                         continue;
@@ -905,6 +946,13 @@ pub(super) fn refresh(cx: &mut App) {
                 tone_locks = [Some(inp.dark); 3];
             }
 
+            if let Some(at) = m.shapes {
+                let [l, mid, r] = [inp.left_win, inp.middle_win, inp.right_win].map(|w| shape_on_the_way(at, &inp, w, now));
+                (l_fx, m_fx, r_fx) = (l.0, mid.0, r.0);
+                handover = (l.1, mid.1, r.1);
+                tone_locks = [l.2, mid.2, r.2];
+            }
+
             let mine = |s: &&mut Spec| s.mon == m.mon.0;
             if let Some(new) = specs.last_mut().filter(mine) {
                 new.turn = m.turn;
@@ -1120,7 +1168,7 @@ mod tests {
     use super::{
         Change, DisarmState, DockBarChange, GlassEffects, LifecycleAction, MonAnim, MonInput, StopAction, Style, blur_island_tone_lock, change_the_look, hide_immediately, is_away, island_on_the_way, islands_give_way,
         lifecycle_action, reconcile_stop_state, resolve_style_change, should_hide_immediately, smooth_alpha,
-        stand_whole_after_fullscreen,
+        shape_on_the_way, stand_whole_after_fullscreen, switch_the_shapes,
     };
     use crate::dock::host::MonId;
 
@@ -1154,6 +1202,38 @@ mod tests {
             pill: None,
             no_islands: false,
         }
+    }
+
+    /// "No islands on the one bar" switched under a whole bar: the shapes close to their middle and open from it, and turn round where
+    /// they are when it is switched back on the way.
+    #[test]
+    fn the_shapes_open_and_close_from_their_middle() {
+        let now = Instant::now();
+        let at = |ms: u64| now + Duration::from_millis(ms);
+        let on = sample_input(Style::Blur, true, false);
+        let off = MonInput { no_islands: true, ..on };
+        let mut e = MonAnim { progress: 1.0, from: 1.0, target: 1.0, ..MonAnim::new(on, now) };
+        let shows = |e: &MonAnim, inp: &MonInput, t: Instant, x: f32| shape_on_the_way(e.shapes.unwrap(), inp, inp.middle_win, t).0.sweep.unwrap().at(x);
+
+        switch_the_shapes(&mut e, &on, true, now);
+        assert!(e.shapes.is_none(), "nothing was switched");
+        switch_the_shapes(&mut e, &off, true, now);
+        e.last = off;
+        assert!(shows(&e, &off, now, 0.0) > 0.99 && shows(&e, &off, now, 380.0) > 0.99);
+        assert!(shows(&e, &off, at(80), 0.0) < 0.01 && shows(&e, &off, at(80), 380.0) > 0.99, "the ends go first");
+        assert!(shows(&e, &off, at(799), 380.0) < 0.05);
+        assert!(!shape_on_the_way(now, &off, off.middle_win, at(436)).1, "the island keeps its glass until the end");
+        // back on the way: no jump
+        let before = shows(&e, &off, at(80), 200.0);
+        switch_the_shapes(&mut e, &on, true, at(80));
+        e.last = on;
+        assert!((shows(&e, &on, at(80), 200.0) - before).abs() < 0.02);
+        assert!(shows(&e, &on, at(727), 0.0) > 0.9);
+        switch_the_shapes(&mut e, &on, true, at(1000));
+        assert!(e.shapes.is_none());
+        // no animations: at once
+        switch_the_shapes(&mut e, &off, false, at(1100));
+        assert!(e.shapes.is_none());
     }
 
     /// Another look for a whole bar comes in over the present one; a bar that is not whole, or stands without animations, changes as before.
