@@ -1530,7 +1530,7 @@ impl CcView {
             items.push(match t {
                 Tile::Wifi => {
                     let w = self.wifi_now().unwrap_or_default();
-                    self.tile("cc-wifi", cc_model::wifi_icon(&w), cc_model::wifi_text(&w, net.as_ref(), words), None, look, act, Some(Switch::Radio(RadioKind::WiFi)), cx)
+                    self.tile("cc-wifi", cc_model::wifi_icon(&w, net.as_ref()), cc_model::wifi_text(&w, net.as_ref(), words), None, look, act, Some(Switch::Radio(RadioKind::WiFi)), cx)
                 }
                 Tile::Network => match self.wired_card() {
                     // a wired card: the Ethernet tile, whose button turns it on and off
@@ -2102,6 +2102,7 @@ impl CcView {
             RadioPower::On if w.networks.is_empty() => rows.push(self.detail_line(t!("Ağlar aranıyor…"), look)),
             RadioPower::On => {
                 let sign_in = wants_sign_in(cx);
+                let connected_icon = cc_model::wifi_icon(&w, cx.try_global::<SysState>().and_then(|s| s.network.as_ref()));
                 for (i, n) in w.networks.iter().enumerate() {
                     let joining = self.joining.as_ref().is_some_and(|(s, at)| *s == n.ssid && at.elapsed() < JOIN_WAIT);
                     let portal = n.connected && sign_in;
@@ -2120,7 +2121,8 @@ impl CcView {
                     let click: RowClick = Rc::new(move |this, window, cx| this.choose_network(&ssid, window, cx));
                     // (the mark at the right: a way out to the browser for a network that wants a sign-in, else the lock of one with a password)
                     let mark = if portal { Some(L::ExternalLink) } else { n.needs_password().then_some(L::Lock) };
-                    rows.push(self.detail_row(("cc-wifi-net", i), Some(cc_model::signal_icon(n.bars)), n.ssid.clone(), note.map(str::to_string), mark, look, Some(click), cx));
+                    let icon = if n.connected { connected_icon } else { cc_model::signal_icon(n.bars) };
+                    rows.push(self.detail_row(("cc-wifi-net", i), Some(icon), n.ssid.clone(), note.map(str::to_string), mark, look, Some(click), cx));
                     // the network whose password is asked for: the field, right under its row
                     if self.wifi_asking.as_deref() == Some(n.ssid.as_str()) {
                         rows.extend(self.wifi_password_row(look, cx));

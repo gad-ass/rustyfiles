@@ -32,6 +32,8 @@ const HIDDEN_VERBS: &[&str] = &[
     "open",
     // (ours: "Dosya konumunu aç", so the shell's copy would be a second row of the same name)
     "opencontaining",
+    // (our own entry for Explorer's menu, `rf_win::default_fm::MENU_VERB`)
+    "rustyfiles.open",
     "opennewwindow",
     "opennewtab",
     "opennewprocess",

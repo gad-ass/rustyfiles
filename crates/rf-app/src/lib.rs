@@ -39,6 +39,7 @@ mod convert_documents;
 mod aliases;
 mod app_icon;
 mod background;
+mod background_picture;
 mod cut_marks;
 pub mod bench;
 mod bench_view;
@@ -167,6 +168,8 @@ mod suggest;
 mod notices;
 mod settings_view;
 mod share;
+#[cfg(windows)]
+mod explorer_entry;
 #[cfg(windows)]
 mod taskbar_pin;
 #[cfg(windows)]
@@ -959,12 +962,21 @@ mod main_window_min_size_tests {
     }
 }
 
+/// Copy/move/delete operations under way (an app or file the quick search is still starting counts as running work).
+fn running_work(cx: &App) -> usize {
+    cx.try_global::<status_center::OpsGlobal>().map_or(0, |g| g.0.read(cx).running()) + quick_search::launching()
+}
+
+/// No window open and nothing under way: the process can end without the user losing anything (issue 7293).
+#[cfg(target_os = "linux")]
+fn idle_in_background(cx: &App) -> bool {
+    !workspace::any_main_window(cx) && !shell::desktop::window_open(cx) && running_work(cx) == 0
+}
+
 /// Quits now, or once running copy/move/delete operations finish (closing the window must not
 /// cut a copy in half). A window opened meanwhile (second launch) cancels the quit.
 pub(crate) fn quit_when_idle(cx: &mut App) {
-    // (an app or file the quick search is still starting counts as running work)
-    let running = |cx: &App| cx.try_global::<status_center::OpsGlobal>().map_or(0, |g| g.0.read(cx).running()) + quick_search::launching();
-    if running(cx) == 0 {
+    if running_work(cx) == 0 {
         save_and_quit(cx);
         return;
     }
@@ -974,7 +986,7 @@ pub(crate) fn quit_when_idle(cx: &mut App) {
             if workspace::any_main_window(cx) {
                 return Some(false);
             }
-            (running(cx) == 0).then_some(true)
+            (running_work(cx) == 0).then_some(true)
         });
         match done {
             Some(true) => {
@@ -1987,6 +1999,8 @@ pub fn main() {
                 if rf_win::default_fm::add_archives(&me.display().to_string(), rf_win::default_fm::CLASSES) {
                     log::warn!("default file manager: archive registration updated");
                 }
+                #[cfg(windows)]
+                rf_win::default_fm::heal_menu_entry(&me.display().to_string(), t!("rustyfiles'ta aç"), rf_win::default_fm::CLASSES);
             }
         }
         // Open/Save dialogs: a registration of another build is pointed at this one's copy, one whose DLL is gone is removed
@@ -2463,6 +2477,14 @@ pub fn main() {
             use futures::StreamExt;
             while let Some((msg, ack)) = launch_rx.next().await {
                 rf_win::handover::trace("first: acting on a request");
+                #[cfg(target_os = "linux")]
+                if rf_win::handover::program_replaced() && cx.update(|cx| idle_in_background(cx)) {
+                    rf_win::handover::trace("first: the program was replaced by another version, leaving the request to it");
+                    ack.until_the_end();
+                    cx.update(save_and_quit);
+                    // (not `break`: that drops the launches still in the queue, and a dropped one is told "ok")
+                    continue;
+                }
                 cx.update(|cx| {
                     workspace::route_ipc_with_ack(msg, cx, move |shown, cx| {
                         // (no window could be made: the second launch is told, and shows the folder itself)

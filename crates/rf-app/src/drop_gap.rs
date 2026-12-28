@@ -37,12 +37,16 @@ enum Over {
 
 /// What is under `y`. `rows` are the rows' tops and bottoms as they stand with no place open, `step` is the room an open place takes.
 /// `open` is the place that is open now, `moved` the row that is being dragged (`None`: something from outside the list, which a row
-/// takes itself in its middle, or anywhere on it where `whole` says so).
+/// takes itself in its middle, or anywhere on it where `whole` says so). `branches` is the room that what is open under a row takes
+/// (a pinned folder opened in place; 0 with nothing open): its rows take what comes from outside themselves, and a row that is moved
+/// has it folded away.
 ///
 /// WHY not where the rows are drawn at the moment: they are on their way for a while, and a row passing under a pointer that stands
 /// still would send the place back and forth. This looks at where they come to rest, and there the place just opened is what is under
 /// the pointer, so the same `y` always gives the same answer again.
-fn over(rows: &[(f32, f32)], step: f32, y: f32, open: Option<usize>, moved: Option<usize>, whole: impl Fn(usize) -> bool) -> Over {
+fn over(rows: &[(f32, f32)], branches: &[f32], step: f32, y: f32, open: Option<usize>, moved: Option<usize>, whole: impl Fn(usize) -> bool) -> Over {
+    let branch = |i: usize| branches.get(i).copied().unwrap_or(0.);
+    let folded = open.and(moved).map_or(0., branch);
     // (nothing open yet: the dragged row still stands in its own place, which is as good as open)
     let open = open.or(moved);
     if rows.first().is_none_or(|r| y < r.0) {
@@ -54,9 +58,12 @@ fn over(rows: &[(f32, f32)], step: f32, y: f32, open: Option<usize>, moved: Opti
             shift += step;
         }
         if moved.is_some_and(|m| i > m) {
-            shift -= step;
+            shift -= step + folded;
         }
         let (top, bottom) = (top + shift, bottom + shift);
+        if moved.is_none() && y >= bottom && y < bottom + branch(i) {
+            return Over::Row;
+        }
         if y < top || y >= bottom {
             continue;
         }
@@ -121,6 +128,8 @@ pub(super) fn lifted_row(glyph: L, title: SharedString, size: Size<Pixels>, p: &
 #[derive(Default, Clone)]
 struct Measured {
     rows: Vec<(f32, f32)>,
+    /// What is open under each row takes this much, the room before it included (0: nothing is).
+    branches: Vec<f32>,
     /// The room between two rows.
     gap: f32,
     width: Pixels,
@@ -239,7 +248,7 @@ impl<K: PartialEq> DropGap<K> {
             Some(Dragged { moved, title }) => {
                 let height = moved.or(Some(0)).and_then(|i| measured.rows.get(i)).map_or(row_h, |r| r.1 - r.0);
                 let was_open = self.open.filter(|_| self.moved == moved);
-                match over(&measured.rows, height + measured.gap, f32::from(at.y - list.top()), was_open, moved, |i| whole(&self.rows[i])) {
+                match over(&measured.rows, &measured.branches, height + measured.gap, f32::from(at.y - list.top()), was_open, moved, |i| whole(&self.rows[i])) {
                     Over::Place(k) if moved.is_none() && was_open.is_none() => {
                         if self.passing.is_none_or(|(p, from)| p != k || (at - from).magnitude() > f64::from(REST_PX)) {
                             self.passing = Some((k, at));
@@ -337,26 +346,38 @@ impl<K: PartialEq> DropGap<K> {
         row.flex_shrink_0().overflow_hidden().h(px(h * left)).mt(px(-gap * self.share)).opacity(left)
     }
 
-    /// Measures the list as it is laid out: its first child is a heading, and `rows` says which of its other children are the rows
-    /// (all counted with no place open).
-    pub(super) fn measure(&self, side: usize, rows: Vec<usize>) -> impl Fn(Vec<Bounds<Pixels>>, &mut Window, &mut App) + 'static {
+    /// What is open under row `i`, as it is drawn: it goes with a row that is being moved, and is back where that comes to stand.
+    pub(super) fn branch(&self, side: usize, i: usize, branch: Stateful<Div>) -> Stateful<Div> {
+        if self.moved != Some(i) || self.share == 0. {
+            return branch;
+        }
+        let measured = self.measured.borrow();
+        let (gap, left) = (measured[side].gap, 1. - self.share);
+        let h = (measured[side].branches.get(i).copied().unwrap_or(0.) - gap).max(0.);
+        branch.overflow_hidden().h(px(h * left)).mt(px(-gap * self.share)).opacity(left)
+    }
+
+    /// Measures the list as it is laid out: `rows` says which of its children are the rows, and whether the child after one is what is
+    /// open under it (all counted with no place open). A heading may stand before them.
+    pub(super) fn measure(&self, side: usize, rows: Vec<(usize, bool)>) -> impl Fn(Vec<Bounds<Pixels>>, &mut Window, &mut App) + 'static {
         let (measured, resting) = (self.measured.clone(), self.share == 0. && self.drawn.is_empty());
         move |children, window, _| {
             let to = &mut measured.borrow_mut()[side];
             to.view = window.content_mask().bounds;
             let Some(top) = children.first().map(|b| b.top()).filter(|_| resting) else { return };
-            to.rows = rows.iter().filter_map(|&i| children.get(i)).map(|b| (f32::from(b.top() - top), f32::from(b.bottom() - top))).collect();
-            to.width = rows.first().and_then(|&i| children.get(i)).map_or(px(0.), |b| b.size.width);
+            to.rows = rows.iter().filter_map(|&(i, _)| children.get(i)).map(|b| (f32::from(b.top() - top), f32::from(b.bottom() - top))).collect();
+            to.width = rows.first().and_then(|&(i, _)| children.get(i)).map_or(px(0.), |b| b.size.width);
             if let [a, b, ..] = &children[..] {
                 to.gap = f32::from(b.top() - a.bottom());
             }
+            to.branches = rows.iter().map(|&(i, open)| children.get(i + 1).filter(|_| open).map_or(0., |b| f32::from(b.size.height) + to.gap)).collect();
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{DropGap, Dragged, Measured, Over, over, row_moved_onto};
+    use super::{DropGap, Dragged, Measured, Over, row_moved_onto};
     use gpui::{Bounds, point, px, size};
 
     /// Rows of 32 px, 2 px apart, under a heading of 30.
@@ -364,6 +385,45 @@ mod tests {
         (0..n).map(|i| (30. + 34. * i as f32, 62. + 34. * i as f32)).collect()
     }
     const STEP: f32 = 34.;
+
+    /// Nothing is open under any row.
+    fn over(rows: &[(f32, f32)], step: f32, y: f32, open: Option<usize>, moved: Option<usize>, whole: impl Fn(usize) -> bool) -> Over {
+        super::over(rows, &[], step, y, open, moved, whole)
+    }
+
+    /// Four rows with no heading over them; 60 px are open under the second and 100 px under the last.
+    fn opened() -> (Vec<(f32, f32)>, Vec<f32>) {
+        (vec![(0., 32.), (34., 66.), (130., 162.), (164., 196.)], vec![0., 62., 0., 102.])
+    }
+
+    #[test]
+    fn what_is_open_under_a_row_takes_files_itself() {
+        let (rows, branches) = opened();
+        let see = |y, open| super::over(&rows, &branches, STEP, y, open, None, |_| false);
+        // with no heading the first row's own edge is the place before it
+        assert_eq!(see(1., None), Over::Place(0));
+        // the second row's lower edge is the place after it, which is after what is open under it
+        assert_eq!(see(65., None), Over::Place(2));
+        for open in [None, Some(2), Some(3)] {
+            assert_eq!([67., 90., 127.].map(|y| see(y, open)), [Over::Row; 3], "{open:?} open");
+        }
+        // that place, once open, is itself; and one open further up moves the branch down
+        assert_eq!(see(140., Some(2)), Over::Place(2));
+        assert_eq!(see(140., Some(0)), Over::Row);
+        assert_eq!(see(290., None), Over::Row);
+    }
+
+    #[test]
+    fn a_moved_row_has_its_branch_folded_away() {
+        let (rows, branches) = opened();
+        let see = |y, open| super::over(&rows, &branches, STEP, y, open, Some(1), |_| false);
+        assert_eq!(see(50., None), Over::Place(1));
+        // the third row stands right under the open place now, not 62 px further down
+        assert_eq!(see(90., Some(1)), Over::Place(3));
+        assert_eq!(see(90., Some(3)), Over::Place(3));
+        // the branch of another row is no place of its own
+        assert_eq!(see(180., Some(3)), Over::Place(3));
+    }
 
     fn from_outside(y: f32, open: Option<usize>) -> Over {
         over(&rows(4), STEP, y, open, None, |_| false)
@@ -433,14 +493,14 @@ mod tests {
     fn a_pointer_that_stands_still_gives_the_same_place_again() {
         // (a row being moved, and one from outside; also rows of different heights, as drives with and without a bar)
         let uneven = vec![(20., 40.), (42., 90.), (92., 112.), (114., 170.)];
-        for list in [rows(4), uneven] {
-            let end = list[3].1 + 80.;
+        for (list, branches) in [(rows(4), Vec::new()), (uneven, Vec::new()), opened()] {
+            let end = list[3].1 + 180.;
             for moved in std::iter::once(None).chain((0..4).map(Some)) {
                 let step = list[moved.unwrap_or(0)].1 - list[moved.unwrap_or(0)].0 + 2.;
                 for start in std::iter::once(None).chain((0..=4).map(Some)) {
                     let mut y = 0.;
                     while y < end {
-                        let see = |open| over(&list, step, y, open, moved, |_| false);
+                        let see = |open| super::over(&list, &branches, step, y, open, moved, |_| false);
                         // (a pointer that has come from anywhere may pass a row of another height first)
                         let mut open = start;
                         let mut seen = see(open);
@@ -468,7 +528,7 @@ mod tests {
         let mut gap = DropGap::<usize>::default();
         gap.set_rows((0..5).collect());
         let view = Bounds::new(point(px(0.), px(0.)), size(px(200.), px(400.)));
-        gap.measured.borrow_mut()[0] = Measured { rows: rows(5), gap: 2., width: px(200.), view };
+        gap.measured.borrow_mut()[0] = Measured { rows: rows(5), branches: Vec::new(), gap: 2., width: px(200.), view };
         gap
     }
 
