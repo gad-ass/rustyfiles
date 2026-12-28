@@ -19,7 +19,7 @@ use super::zoom;
 use crate::look::viewer::{MoreItem, Prepared, Probe, ThemeChoice, Viewer};
 use crate::look::config::LookSettings;
 use crate::settings::{LookImageTheme, LookSequenceOpen};
-use crate::sequence::player::{Player, PlayerEvent};
+use crate::sequence::player::{Options, Player, PlayerEvent};
 use crate::sequence::reader::{self, Shape, Shot};
 use crate::sequence::timeline::{Stamp, Timeline};
 use crate::t;
@@ -562,9 +562,10 @@ impl ImageView {
         let Some(name) = self.path.file_name().and_then(|n| n.to_str()) else { return };
         self.stamp = line.slot_of_name(name).and_then(|s| line.file_at(s)).map(|f| f.stamp);
         let settings = cx.global::<LookSettings>();
-        let (fps, open) = (settings.look_sequence_fps, settings.look_sequence_open);
+        let options = Options { fps: settings.look_sequence_fps, end: settings.look_sequence_end, every_frame: settings.look_sequence_every_frame };
+        let open = settings.look_sequence_open;
         let shape = Shape { max_side: self.dims.map_or(1920., |(w, h)| w.max(h)).min(1920.) as u32, turned: self.turned, inverted: self.inverted };
-        let player = cx.new(|cx| Player::new(line, name, shape, reader::look_budget(), fps, cx));
+        let player = cx.new(|cx| Player::new(line, name, shape, reader::look_budget(), options, cx));
         cx.observe(&player, |v, player, cx| {
             let p = player.read(cx);
             // (opened at a frame that does not read, the film would play at the size of its icon)
@@ -587,9 +588,11 @@ impl ImageView {
         .detach();
         cx.subscribe(&player, |v, _, event, cx| match event {
             PlayerEvent::Settled => v.load_whole_frame(cx),
-            PlayerEvent::Speed(fps) => {
-                let fps = *fps;
-                crate::look::config::update(cx, |s| s.look_sequence_fps = fps);
+            PlayerEvent::Options(o) => {
+                let o = *o;
+                crate::look::config::update(cx, |s| {
+                    (s.look_sequence_fps, s.look_sequence_end, s.look_sequence_every_frame) = (o.fps, o.end, o.every_frame);
+                });
             }
         })
         .detach();

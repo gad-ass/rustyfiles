@@ -11,12 +11,20 @@ use parking_lot::Mutex;
 use rf_win::look::frame::{Fault, Picture};
 use rf_win::thumbs::Bgra;
 
+use crate::settings::SequenceEnd;
+
 use super::reader::{Folder, allowed, look_share, Found, Mode, Reader, Shape, Shot, Source, shot};
+use super::route::Route;
 use super::timeline::{Stamp, Timeline, list};
 
 const SHAPE: Shape = Shape { max_side: 64, turned: 0, inverted: false };
-const PLAY: Mode = Mode::Play { fps: 24., rolling: false };
+const PLAY: Mode = play(24., false);
+const ROUND: Route = Route { end: SequenceEnd::Loop, back: false };
 const PLENTY: usize = 64 << 20;
+
+const fn play(fps: f32, rolling: bool) -> Mode {
+    Mode::Play { fps, rolling, route: ROUND, every_frame: false }
+}
 
 /// Waits for something the threads do; a test that waits in vain says for what.
 fn until(what: &str, mut done: impl FnMut() -> bool) {
@@ -259,7 +267,7 @@ fn memory_stays_inside_its_limit_while_the_film_goes_round() {
     let one = 64 * 64 * 4;
     let r = s.open(10 * one);
     for i in 0..300usize {
-        r.place(Mode::Play { fps: 1000., rolling: false }, i % 60, (i / 60) as u64);
+        r.place(play(1000., false), i % 60, (i / 60) as u64);
         until("the frame at the playhead", || !matches!(r.at(i % 60), Found::Waiting));
         // (the four that are being made when the first picture tells its size may come on top)
         assert!(r.memory().0 <= 14 * one, "{} pictures", r.memory().0 / one);
@@ -398,7 +406,7 @@ fn a_reader_that_cannot_keep_up_leaves_frames_out_evenly() {
     let mut shown = vec![];
     while start.elapsed() < Duration::from_millis(1500) {
         let slot = 3 + (start.elapsed().as_secs_f64() * 60.) as usize;
-        r.place(Mode::Play { fps: 60., rolling: true }, slot, 0);
+        r.place(play(60., true), slot, 0);
         if matches!(r.at(slot), Found::Ready(_)) && shown.last() != Some(&slot) {
             shown.push(slot);
         }
@@ -419,7 +427,7 @@ fn run(r: &Reader, n: usize, fps: f32, laps: u64) -> Vec<Vec<usize>> {
         if lap >= laps as usize {
             return shown;
         }
-        r.place(Mode::Play { fps, rolling: true }, slot, lap as u64);
+        r.place(play(fps, true), slot, lap as u64);
         if matches!(r.at(slot), Found::Ready(_)) && shown[lap].last() != Some(&slot) {
             shown[lap].push(slot);
         }
@@ -434,7 +442,7 @@ fn a_disk_that_gives_a_third_of_the_frames_gives_every_third_and_the_next_laps_t
     (inside.disk, inside.from_disk_at_once) = (Duration::from_millis(40), 1);
     let s = Pretend(Arc::new(inside));
     let r = s.open(PLENTY);
-    r.place(Mode::Play { fps: 60., rolling: false }, 0, 0);
+    r.place(play(60., false), 0, 0);
     until("the first are ready", || r.settled(0, 1) == 1);
     std::thread::sleep(Duration::from_millis(300));
     let laps = run(&r, 90, 60., 6);
@@ -510,7 +518,7 @@ fn a_film_a_little_too_long_for_the_memory_is_not_read_anew_every_lap() {
     let r = s.open(90 * 64 * 64 * 4);
     let lap = |lap: u64| {
         for i in 0..100 {
-            r.place(Mode::Play { fps: 5., rolling: false }, i, lap);
+            r.place(play(5., false), i, lap);
             until("the frame at the playhead", || r.settled(i, 5) == 5);
         }
         s.0.reads.lock().len()
@@ -518,6 +526,46 @@ fn a_film_a_little_too_long_for_the_memory_is_not_read_anew_every_lap() {
     lap(0);
     let (second, third) = (lap(1), lap(2));
     assert!(third - second <= 40, "{} of 100 were read again", third - second);
+}
+
+#[test]
+fn a_film_that_waits_for_every_frame_reads_the_next_one_first() {
+    let mut inside = Arc::into_inner(Pretend::new(1..=60, Duration::ZERO, 4).0).unwrap();
+    // the disk gives a third of what the film asks for
+    (inside.disk, inside.from_disk_at_once) = (Duration::from_millis(40), 1);
+    let s = Pretend(Arc::new(inside));
+    let r = s.open(PLENTY);
+    for slot in 0..20 {
+        r.place(Mode::Play { fps: 60., rolling: true, route: ROUND, every_frame: true }, slot, 0);
+        until("the frame it waits for", || matches!(r.at(slot), Found::Ready(_)));
+    }
+    let reads = s.0.reads.lock().clone();
+    assert!(reads.is_sorted(), "{reads:?}");
+}
+
+#[test]
+fn backwards_and_there_and_back_the_frames_that_come_next_are_read_first() {
+    let first = |route: Route, head: usize| {
+        let s = Pretend::new(1..=20, Duration::from_millis(15), 1);
+        let r = s.open(PLENTY);
+        r.place(Mode::Play { fps: 24., rolling: false, route, every_frame: false }, head, 0);
+        until("four were read", || s.0.reads.lock().len() >= 4);
+        s.0.reads.lock()[..4].to_vec()
+    };
+    assert_eq!(first(Route { end: SequenceEnd::Loop, back: true }, 1), [2, 1, 20, 19]);
+    assert_eq!(first(Route { end: SequenceEnd::BackAndForth, back: false }, 18), [19, 20, 18, 17]);
+}
+
+#[test]
+fn a_film_that_plays_once_reads_to_its_end_and_no_further() {
+    let s = Pretend::new(1..=20, Duration::ZERO, 2);
+    let r = s.open(PLENTY);
+    r.place(Mode::Play { fps: 24., rolling: false, route: Route { end: SequenceEnd::Once, back: false }, every_frame: false }, 15, 0);
+    until("the rest is read", || r.settled(15, 20) == 20);
+    std::thread::sleep(Duration::from_millis(30));
+    let mut reads = s.0.reads.lock().clone();
+    reads.sort_unstable();
+    assert_eq!(reads, [16, 17, 18, 19, 20]);
 }
 
 // ---- frames that go, come back and change ----

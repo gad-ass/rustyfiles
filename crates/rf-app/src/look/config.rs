@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use gpui::{App, Global};
 use serde::{Deserialize, Serialize};
 
-use crate::settings::{LookBackdrop, LookImageTheme, LookSequenceOpen};
+use crate::settings::{LookBackdrop, LookImageTheme, LookSequenceOpen, SequenceEnd};
 
 /// DirectLook ayarları (varsayılanlar QuickLook'unkiler).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -52,6 +52,9 @@ pub struct LookSettings {
     pub look_sequence_open: LookSequenceOpen,
     /// The speed last chosen for sequences, in frames per second.
     pub look_sequence_fps: f32,
+    /// What a sequence does at its end, and whether it shows every frame even where that makes it slower, as last chosen.
+    pub look_sequence_end: SequenceEnd,
+    pub look_sequence_every_frame: bool,
     /// Start video previews without audio.
     pub look_muted: bool,
     pub look_volume: f32,
@@ -91,6 +94,8 @@ impl Default for LookSettings {
             look_loop: false,
             look_sequence_open: LookSequenceOpen::Show,
             look_sequence_fps: 24.0,
+            look_sequence_end: SequenceEnd::Loop,
+            look_sequence_every_frame: false,
             look_muted: false,
             look_volume: 1.0,
             look_text_line_numbers: true,

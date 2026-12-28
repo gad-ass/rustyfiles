@@ -9,12 +9,16 @@ use std::time::{Duration, Instant};
 use futures::StreamExt as _;
 use futures::channel::mpsc::UnboundedReceiver;
 use gpui::{AppContext as _, Context, Entity, EventEmitter, FocusHandle, Task, Window};
+use parking_lot::Mutex;
 use rf_ui::input::InputState;
 use rf_win::look::frame::Fault;
 
+use super::bar::Field;
 use super::clock::{Clock, Rate};
+use super::route::Route;
 use super::reader::{Event, Folder, Found, Mode, Reader, Shape, Shot, Source};
 use super::timeline::{Stamp, Timeline};
+use crate::settings::SequenceEnd;
 
 /// The speeds offered, in frames per second.
 pub const SPEEDS: &[f32] = &[12., 15., 23.976, 24., 25., 29.97, 30., 50., 60.];
@@ -40,11 +44,34 @@ const ASK_TO_BE_SEEN: Duration = Duration::from_millis(250);
 /// Shift and an arrow go this far.
 const STRIDE: isize = 10;
 
+/// What the user chose about playing; it is remembered.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Options {
+    pub fps: f32,
+    pub end: SequenceEnd,
+    /// Every frame is shown, and the film runs slower where they do not come in time. Else late ones are left out and the tempo stays.
+    pub every_frame: bool,
+}
+
+/// The slowest and the fastest speed that can be typed.
+pub const SPEED_LIMITS: std::ops::RangeInclusive<f32> = 1.0..=240.0;
+
+/// The film since its clock was last started.
+#[derive(Clone, Copy)]
+struct Run {
+    clock: Clock,
+    /// Where it was then, and in which direction it went.
+    from: usize,
+    back: bool,
+    /// How many frames of it have been gone through.
+    steps: u64,
+}
+
 enum Phase {
     Stopped,
     /// Play is on, the first frames are being read.
     Starting { since: Instant },
-    Rolling(Clock),
+    Rolling(Run),
 }
 
 /// Why the film stopped by itself.
@@ -66,8 +93,7 @@ pub struct Note {
 pub enum PlayerEvent {
     /// The user settled on a frame: the whole picture of it can be loaded.
     Settled,
-    /// Another speed was chosen; it is remembered.
-    Speed(f32),
+    Options(Options),
 }
 
 pub struct Player {
@@ -78,7 +104,9 @@ pub struct Player {
     lap: u64,
     /// The frame on the screen, and the slot it belongs to.
     shown: Option<(i64, Arc<Shot>)>,
-    fps: f32,
+    options: Options,
+    /// The direction the film goes in.
+    back: bool,
     note: Option<(Note, Instant)>,
     /// A file whose picture is there but which does not read to its end: the frame, the file's state, and what is wrong.
     cut: Option<(i64, Stamp, Fault)>,
@@ -97,7 +125,7 @@ pub struct Player {
     rate: Rate,
     /// When the log last said how the film runs.
     logged: Instant,
-    /// The field for a frame number, while it is open.
+    /// The field for a frame number or a speed, while it is open.
     entry: Option<Entry>,
     ticker: Option<Ticker>,
     settle: Option<Task<()>>,
@@ -105,12 +133,15 @@ pub struct Player {
     /// The slot under the pointer, and whether the list of speeds is open (the bar's own).
     pub(super) hover: Option<usize>,
     pub(super) speeds_open: bool,
+    /// When a press outside closed the list: the same press on its button does not open it again.
+    speeds_closed: Option<Instant>,
     /// The bar's place on the screen, for the pointer.
     pub(super) track: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     _listen: Task<()>,
 }
 
 struct Entry {
+    field: Field,
     input: Entity<InputState>,
     /// What had the keyboard before.
     before: Option<FocusHandle>,
@@ -121,6 +152,7 @@ impl EventEmitter<PlayerEvent> for Player {}
 /// Wakes the player when a frame is due, on a thread of its own: the interface's timers come up to 15 ms late on Windows.
 struct Ticker {
     stop: Arc<AtomicBool>,
+    clock: Arc<Mutex<Clock>>,
     _task: Task<()>,
 }
 
@@ -134,11 +166,13 @@ impl Ticker {
     fn new(clock: Clock, cx: &mut Context<Player>) -> Ticker {
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, mut rx) = futures::channel::mpsc::unbounded::<()>();
-        let stopped = stop.clone();
+        let clock = Arc::new(Mutex::new(clock));
+        let (stopped, now_is) = (stop.clone(), clock.clone());
         let _ = std::thread::Builder::new().name("rf-frames-clock".into()).spawn(move || {
             while !stopped.load(Ordering::Relaxed) {
                 let now = Instant::now();
-                std::thread::sleep(clock.next(now).saturating_duration_since(now));
+                let next = now_is.lock().next(now);
+                std::thread::sleep(next.saturating_duration_since(now));
                 if tx.unbounded_send(()).is_err() {
                     return;
                 }
@@ -153,18 +187,18 @@ impl Ticker {
                 }
             }
         });
-        Ticker { stop, _task: task }
+        Ticker { stop, clock, _task: task }
     }
 }
 
 impl Player {
-    pub fn new(line: Timeline, name: &str, shape: Shape, budget: usize, fps: f32, cx: &mut Context<Self>) -> Self {
+    pub fn new(line: Timeline, name: &str, shape: Shape, budget: usize, options: Options, cx: &mut Context<Self>) -> Self {
         let ext = std::path::Path::new(name).extension().and_then(|e| e.to_str()).unwrap_or("").to_string();
         let source = Folder { dir: line.dir.clone(), ext };
-        Self::with_source(line, name, Box::new(source), shape, budget, fps, cx)
+        Self::with_source(line, name, Box::new(source), shape, budget, options, cx)
     }
 
-    fn with_source(line: Timeline, name: &str, source: Box<dyn Source>, shape: Shape, budget: usize, fps: f32, cx: &mut Context<Self>) -> Self {
+    fn with_source(line: Timeline, name: &str, source: Box<dyn Source>, shape: Shape, budget: usize, options: Options, cx: &mut Context<Self>) -> Self {
         let slot = line.slot_of_name(name).unwrap_or(0);
         let (reader, events) = Reader::new(line, name.to_string(), source, shape, budget);
         let line = reader.line();
@@ -182,7 +216,8 @@ impl Player {
             slot,
             lap: 0,
             shown: None,
-            fps: if (1.0..=240.).contains(&fps) { fps } else { 24. },
+            options: Options { fps: if SPEED_LIMITS.contains(&options.fps) { options.fps } else { 24. }, ..options },
+            back: false,
             note: None,
             cut: None,
             asked: None,
@@ -200,6 +235,7 @@ impl Player {
             forget: None,
             hover: None,
             speeds_open: false,
+            speeds_closed: None,
             track: Default::default(),
             _listen: listen,
         }
@@ -239,8 +275,27 @@ impl Player {
         self.line.number_at(self.slot).unwrap_or(0)
     }
 
+    pub fn options(&self) -> Options {
+        self.options
+    }
+
     pub fn fps(&self) -> f32 {
-        self.fps
+        self.options.fps
+    }
+
+    fn route(&self) -> Route {
+        Route { end: self.options.end, back: self.back }
+    }
+
+    /// A film that goes there and back and stands at the end it was going to is on its way back already. Told only by the next step, the
+    /// turn would not be counted as one, and the reader would take the film for a whole length earlier than it is.
+    fn turn_at_the_end(&mut self) {
+        self.back = self.route().after(self.slot, 0, self.line.len()).map_or(self.back, |p| p.back);
+    }
+
+    /// What the reader is told while the film plays.
+    fn mode(&self, rolling: bool) -> Mode {
+        Mode::Play { fps: self.options.fps, rolling, route: self.route(), every_frame: self.options.every_frame }
     }
 
     pub fn in_memory(&self) -> Vec<(usize, usize)> {
@@ -289,8 +344,8 @@ impl Player {
         cx.notify();
     }
 
-    pub fn entry(&self) -> Option<&Entity<InputState>> {
-        self.entry.as_ref().map(|e| &e.input)
+    pub fn field(&self) -> Option<(Field, Entity<InputState>)> {
+        self.entry.as_ref().map(|e| (e.field, e.input.clone()))
     }
 
     pub fn faulty(&self) -> Vec<(usize, Fault)> {
@@ -305,7 +360,7 @@ impl Player {
         // (holes and faulty frames are not the computer's fault; one frame of tolerance for where the second is cut)
         let slots = self.line.len().max(1);
         let good = self.line.files.len().saturating_sub(self.reader.faulty().len());
-        let expected = self.fps * good as f32 / slots as f32;
+        let expected = self.options.fps * good as f32 / slots as f32;
         self.rate.per_second(now).filter(|n| (*n as f32) < expected * 0.93 - 1.)
     }
 
@@ -315,7 +370,18 @@ impl Player {
         if self.playing() { self.pause(cx) } else { self.play(cx) }
     }
 
+    /// Plays on; a film that goes there and back keeps its direction, any other goes forwards.
     pub fn play(&mut self, cx: &mut Context<Self>) {
+        self.play_towards(self.back && self.options.end == SequenceEnd::BackAndForth, cx);
+    }
+
+    pub fn play_towards(&mut self, back: bool, cx: &mut Context<Self>) {
+        self.back = back;
+        // a film that has played to its end begins again
+        let (first, last) = (0, self.line.len().saturating_sub(1));
+        if self.options.end == SequenceEnd::Once && self.slot == if back { first } else { last } {
+            self.slot = if back { last } else { first };
+        }
         self.settle = None;
         self.asked = None;
         if self.halt.take().is_some() {
@@ -326,7 +392,7 @@ impl Player {
 
     pub fn play_from_start(&mut self, cx: &mut Context<Self>) {
         self.slot = 0;
-        self.play(cx);
+        self.play_towards(false, cx);
     }
 
     /// Makes the first frames ready before play is pressed, when the user stays here for a moment.
@@ -353,9 +419,10 @@ impl Player {
         let now = Instant::now();
         self.go_on = false;
         self.phase = Phase::Starting { since: now };
-        self.reader.place(Mode::Play { fps: self.fps, rolling: false }, self.slot, self.lap);
+        self.turn_at_the_end();
+        self.reader.place(self.mode(false), self.slot, self.lap);
         // (the ticker runs while starting too: it is what ends the wait when no more frames come)
-        self.ticker = Some(Ticker::new(Clock { start: now, from: 0, fps: 60. }, cx));
+        self.ticker = Some(Ticker::new(Clock { start: now, fps: 60. }, cx));
         self.frames_came(cx);
         cx.notify();
     }
@@ -423,6 +490,18 @@ impl Player {
         cx.notify();
     }
 
+    pub(super) fn close_speeds(&mut self, cx: &mut Context<Self>) {
+        self.speeds_open = false;
+        self.speeds_closed = Some(Instant::now());
+        cx.notify();
+    }
+
+    pub(super) fn toggle_speeds(&mut self, cx: &mut Context<Self>) {
+        self.speeds_open = !self.speeds_open && self.speeds_closed.is_none_or(|t| t.elapsed() > Duration::from_millis(400));
+        self.speeds_closed = None;
+        cx.notify();
+    }
+
     pub(super) fn set_hover(&mut self, slot: Option<usize>, cx: &mut Context<Self>) {
         if self.hover != slot {
             self.hover = slot;
@@ -450,11 +529,16 @@ impl Player {
         }
     }
 
-    pub fn set_fps(&mut self, fps: f32, cx: &mut Context<Self>) {
-        self.fps = fps;
+    pub fn choose(&mut self, options: Options, cx: &mut Context<Self>) {
+        // (a new speed leaves the film its direction)
+        if options.end != self.options.end && options.end != SequenceEnd::BackAndForth {
+            self.back = false;
+        }
+        self.options = options;
         if matches!(self.phase, Phase::Rolling(_)) {
             self.roll(Instant::now(), cx);
         }
+        cx.emit(PlayerEvent::Options(options));
         cx.notify();
     }
 
@@ -479,23 +563,26 @@ impl Player {
         }
     }
 
-    /// Opens the field for a frame number; the film stops for it.
-    pub fn open_entry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Opens the field for a frame number, for which the film stops, or for a speed.
+    pub fn open_entry(&mut self, field: Field, window: &mut Window, cx: &mut Context<Self>) {
         if self.entry.is_some() {
             return;
         }
-        if self.playing() {
+        if field == Field::Frame && self.playing() {
             self.pause(cx);
         }
         let before = window.focused(cx);
-        let number = self.number().to_string();
+        let number = match field {
+            Field::Frame => self.number().to_string(),
+            Field::Speed => super::bar::speed_text(self.options.fps),
+        };
         let input = cx.new(|cx| InputState::new(window, cx));
         input.update(cx, |i, cx| {
             i.set_value(number, window, cx);
             i.select_all(window, cx);
             i.focus(window, cx);
         });
-        self.entry = Some(Entry { input, before });
+        self.entry = Some(Entry { field, input, before });
         cx.notify();
     }
 
@@ -505,11 +592,21 @@ impl Player {
         if let Some(before) = entry.before {
             window.focus(&before, cx);
         }
-        let typed = entry.input.read(cx).value().trim().parse::<i64>();
-        if let Ok(number) = typed
-            && go
-        {
-            self.go_to(number, cx);
+        // (a comma is what many keyboards have for 23,976)
+        let typed = entry.input.read(cx).value().trim().replace(',', ".");
+        match entry.field {
+            _ if !go => {}
+            Field::Frame => {
+                if let Ok(number) = typed.parse() {
+                    self.go_to(number, cx);
+                }
+            }
+            Field::Speed => {
+                if let Some(fps) = typed.parse().ok().filter(|f| SPEED_LIMITS.contains(f)) {
+                    self.speeds_open = false;
+                    self.choose(Options { fps, ..self.options }, cx);
+                }
+            }
         }
         cx.notify();
     }
@@ -524,9 +621,11 @@ impl Player {
             "right" => self.step(if shift { STRIDE } else { 1 }, cx),
             _ if shift => return false,
             "k" | "p" => self.toggle(cx),
+            "j" => self.play_towards(true, cx),
+            "l" => self.play_towards(false, cx),
             "n" => self.next_problem(cx),
             // (R, G, B, A, Z and D belong to the channels of an EXR)
-            "f" => self.open_entry(window, cx),
+            "f" => self.open_entry(Field::Frame, window, cx),
             "home" => self.jump(0, cx),
             "end" => self.jump(self.line.len().saturating_sub(1), cx),
             // The film does not stop where the finger meant: the first press stops it, and the second deletes the frame that is seen.
@@ -568,7 +667,7 @@ impl Player {
 
     /// Whether pictures of this size would not make the film stumble. While it stands there is nothing to stumble.
     pub fn could_play_in(&self, size: (f32, f32)) -> bool {
-        self.reader.could_play_in(size, self.fps)
+        self.reader.could_play_in(size, self.options.fps)
     }
 
     // ---- what happens by itself ----
@@ -587,29 +686,57 @@ impl Player {
         match &self.phase {
             Phase::Stopped => {}
             Phase::Starting { .. } => self.frames_came(cx),
-            Phase::Rolling(clock) => {
-                let clock = *clock;
+            Phase::Rolling(run) => {
+                let mut run = *run;
                 let n = self.line.len();
-                let (slot, laps) = clock.due(now, n);
-                if slot == self.slot && laps == 0 {
+                let mut steps = run.clock.steps(now);
+                if steps <= run.steps {
                     return;
                 }
-                // (the clock counts from its start; `lap` is moved along with it)
-                let lap = self.lap + laps;
-                self.reader.place(Mode::Play { fps: self.fps, rolling: true }, slot, lap);
-                let was = self.slot;
-                self.slot = slot;
-                if laps > 0 {
-                    self.lap = lap;
-                    self.phase = Phase::Rolling(Clock { start: self.start_of(&clock, laps, n), from: 0, ..clock });
+                let route = Route { back: run.back, ..self.route() };
+                if self.options.every_frame {
+                    // (nor is one left out because the screen draws less often than they are due)
+                    if self.shown.as_ref().map(|(number, _)| *number) != self.drawn_number {
+                        return;
+                    }
+                    let next = route.after(run.from, run.steps + 1, n);
+                    if next.is_some_and(|p| matches!(self.reader.at(p.slot), Found::Waiting)) {
+                        // (it is shown as soon as it comes, see `frames_came`)
+                        return;
+                    }
+                    steps = run.steps + 1;
+                    let was_due = run.clock.after(steps).start;
+                    let late = now.saturating_duration_since(was_due);
+                    if late.as_secs_f32() * self.options.fps > 0.3 {
+                        // the film's time stood still: the frame after this one is due a whole frame's time from now
+                        run.clock.start += late;
+                        self.set_ticker(run.clock);
+                    }
                 }
-                self.show_due(was, now, cx);
+                let Some(place) = route.after(run.from, steps, n) else {
+                    self.stop();
+                    self.look_at(if run.back { 0 } else { n.saturating_sub(1) }, cx);
+                    self.settle_soon(cx);
+                    return;
+                };
+                // the frames that became due since the last tick, the newest first
+                let due: Vec<usize> = (run.steps + 1..=steps).rev().take(n).filter_map(|s| route.after(run.from, s, n)).map(|p| p.slot).collect();
+                (self.slot, self.back) = (place.slot, place.back);
+                self.lap += place.laps;
+                run.steps = steps;
+                if place.laps > 0 {
+                    // every lap counts from its own beginning
+                    run = Run { clock: run.clock.after(steps), from: place.slot, back: place.back, steps: 0 };
+                }
+                self.phase = Phase::Rolling(run);
+                self.reader.place(self.mode(true), self.slot, self.lap);
+                self.show_due(&due, now, cx);
                 if now.saturating_duration_since(self.logged) >= Duration::from_secs(1) {
                     self.logged = now;
                     if let Some(n) = self.rate.per_second(now) {
                         let (usual, longest) = self.rate.gaps().unwrap_or_default();
                         let (reads, ready) = (self.reader.reads(), self.reader.memory().0 >> 20);
-                        log::debug!("{n} of {} frames a second, gaps {usual:.1} ms, longest {longest:.1} ms, {reads} files read, {ready} MB ready, frame {}", self.fps, self.number());
+                        log::debug!("{n} of {} frames a second, gaps {usual:.1} ms, longest {longest:.1} ms, {reads} files read, {ready} MB ready, frame {}", self.options.fps, self.number());
                     }
                 }
                 if self.reader.nothing_reads() {
@@ -620,18 +747,15 @@ impl Player {
         }
     }
 
-    /// The moment the present lap began, counted from the clock's own start, so that no rounding adds up from lap to lap.
-    fn start_of(&self, clock: &Clock, laps: u64, n: usize) -> Instant {
-        let slots = laps * n as u64 - clock.from as u64;
-        clock.start + Duration::from_secs_f64(slots as f64 / f64::from(clock.fps))
+    fn set_ticker(&self, clock: Clock) {
+        if let Some(ticker) = &self.ticker {
+            *ticker.clock.lock() = clock;
+        }
     }
 
     /// Puts the due frame on the screen, or the newest one that is ready when that one is not. A faulty one leaves the picture as it is.
-    fn show_due(&mut self, was: usize, now: Instant, cx: &mut Context<Self>) {
-        let n = self.line.len();
-        let passed = (self.slot + n - was) % n;
-        for back in 0..passed.max(1) {
-            let slot = (self.slot + n - back) % n;
+    fn show_due(&mut self, due: &[usize], now: Instant, cx: &mut Context<Self>) {
+        for &slot in due {
             match self.reader.at(slot) {
                 Found::Ready(shot) => {
                     self.show(slot, shot, cx);
@@ -702,7 +826,7 @@ impl Player {
                     self.stop_because(Halt::NothingReads, cx);
                     return;
                 }
-                let enough = self.reader.head_start(self.fps).min(self.line.len()).min(self.reader.room());
+                let enough = self.reader.head_start(self.options.fps).min(self.line.len()).min(self.reader.room());
                 let settled = self.reader.settled(self.slot, enough);
                 if settled >= enough || (settled > 0 && now.duration_since(since) > LONGEST_START) {
                     log::debug!("starts at frame {} after {} ms, {settled} ready", self.number(), now.duration_since(since).as_millis());
@@ -711,15 +835,18 @@ impl Player {
                     self.roll(now, cx);
                 }
             }
+            // (a film that waits for its next frame goes on with it)
+            Phase::Rolling(_) if self.options.every_frame => self.tick(Instant::now(), cx),
             Phase::Rolling(_) => {}
         }
     }
 
     /// The clock runs from here on.
     fn roll(&mut self, now: Instant, cx: &mut Context<Self>) {
-        let clock = Clock { start: now, from: self.slot, fps: self.fps };
-        self.phase = Phase::Rolling(clock);
-        self.reader.place(Mode::Play { fps: self.fps, rolling: true }, self.slot, self.lap);
+        self.turn_at_the_end();
+        let clock = Clock { start: now, fps: self.options.fps };
+        self.phase = Phase::Rolling(Run { clock, from: self.slot, back: self.back, steps: 0 });
+        self.reader.place(self.mode(true), self.slot, self.lap);
         self.ticker = Some(Ticker::new(clock, cx));
         cx.notify();
     }
@@ -758,12 +885,13 @@ impl Player {
             }
             None => {}
         }
-        if let Phase::Rolling(clock) = self.phase {
+        if let Phase::Rolling(Run { clock, .. }) = self.phase {
             // the film may be longer or shorter now: the clock counts on from this frame, in step with the ticks
             let now = Instant::now();
             let next = clock.next(now);
             let start = next.checked_sub(Duration::from_secs_f64(1. / f64::from(clock.fps))).unwrap_or(now);
-            self.phase = Phase::Rolling(Clock { start, from: self.slot, ..clock });
+            self.turn_at_the_end();
+            self.phase = Phase::Rolling(Run { clock: Clock { start, ..clock }, from: self.slot, back: self.back, steps: 0 });
         } else {
             self.show_here(cx);
         }

@@ -718,6 +718,8 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("preview_autoplay_video", Some(PreviewPane), Child),
     p("preview_autoplay_sequences", Some(PreviewPane), Child),
     p("preview_sequence_fps", Some(PreviewPane), State),
+    p("preview_sequence_end", Some(PreviewPane), State),
+    p("preview_sequence_every_frame", Some(PreviewPane), State),
     p("preview_autoplay_audio", Some(PreviewPane), Child),
     p("preview_narrow_mode", Some(PreviewPane), Child),
     p("preview_compare", Some(PreviewPane), Child),

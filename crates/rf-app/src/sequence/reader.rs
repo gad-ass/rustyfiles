@@ -15,6 +15,7 @@ use gpui::RenderImage;
 use parking_lot::{Condvar, Mutex};
 use rf_win::look::frame::{self, Fault};
 
+use super::route::Route;
 use super::timeline::{self, Slot, Stamp, Timeline};
 
 /// Memory for the narrow preview pane, whose pictures are small: the ones waiting to be shown and the files being read, together.
@@ -90,8 +91,8 @@ pub enum Mode {
     /// Stopped after playing or stepping: the frames around are kept.
     Near,
     /// `rolling` once the clock runs. Before that the frames at the playhead matter most; after it a frame that cannot be ready
-    /// when its time comes is not started at all.
-    Play { fps: f32, rolling: bool },
+    /// when its time comes is not started at all, except where the film waits for every frame (`every_frame`).
+    Play { fps: f32, rolling: bool, route: Route, every_frame: bool },
 }
 
 /// What the player is told about; what exactly happened it asks for.
@@ -265,7 +266,7 @@ impl State {
     fn distance(&self, slot: usize) -> usize {
         let n = self.line.len().max(1);
         match self.mode {
-            Mode::Play { .. } => (slot + n - self.head % n) % n,
+            Mode::Play { route, .. } => route.distance(self.head, slot, n),
             _ => slot.abs_diff(self.head),
         }
     }
@@ -296,7 +297,8 @@ impl State {
 
     /// A slot's place in the whole time the film has run, all laps in a row: the one the playhead will reach next.
     fn position(&self, slot: usize) -> f64 {
-        (self.lap * self.line.len() as u64 + (self.head + self.distance(slot)) as u64) as f64
+        let route = if let Mode::Play { route, .. } = self.mode { route } else { Route::default() };
+        (route.passed(self.head, self.lap, self.line.len()) + self.distance(slot) as u64) as f64
     }
 
     /// How many frames are in work at the same time: a thread each, as far as there is memory for them.
@@ -321,7 +323,7 @@ impl State {
 
     /// The reading of a slot begins: where the one after it should be.
     fn read_from(&mut self, slot: usize) {
-        let Mode::Play { fps, .. } = self.mode else { return };
+        let Mode::Play { fps, every_frame: false, .. } = self.mode else { return };
         let place = self.position(slot);
         if place >= self.read_on {
             // (the part of a frame is kept: with a stride of 2.5 it is every second one and every third in turn)
@@ -330,39 +332,40 @@ impl State {
         }
     }
 
-    /// The next frame to read, and what has to be let go to make room for it.
-    fn next(&self) -> Option<(usize, Vec<i64>)> {
+    /// The next frame to read, the lap it is for, and what has to be let go to make room for it.
+    fn next(&self) -> Option<(usize, u64, Vec<i64>)> {
         let n = self.line.len();
         // (the frame is chosen when the disk is free for it, not before: until then another one may matter more)
         if n == 0 || self.gone || self.busy.len() >= self.at_once || self.from_disk >= self.from_disk_at_once {
             return None;
         }
-        let playing = matches!(self.mode, Mode::Play { .. });
-        let wanted = |&slot: &usize| {
+        let (head, lap) = (self.head, self.lap);
+        let wanted = |&(slot, lap): &(usize, u64)| {
             let Slot::Frame(i) = self.line.slots[slot] else { return false };
             let number = self.line.files[i].number;
-            let lap = if playing && slot < self.head { self.lap + 1 } else { self.lap };
             let sharp = self.ready.get(&number).is_some_and(|s| s.shape.max_side >= self.shape.max_side);
             !sharp && !self.busy.contains_key(&number) && self.faults.get(&number).is_none_or(|(_, tried)| *tried < lap)
         };
-        let (slot, reach) = match self.mode {
+        let ((slot, lap), reach) = match self.mode {
             Mode::Still => return None,
             Mode::Ahead if !self.unasked => return None,
-            Mode::Ahead => ((0..AHEAD.min(n)).map(|d| (self.head + d) % n).find(wanted)?, AHEAD),
+            Mode::Ahead => ((0..AHEAD.min(n)).map(|d| ((head + d) % n, lap)).find(wanted)?, AHEAD),
             Mode::Near => {
-                let around = (0..=AHEAD).flat_map(|d| [self.head.checked_add(d), (d > 0 && d <= NEAR).then(|| self.head.checked_sub(d)).flatten()]);
-                (around.flatten().filter(|s| *s < n).find(wanted)?, n)
+                let around = (0..=AHEAD).flat_map(|d| [head.checked_add(d), (d > 0 && d <= NEAR).then(|| head.checked_sub(d)).flatten()]);
+                (around.flatten().filter(|s| *s < n).map(|s| (s, lap)).find(wanted)?, n)
             }
-            Mode::Play { fps, rolling } => {
+            Mode::Play { fps, rolling, route, every_frame } => {
                 // A frame takes `pace` to read. One that is due sooner would come too late: the thread is better used further on.
-                let lead = if rolling { self.lasting(fps) } else { 0 };
-                let from = lead.min(n - 1);
+                let lead = if rolling && !every_frame { self.lasting(fps) } else { 0 };
+                let round = route.round(n);
+                let from = lead.min(round - 1);
                 let reach = from + (self.at_once * 2).max((REACH * f64::from(fps)).ceil() as usize);
-                let ahead = |d: usize| (self.head + d) % n;
-                let on = if self.stride(fps) > 1. { (self.read_on - self.position(self.head)).ceil().max(0.) as usize } else { 0 };
+                let due = |d: usize| route.after(head, d as u64, n).map(|p| (p.slot, lap + p.laps));
+                // (a film that waits for its next frame needs that one and not one further on)
+                let on = if self.stride(fps) > 1. && !every_frame { (self.read_on - self.position(head)).ceil().max(0.) as usize } else { 0 };
                 // (when the evenly spaced ones are ready for long enough ahead, there is time for the nearest one between them)
-                let even = (on.max(from)..n.min(reach + 1)).map(ahead).find(wanted);
-                (even.or_else(|| (from..n).map(ahead).find(wanted))?, reach)
+                let even = (on.max(from)..round.min(reach + 1)).map_while(due).find(wanted);
+                (even.or_else(|| (from..round).map_while(due).find(wanted))?, reach)
             }
         };
         // room: what is ready, what is being made, and this one (a single one is always let through, however large its file)
@@ -372,7 +375,7 @@ impl State {
         let work = if self.busy.is_empty() { self.shot_bytes } else { one.saturating_mul(self.busy.len() + 1) };
         let mut over = self.ready_bytes.saturating_add(work).saturating_sub(self.budget);
         if over == 0 {
-            return Some((slot, vec![]));
+            return Some((slot, lap, vec![]));
         }
         // (a film that fits as a whole loses nothing for the sake of the work: what was let go would be read again every lap)
         if self.distance(slot) > reach || self.line.files.len() * self.shot_bytes <= self.budget {
@@ -386,7 +389,7 @@ impl State {
             over = over.saturating_sub(self.ready[&number].bytes);
             go.push(number);
         }
-        Some((slot, go))
+        Some((slot, lap, go))
     }
 
     #[must_use]
@@ -617,13 +620,14 @@ impl Reader {
         s.ready.is_empty() && s.line.files.iter().all(|f| s.faults.contains_key(&f.number))
     }
 
-    /// Which of the slots from `slot` on are settled (ready, faulty, or without a file), counted up to `most`.
+    /// How many of the next slots from `slot` on, in playing order, are settled (ready, faulty, or without a file), up to `most`.
     pub fn settled(&self, slot: usize, most: usize) -> usize {
         let s = self.shared.state.lock();
         let n = s.line.len();
         let most = most.min(n);
+        let route = if let Mode::Play { route, .. } = s.mode { route } else { Route::default() };
         (0..most)
-            .take_while(|d| match s.line.slots[(slot + d) % n] {
+            .take_while(|d| match route.after(slot, *d as u64, n).map_or(Slot::Hole(0), |p| s.line.slots[p.slot]) {
                 Slot::Hole(_) => true,
                 Slot::Frame(i) => {
                     let number = s.line.files[i].number;
@@ -680,7 +684,7 @@ impl Shared {
             if s.stop {
                 return;
             }
-            let Some((slot, drop_first)) = s.next() else {
+            let Some((slot, lap, drop_first)) = s.next() else {
                 self.turn.wait(&mut s);
                 continue;
             };
@@ -688,7 +692,7 @@ impl Shared {
             let old: Old = drop_first.into_iter().filter_map(|number| s.let_go(number)).collect();
             let unasked = s.mode == Mode::Ahead;
             s.tokens += 1;
-            let (token, cancel, shape, lap) = (s.tokens, Arc::new(AtomicBool::new(false)), s.shape, s.lap + u64::from(slot < s.head));
+            let (token, cancel, shape) = (s.tokens, Arc::new(AtomicBool::new(false)), s.shape);
             let distance_at_start = s.distance(slot);
             s.read_from(slot);
             s.busy.insert(file.number, Busy { token, cancel: cancel.clone(), distance_at_start, stage: Stage::Reading });
@@ -898,14 +902,14 @@ mod tests {
     use super::*;
 
     /// Twelve frames of 20 MB in 64 MB of memory, all begun at once, and the playhead on frame 7: which of them may be made now.
-    fn admitted(stage: Stage, in_flight: u64) -> Vec<i64> {
+    fn admitted(back: bool, stage: Stage, in_flight: u64) -> Vec<i64> {
         let files: Vec<(String, Stamp)> = (1..=12).map(|n| (format!("a.{n:04}.png"), Stamp { len: 1, modified: None })).collect();
         let line = Timeline::find(Path::new("d"), "a.0001.png", &files).unwrap();
         let shape = Shape { max_side: 64, turned: 0, inverted: false };
         let folder = Folder { dir: "d".into(), ext: "png".into() };
         let (reader, _events) = Reader::new(line, "a.0001.png".into(), Box::new(folder), shape, 64 << 20);
         let mut s = reader.shared.state.lock();
-        s.mode = Mode::Play { fps: 24., rolling: false };
+        s.mode = Mode::Play { fps: 24., rolling: false, route: Route { back, ..Route::default() }, every_frame: false };
         (s.head, s.budget, s.in_flight, s.takes) = (6, 64 << 20, in_flight, 20 << 20);
         for n in 1..=12 {
             s.busy.insert(n, Busy { token: 0, cancel: Arc::default(), distance_at_start: 0, stage });
@@ -919,12 +923,13 @@ mod tests {
     fn the_frames_due_first_have_the_first_claim_to_the_memory() {
         // whether their files are there or still on the way
         for stage in [Stage::Reading, Stage::Waiting] {
-            assert_eq!(admitted(stage, 20 << 20), [7, 8], "room for two beside the one in work");
-            assert_eq!(admitted(stage, 40 << 20), [7]);
-            assert!(admitted(stage, 60 << 20).is_empty());
+            assert_eq!(admitted(false, stage, 20 << 20), [7, 8], "room for two beside the one in work");
+            assert_eq!(admitted(false, stage, 40 << 20), [7]);
+            assert!(admitted(false, stage, 60 << 20).is_empty());
+            assert_eq!(admitted(true, stage, 20 << 20), [7, 6], "backwards the way goes to the smaller numbers");
         }
         // nothing is being made: the nearest of those that wait goes, whatever its size; when none waits, whichever comes first
-        assert_eq!(admitted(Stage::Waiting, 0), [7, 8, 9], "all of them fit");
-        assert_eq!(admitted(Stage::Reading, 0).len(), 12);
+        assert_eq!(admitted(false, Stage::Waiting, 0), [7, 8, 9], "all of them fit");
+        assert_eq!(admitted(false, Stage::Reading, 0).len(), 12);
     }
 }

@@ -92,9 +92,9 @@ pub(crate) const LOOK_FIELDS_ON: &[(Sub, &[&str])] = &[
 ];
 
 /// DirectLook's bookkeeping, which no reset touches: `look_topmost_settled`, the one-time turn of "Always on top" off was made
-/// (`LookSettings::load`); a reset would make it again. And `look_volume` and `look_sequence_fps`, the volume and the speed its players were left at. (Named for the coverage test, which holds the lists against the struct.)
+/// (`LookSettings::load`); a reset would make it again. And `look_volume` and three of the `look_sequence_` ones: how its players were left. (Named for the coverage test, which holds the lists against the struct.)
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) const LOOK_KEEP: &[&str] = &["look_sequence_fps", "look_topmost_settled", "look_volume"];
+pub(crate) const LOOK_KEEP: &[&str] = &["look_sequence_end", "look_sequence_every_frame", "look_sequence_fps", "look_topmost_settled", "look_volume"];
 
 /// The DirectLook fields a reset of `sub` puts back (none for a page that is not DirectLook's).
 pub fn look_fields_on(sub: Sub) -> Vec<&'static str> {

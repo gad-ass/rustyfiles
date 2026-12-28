@@ -9,7 +9,7 @@ use gpui::*;
 use rf_core::Entry;
 
 use super::Preview;
-use crate::sequence::player::{Player, PlayerEvent};
+use crate::sequence::player::{Options, Player, PlayerEvent};
 use crate::sequence::{bar, reader};
 
 /// Arrow keys held in the list pass by many files: the folder is looked through only when the selection rests.
@@ -52,13 +52,16 @@ impl Preview {
                 let Some(film) = pv.film.as_mut().filter(|f| f.path == file) else { return };
                 let Some(name) = file.file_name().and_then(|n| n.to_str()) else { return };
                 let settings = cx.global::<crate::settings::Settings>();
-                let (fps, play) = (settings.preview_sequence_fps, settings.preview_autoplay_sequences);
-                let player = cx.new(|cx| Player::new(line, name, shape(film.side), reader::PANE_BUDGET, fps, cx));
+                let options = Options { fps: settings.preview_sequence_fps, end: settings.preview_sequence_end, every_frame: settings.preview_sequence_every_frame };
+                let play = settings.preview_autoplay_sequences;
+                let player = cx.new(|cx| Player::new(line, name, shape(film.side), reader::PANE_BUDGET, options, cx));
                 cx.observe(&player, |_, _, cx| cx.notify()).detach();
                 cx.subscribe(&player, |_, _, event, cx| {
-                    if let PlayerEvent::Speed(fps) = event {
-                        let fps = *fps;
-                        crate::settings::update(cx, move |s| s.preview_sequence_fps = fps);
+                    if let PlayerEvent::Options(o) = event {
+                        let o = *o;
+                        crate::settings::update(cx, move |s| {
+                            (s.preview_sequence_fps, s.preview_sequence_end, s.preview_sequence_every_frame) = (o.fps, o.end, o.every_frame);
+                        });
                     }
                 })
                 .detach();

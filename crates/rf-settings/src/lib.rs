@@ -624,6 +624,16 @@ pub enum LookImageTheme {
     Light,
 }
 
+/// What an image sequence does at its end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SequenceEnd {
+    #[default]
+    Loop,
+    BackAndForth,
+    Once,
+}
+
 /// What opening one frame of an image sequence in DirectLook does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -1221,6 +1231,10 @@ pub fn is_true(b: &bool) -> bool {
     *b
 }
 
+pub fn is_default_sequence_end(end: &SequenceEnd) -> bool {
+    *end == SequenceEnd::Loop
+}
+
 pub fn is_default_sequence_fps(fps: &f32) -> bool {
     *fps == 24.
 }
@@ -1445,6 +1459,11 @@ pub struct Settings {
     /// The speed last chosen in the pane for sequences, in frames per second.
     #[serde(skip_serializing_if = "is_default_sequence_fps")]
     pub preview_sequence_fps: f32,
+    /// What it does at its end, and whether it shows every frame even where that makes it slower, as last chosen in the pane.
+    #[serde(skip_serializing_if = "is_default_sequence_end")]
+    pub preview_sequence_end: SequenceEnd,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub preview_sequence_every_frame: bool,
     /// Audio files selected in the preview pane start playing automatically (issue 6383). Off.
     pub preview_autoplay_audio: bool,
     pub preview_narrow_mode: NarrowPreviewMode,
@@ -3286,6 +3305,8 @@ impl Default for Settings {
             preview_autoplay_video: false,
             preview_autoplay_sequences: false,
             preview_sequence_fps: 24.,
+            preview_sequence_end: SequenceEnd::Loop,
+            preview_sequence_every_frame: false,
             preview_autoplay_audio: false,
             preview_narrow_mode: NarrowPreviewMode::Hide,
             renderer: RendererPref::Auto,

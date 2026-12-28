@@ -1,4 +1,4 @@
-//! Which frame is due at a moment. The film's time is the wall clock's: a frame that comes late is left out, and the next one is shown
+//! When the next frame is due. The film's time is the wall clock's: a frame that comes late is left out, and the next one is shown
 //! when it should be, so the tempo never changes.
 
 use std::collections::VecDeque;
@@ -7,19 +7,19 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Copy, Debug)]
 pub struct Clock {
     pub start: Instant,
-    /// The slot at `start`.
-    pub from: usize,
     pub fps: f32,
 }
 
 impl Clock {
-    /// The slot due at `now` in a loop of `n`, and how many times the end has been passed.
-    pub fn due(&self, now: Instant, n: usize) -> (usize, u64) {
-        let n = n.max(1) as u64;
+    /// How many frames have become due since `start`.
+    pub fn steps(&self, now: Instant) -> u64 {
         // (a hair is added: a tick that comes exactly on a frame's time is that frame, not the one before)
-        let passed = (now.saturating_duration_since(self.start).as_secs_f64() * f64::from(self.fps) + 1e-4) as u64;
-        let at = self.from as u64 + passed;
-        ((at % n) as usize, at / n)
+        (now.saturating_duration_since(self.start).as_secs_f64() * f64::from(self.fps) + 1e-4) as u64
+    }
+
+    /// The same clock with its start moved on by some frames.
+    pub fn after(&self, steps: u64) -> Clock {
+        Clock { start: self.start + Duration::from_secs_f64(steps as f64 / f64::from(self.fps)), ..*self }
     }
 
     /// When the next slot after `now` is due.
@@ -73,25 +73,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_frame_due_follows_the_wall_clock_and_loops() {
+    fn the_frames_due_follow_the_wall_clock() {
         let start = Instant::now();
-        let c = Clock { start, from: 5, fps: 24. };
-        let at = |ms: u64| c.due(start + Duration::from_millis(ms), 10);
-        assert_eq!([at(0), at(41), at(42), at(200), at(1000)], [(5, 0), (5, 0), (6, 0), (9, 0), (9, 2)]);
-        // an hour later it has not drifted: 86400 frames
-        assert_eq!(at(3_600_000), (5, 8640));
-        assert_eq!(Clock { fps: 23.976, ..c }.due(start + Duration::from_secs(3600), 100_000).0, 5 + 86_313);
+        let c = Clock { start, fps: 24. };
+        let at = |ms: u64| c.steps(start + Duration::from_millis(ms));
+        assert_eq!([at(0), at(41), at(42), at(200), at(1000)], [0, 0, 1, 4, 24]);
+        // an hour later it has not drifted, not even when its start was moved on every lap
+        assert_eq!(at(3_600_000), 86_400);
+        assert_eq!(Clock { fps: 23.976, ..c }.steps(start + Duration::from_secs(3600)), 86_313);
+        let moved = (0..720).fold(c, |c, _| c.after(120));
+        assert_eq!(moved.steps(start + Duration::from_secs(3601)), 24);
     }
 
     #[test]
     fn every_tick_lands_on_the_next_frame() {
         let start = Instant::now();
         for fps in [12., 23.976, 24., 25., 29.97, 30., 60.] {
-            let c = Clock { start, from: 0, fps };
+            let c = Clock { start, fps };
             let mut now = start;
             for i in 1..500 {
                 now = c.next(now);
-                assert_eq!(c.due(now, usize::MAX).0, i, "{fps}");
+                assert_eq!(c.steps(now), i, "{fps}");
             }
         }
     }
