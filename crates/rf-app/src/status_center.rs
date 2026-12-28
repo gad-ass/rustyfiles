@@ -1485,9 +1485,17 @@ fn transfer_now(
             noted_recent.store(!pairs.is_empty(), Ordering::Relaxed);
         }
         *landed.lock().unwrap() = tops;
-        if record && !pairs.is_empty() {
-            *marker.lock().unwrap() = pairs.first().map(|(_, made)| made.clone());
-            crate::undo::push(crate::undo::UndoOp::Transferred { kind, pairs });
+        if record {
+            let (copied, went): (Vec<_>, Vec<_>) = {
+                let copies = t.copies.lock().unwrap();
+                pairs.into_iter().partition(|(_, to)| copies.contains(to))
+            };
+            for op in crate::undo::of_transfer(kind, went, copied) {
+                if let crate::undo::UndoOp::Transferred { pairs, .. } = &op {
+                    *marker.lock().unwrap() = pairs.first().map(|(_, made)| made.clone());
+                }
+                crate::undo::push(op);
+            }
         }
         r
     }, Some(on_done), paste_window);

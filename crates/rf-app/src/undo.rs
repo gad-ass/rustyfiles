@@ -288,6 +288,24 @@ mod tests {
         assert!(h.begin(Replay::Undo).is_none());
     }
 
+    /// A move to another drive that was cancelled has left copies beside their originals: Undo takes the copies away. Taken for moved
+    /// items they went back onto the originals, with a question about each.
+    #[test]
+    fn a_cancelled_move_is_undone_as_the_copy_it_was() {
+        let pair = |n: &str| (PathBuf::from(format!("C:/{n}")), PathBuf::from(format!("D:/{n}")));
+        let kinds = |ops: Vec<UndoOp>| -> Vec<(bool, usize)> {
+            let one = |op: UndoOp| match op {
+                UndoOp::Transferred { kind, pairs } => (kind == Transfer::Copy, pairs.len()),
+                _ => unreachable!(),
+            };
+            ops.into_iter().map(one).collect()
+        };
+        assert_eq!(kinds(super::of_transfer(Transfer::Move, vec![], vec![pair("a"), pair("b")])), [(true, 2)]);
+        assert_eq!(kinds(super::of_transfer(Transfer::Move, vec![pair("a")], vec![pair("b")])), [(false, 1), (true, 1)]);
+        assert_eq!(kinds(super::of_transfer(Transfer::Move, vec![pair("a")], vec![])), [(false, 1)]);
+        assert!(super::of_transfer(Transfer::Copy, vec![], vec![]).is_empty());
+    }
+
     #[test]
     fn a_moved_item_goes_back_under_its_own_name() {
         let p = |s: &str| PathBuf::from(s);
@@ -380,6 +398,13 @@ fn rename_batch(title: &str, dir: PathBuf, pairs: Vec<(String, String)>, cx: &mu
         }
         (paths, r)
     });
+}
+
+/// What to record of a transfer: what `went`, and what a move that ended early has only `copied`. Undo removes those copies; the
+/// originals never left.
+pub(crate) fn of_transfer(kind: Transfer, went: Vec<(PathBuf, PathBuf)>, copied: Vec<(PathBuf, PathBuf)>) -> Vec<UndoOp> {
+    let op = |(kind, pairs): (Transfer, Vec<_>)| (!pairs.is_empty()).then_some(UndoOp::Transferred { kind, pairs });
+    [(kind, went), (Transfer::Copy, copied)].into_iter().filter_map(op).collect()
 }
 
 /// The pairs whose item is at its new place on the disk and no longer at its old one: what an Undo or a Redo that skips some of its
