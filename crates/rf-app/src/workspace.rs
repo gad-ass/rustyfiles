@@ -5325,7 +5325,7 @@ impl Workspace {
     /// Begins the tour of QuickSearch (`quick_tour`) in the window used last.
     pub(crate) fn start_tour(cx: &mut App) {
         if let Some((window, ws)) = cx.try_global::<LastActiveWorkspace>().and_then(|g| g.0.clone()) {
-            crate::quick_tour::start(ws, window, cx);
+            crate::tour::start::<crate::quick_tour::Progress>(ws, window, cx);
         }
     }
 
