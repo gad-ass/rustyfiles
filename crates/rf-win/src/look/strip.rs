@@ -246,6 +246,33 @@ mod tests {
         }
     }
 
+    /// The numbers at the beginning of a strip say how long everything in it is. In a damaged file they can come to terabytes, and memory
+    /// that cannot be had ends the program.
+    #[test]
+    fn a_strip_that_asks_for_terabytes_gets_no_more_than_its_size() {
+        for compression in OURS {
+            let file = packed(&file((61, 33), compression));
+            let (chunk, w, h) = &file.strips[0];
+            let whole = w * h * file.channels.iter().map(Channel::size).sum::<usize>();
+            let wanted: Vec<usize> = (0..file.channels.len()).collect();
+            let ask = super::Strip { compression, width: *w, height: *h, channels: &file.channels, wanted: &wanted };
+            for at in 0..200 {
+                for lie in [1 << 44, u64::MAX] {
+                    let mut bad = bytes(chunk).clone();
+                    bad[at..at + 8].copy_from_slice(&lie.to_le_bytes());
+                    let (mut room, mut out) = (None, Vec::new());
+                    let read = unpack(&bad, &ask, &mut room, &mut out).is_some();
+                    // (DWA begins with a version and nine sizes)
+                    let is_size = compression != Compression::PIZ && (8..80).contains(&at) && at % 8 == 0;
+                    assert!(!(read && is_size), "{compression:?}, {lie} at {at}");
+                    let room = room.unwrap();
+                    let taken = room.bytes.capacity() + room.more_bytes.capacity() + room.numbers.capacity() * 2 + out.iter().map(Vec::capacity).sum::<usize>();
+                    assert!(taken <= whole * 6 + (1 << 20), "{compression:?}, {lie} at {at}: {taken} bytes for a strip of {whole}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_damaged_strip_is_left_to_the_crate_or_read_as_it_reads_it() {
         let mut room = None;
