@@ -11,7 +11,6 @@ use std::ops::Range;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use ::exr::block::UncompressedBlock;
 use ::exr::block::chunk::Chunk;
 use ::exr::meta::{BlockDescription, MetaData};
 use ::exr::prelude::{SampleType, f16};
@@ -360,7 +359,8 @@ pub(super) fn read(mut file: Pieces, pass: Option<&Pass>, max_side: u32, unwante
             None
         } else {
             file.seek(SeekFrom::Start(strip)).map_err(|_| No::Broken)?;
-            let strip = Chunk::read(&mut file, &meta).and_then(|c| UncompressedBlock::decompress_chunk(c, &meta, false)).map_err(|_| No::Broken)?;
+            let strip = Chunk::read(&mut file, &meta).map_err(|_| No::Broken)?;
+            let strip = crate::look::exr_strips::unpack(strip, &meta).map_err(|_| No::Broken)?;
             if strip.index.layer != number || strip.index.pixel_position.1 != i * lines || strip.index.pixel_size != (wide, high).into() || strip.data.len() != wide * high * bytes_per_pixel {
                 return Err(No::NotThisWay);
             }
@@ -470,6 +470,21 @@ mod tests {
         assert!(a.len() == b.len() && differs.is_none(), "{what}: at {differs:?}");
         assert_eq!(film.see_through, b.chunks(4).any(|p| p[3] < 255), "{what}");
         assert_eq!(facts(bytes), Ok(Some((film.size, true))), "{what}");
+    }
+
+    /// A strip that says it unpacks to terabytes: before `exr_strips` such a frame ended the program.
+    #[test]
+    fn a_strip_that_asks_for_terabytes_is_a_damaged_frame() {
+        let encoding = Encoding { compression: Compression::DWAA(None), ..ZIP };
+        let good = file("terabytes", IntegerBounds::from_dimensions(SIZE), vec![part("", SIZE, encoding, channels("RGB", half))]);
+        assert!(film(&good, 64).is_ok());
+        let mut head = std::io::Cursor::new(&good[..]);
+        let meta = exr::header_of(&mut head).unwrap();
+        let first = exr::table(&meta, 0, &mut head, good.len() as u64).unwrap()[0] as usize;
+        // (its line and its length come first, then a version and the sizes)
+        let mut bad = good;
+        bad[first + 16..][..8].copy_from_slice(&(1u64 << 44).to_le_bytes());
+        assert!(matches!(film(&bad, 64), Err(No::Broken)));
     }
 
     #[test]
