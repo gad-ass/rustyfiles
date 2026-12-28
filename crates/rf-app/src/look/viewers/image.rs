@@ -22,7 +22,7 @@ use crate::look::viewer::{MoreItem, Prepared, Probe, ThemeChoice, Viewer};
 use crate::look::config::LookSettings;
 use crate::settings::LookImageTheme;
 use crate::sequence::bar::note_text;
-use crate::sequence::player::{Note, Options, Player, PlayerEvent};
+use crate::sequence::player::{LETTERS, Note, Options, Player, PlayerEvent};
 use crate::sequence::reader::{self, Shape, Shot};
 use crate::sequence::timeline::{Stamp, Timeline};
 use crate::t;
@@ -112,11 +112,16 @@ impl Viewer for ImageViewer {
     fn render(&mut self, _window: &mut Window, _cx: &mut App) -> AnyElement {
         self.view.as_ref().map_or_else(|| div().into_any_element(), |v| v.clone().into_any_element())
     }
-    fn more_menu(&self) -> Vec<MoreItem> {
+    fn more_menu(&self, cx: &App) -> Vec<MoreItem> {
         let Some(v) = self.view.clone() else { return vec![] };
+        let has_exif = !v.read(cx).exif.is_empty();
         let item = |label: &'static str, f: fn(&mut ImageView, &mut Window, &mut Context<ImageView>)| {
             let v = v.clone();
-            MoreItem { label: label.into(), action: Rc::new(move |window: &mut Window, cx: &mut App| v.update(cx, |iv, cx| f(iv, window, cx))) }
+            MoreItem {
+                label: label.into(),
+                enabled: true,
+                action: Rc::new(move |window: &mut Window, cx: &mut App| v.update(cx, |iv, cx| f(iv, window, cx))),
+            }
         };
         vec![
             item(t!("Panoya kopyala"), |v, _, cx| v.copy(cx)),
@@ -124,10 +129,12 @@ impl Viewer for ImageViewer {
             item(t!("Sola döndür"), |v, _, cx| v.turn(3, cx)),
             item(t!("Sağa döndür"), |v, _, cx| v.turn(1, cx)),
             item(t!("Renkleri ters çevir"), |v, _, cx| v.toggle_invert(cx)),
+            // Pictures without EXIF data have no overlay to show, so leaving the item enabled made clicks look broken.
             item(t!("EXIF bilgisi"), |v, _, cx| {
                 v.show_exif = !v.show_exif;
                 cx.notify();
-            }),
+            })
+            .enabled(has_exif),
             item(t!("Zemin: koyu/açık"), |_, _, cx| {
                 crate::look::config::update(cx, |s| {
                     s.look_image_theme = match s.look_image_theme {
@@ -177,7 +184,13 @@ impl Viewer for ImageViewer {
                 _ => {}
             }
         }
-        let Some(player) = v.read(cx).player.clone().filter(|_| !(mods.control || mods.alt || mods.platform)) else { return false };
+        if mods.control || mods.alt || mods.platform {
+            return false;
+        }
+        let Some(player) = v.read(cx).player.clone() else {
+            // (the folder is still being looked through: the film's letters are nobody else's meanwhile)
+            return !mods.shift && v.read(cx).looks_for_sequence && LETTERS.contains(&key);
+        };
         player.update(cx, |p, cx| p.key(key, mods.shift, window, cx))
     }
     fn title_note(&self, cx: &App) -> Option<String> {
@@ -321,7 +334,7 @@ fn render_image(b: &Bgra) -> Option<Arc<RenderImage>> {
 }
 
 /// [`render_image`] taking the pixels over (no copy: a 24 MP photo is a 96 MB buffer).
-fn render_image_owned(b: Bgra) -> Option<Arc<RenderImage>> {
+pub(super) fn render_image_owned(b: Bgra) -> Option<Arc<RenderImage>> {
     let buf = image::RgbaImage::from_raw(b.width, b.height, b.data)?;
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(buf)])))
 }

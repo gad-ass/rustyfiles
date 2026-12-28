@@ -217,6 +217,52 @@ pub fn sorted_by_letter(drives: &[Drive]) -> Vec<&Drive> {
     v
 }
 
+/// The user's order of the sidebar's drives (issue 2779) with every drive of `roots` in it. What is in `saved` stays where it is, the
+/// drives that are away now too, so a USB stick comes back to its place. A drive that is not in it yet goes where the fewest drives
+/// stand on the wrong side of it by letter (`roots` is in that order), the last such place: with nothing moved, its usual one. Pure.
+fn whole_drive_order(saved: &[PathBuf], roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut all: Vec<PathBuf> = Vec::new();
+    for root in saved {
+        if !all.contains(root) {
+            all.push(root.clone());
+        }
+    }
+    for (rank, root) in roots.iter().enumerate() {
+        if all.contains(root) {
+            continue;
+        }
+        let ranks: Vec<Option<usize>> = all.iter().map(|p| roots.iter().position(|r| r == p)).collect();
+        let wrong = |at: usize| ranks.iter().enumerate().filter(|(i, r)| r.is_some_and(|r| (*i < at) != (r < rank))).count();
+        let at = (0..=all.len()).rev().min_by_key(|at| wrong(*at)).unwrap_or(0);
+        all.insert(at, root.clone());
+    }
+    all
+}
+
+/// The drives as the sidebar lists them: in the user's order, by letter while there is none (issue 2779). Pure.
+pub fn in_drive_order(saved: &[PathBuf], mut drives: Vec<Drive>) -> Vec<Drive> {
+    if !saved.is_empty() {
+        let roots: Vec<PathBuf> = drives.iter().map(|d| d.root.clone()).collect();
+        let all = whole_drive_order(saved, &roots);
+        drives.sort_by_key(|d| all.iter().position(|p| *p == d.root));
+    }
+    drives
+}
+
+/// The order to keep once the drive `from` was dropped on `to`: after it when moved down, before it when moved up, as with the pinned
+/// folders. By root, not by index: a drive can come or go during the drag. None when nothing changes. Pure.
+pub fn moved_drive_order(saved: &[PathBuf], roots: &[PathBuf], from: &std::path::Path, to: &std::path::Path) -> Option<Vec<PathBuf>> {
+    let mut all = whole_drive_order(saved, roots);
+    let from = all.iter().position(|p| p == from)?;
+    let to = all.iter().position(|p| p == to)?;
+    if from == to {
+        return None;
+    }
+    let root = all.remove(from);
+    all.insert(to, root);
+    Some(all)
+}
+
 /// Drive for desktop's virtual volume reports Windows space, not the Google account quota.
 pub fn is_google_drive_mount(d: &Drive) -> bool {
     cfg!(windows) && matches_google_drive_mount(d.kind, d.external, &d.fs, &d.label)
@@ -416,8 +462,7 @@ fn arrived_in(dir: &std::path::Path, since: i64) -> Vec<Recent> {
 /// A file of Downloads as a recent item, when it was made there since `since` and is not a download still being written.
 fn arrived_file(e: &std::fs::DirEntry, meta: &std::fs::Metadata, since: i64) -> Option<Recent> {
     let name = e.file_name().to_string_lossy().into_owned();
-    let ext = name.rsplit_once('.').map(|(_, x)| x.to_ascii_lowercase()).unwrap_or_default();
-    if matches!(ext.as_str(), "crdownload" | "part" | "tmp" | "partial" | "download") || name.eq_ignore_ascii_case("desktop.ini") {
+    if still_downloading(&name) || name.eq_ignore_ascii_case("desktop.ini") {
         return None;
     }
     let at = ms_of(meta.created().or_else(|_| meta.modified()).ok()?);
@@ -431,8 +476,29 @@ fn arrived_file(e: &std::fs::DirEntry, meta: &std::fs::Metadata, since: i64) -> 
     })
 }
 
+/// Whether `name` is a download still being written: the browser gives it its real name when it is complete.
+fn still_downloading(name: &str) -> bool {
+    let ext = name.rsplit_once('.').map(|(_, x)| x.to_ascii_lowercase()).unwrap_or_default();
+    matches!(ext.as_str(), "crdownload" | "part" | "tmp" | "partial" | "download")
+}
+
+/// Whether what changed in Downloads can change the recent list. A download being written reports a change at every write, and a big
+/// one would have the list read again every few seconds for as long as it takes, although it is not listed before it is complete. Pure.
+fn downloads_changed(ch: &rf_win::watch::Changes) -> bool {
+    ch.rescan || ch.names.iter().any(|n| !still_downloading(n))
+}
+
 #[cfg(test)]
 mod arrived_tests {
+    #[test]
+    fn a_download_being_written_does_not_read_the_list_again_and_a_complete_one_does() {
+        let changed = |names: &[&str], rescan| super::downloads_changed(&rf_win::watch::Changes { names: names.iter().map(|n| n.to_string()).collect(), rescan });
+        assert!(!changed(&["Unconfirmed 1234.crdownload", "b.pdf.PART"], false));
+        assert!(changed(&["a.pdf.crdownload", "a.pdf"], false), "it got its real name");
+        assert!(changed(&["Telegram Desktop"], false), "a folder inside Downloads");
+        assert!(changed(&[], true), "the names could not be told");
+    }
+
     #[test]
     fn the_recent_list_never_probes_a_wsl_path_on_its_own() {
         use std::path::Path;
@@ -882,6 +948,10 @@ pub struct Places {
     recent_read: Option<std::time::Instant>,
     /// The watch on Windows' Recent folder (see `watch_recent`).
     _recent_watch: Option<rf_win::watch::DirWatch>,
+    /// The watch on Downloads (see `watch_recent`).
+    _downloads_watch: Option<rf_win::watch::DirWatch>,
+    /// Asks `watch_recent` for another reading (see `read_recent_again`).
+    recent_again: Option<futures::channel::mpsc::UnboundedSender<()>>,
     /// The cloud / WSL entries have been read (the other half of `extras_loaded`).
     cloud_done: bool,
     /// The first reading of the recent items (see `first_recent`): waiting its moment, or reading.
@@ -929,6 +999,8 @@ impl Places {
                 _recent_task: None,
                 recent_read: None,
                 _recent_watch: None,
+                _downloads_watch: None,
+                recent_again: None,
                 cloud_done: false,
                 _first_recent: None,
                 first_recent_now: false,
@@ -1117,19 +1189,31 @@ impl Places {
     fn watch_recent(&mut self, cx: &mut Context<Self>) {
         let Some(dir) = rf_win::dock::startrecent::recent_dir() else { return };
         let (tx, mut rx) = futures::channel::mpsc::unbounded::<()>();
+        self.recent_again = Some(tx.clone());
+        // Downloads too: what arrives there is in the list, but writes nothing in Windows' Recent folder, so Home left open did not show it
+        if let Some(downloads) = rf_win::known::KnownFolder::Downloads.path().filter(|d| recent_probe_allowed(d)) {
+            let tx = tx.clone();
+            match rf_win::watch::watch_dir_changes(&downloads, std::time::Duration::from_millis(1500), move |ch| {
+                if RECENT_ARRIVALS.load(std::sync::atomic::Ordering::Relaxed) && downloads_changed(&ch) {
+                    let _ = tx.unbounded_send(());
+                }
+            }) {
+                Ok(w) => self._downloads_watch = Some(w),
+                Err(e) => log::warn!("recent items: Downloads cannot be watched: {e:#}"),
+            }
+        }
         // (a file opened in a program writes its shortcut in two or three steps: one reading after them)
         match rf_win::watch::watch_dir(&dir, std::time::Duration::from_millis(1500), move || {
             let _ = tx.unbounded_send(());
         }) {
             Ok(w) => self._recent_watch = Some(w),
-            Err(e) => {
-                log::warn!("recent items: the folder cannot be watched: {e:#}");
-                return;
-            }
+            Err(e) => log::warn!("recent items: the folder cannot be watched: {e:#}"),
         }
         self._recent_task = Some(cx.spawn(async move |this, cx| {
             use futures::StreamExt;
             while rx.next().await.is_some() {
+                // (several changes that came during the last reading are one more reading, not one each)
+                while rx.try_recv().is_ok() {}
                 let began = std::time::Instant::now();
                 // "Remove from recent items" (issue 2360): read the removals here, on the UI thread, before the background read
                 let removed: Vec<(std::path::PathBuf, i64)> = cx.try_read_global::<crate::settings::Settings, _>(|s, _| s.recent_removed.clone()).unwrap_or_default();
@@ -1139,8 +1223,6 @@ impl Places {
                     (recent, rf_win::dock::startrecent::recent_tracking_on())
                 });
                 let (recent, tracking) = read.await;
-                // (several changes that came during the reading are one more reading, not one each)
-                while rx.try_recv().is_ok() {}
                 let alive = this.update(cx, |p, cx| {
                     p.recent_read = Some(began);
                     if !same_recent(&p.recent, &recent) || p.recent_off == tracking {
@@ -1154,6 +1236,13 @@ impl Places {
                 }
             }
         }));
+    }
+
+    /// The recent items are read again now: what rustyfiles copied or moved changed them, which no watched folder tells.
+    pub fn read_recent_again(&self) {
+        if let Some(tx) = &self.recent_again {
+            let _ = tx.unbounded_send(());
+        }
     }
 
     /// Home is shown: the recent items it lists are read now, not at the moment `refresh` set for them.
@@ -1686,7 +1775,7 @@ fn dialog_folders_follow(s: &mut crate::settings::Settings, from: &std::path::Pa
 
 /// Everything in the settings that follows a folder: the pins, their names, the sidebar's folder groups and the folders of the
 /// projects that are not open; and when it was renamed or moved, the folders listed with the drives, their pictures, the folder
-/// aliases and the folders of the apps' Open / Save windows. Whether any did.
+/// aliases, the background picture and the folders of the apps' Open / Save windows. Whether any did.
 fn follow_in(s: &mut crate::settings::Settings, from: &std::path::Path, to: Option<&std::path::Path>) -> bool {
     let mut changed = crate::projects::follow(s, from, to);
     if let Some(to) = to {
@@ -1716,7 +1805,7 @@ fn follow_in(s: &mut crate::settings::Settings, from: &std::path::Path, to: Opti
             s.drive_place_icons = next;
             changed = true;
         }
-        for folder in s.folder_aliases.values_mut() {
+        for folder in s.folder_aliases.values_mut().chain(&mut s.background_image) {
             if let Some(next) = pins_after(std::slice::from_ref(folder), from, Some(to)).and_then(|moved| moved.into_iter().next()) {
                 *folder = next;
                 changed = true;
@@ -2063,6 +2152,17 @@ mod pins_follow_tests {
     }
 
     #[test]
+    fn the_background_picture_follows_its_file_and_its_folder() {
+        let p = |name: &str| Path::new("top").join(name);
+        let mut s = crate::settings::Settings { background_image: Some(p("a").join("sea.jpg")), ..Default::default() };
+        assert!(!super::follow_in(&mut s, &p("a"), None), "deleted: kept");
+        assert!(super::follow_in(&mut s, &p("a"), Some(&p("b"))));
+        assert!(super::follow_in(&mut s, &p("b").join("sea.jpg"), Some(&p("b").join("lake.jpg"))));
+        assert_eq!(s.background_image, Some(p("b").join("lake.jpg")));
+        assert!(!super::follow_in(&mut s, &p("a"), Some(&p("c"))), "another folder");
+    }
+
+    #[test]
     fn places_among_the_drives_and_aliases_follow_a_rename_and_stay_after_a_delete() {
         let p = |name: &str| Path::new("top").join(name);
         let mut s = crate::settings::Settings {
@@ -2154,6 +2254,11 @@ mod pins_follow_tests {
 /// How many looks in a row (5 s apart) a device may be missing from This PC before it leaves the sidebar.
 const DEVICE_MISSES: u8 = 4;
 
+/// Phones have no drive letter. The shell binds their drop handler by parsing name (issue 7191).
+pub(crate) fn send_to_devices(devices: &[rf_win::shellfolder::ShellChild]) -> impl Iterator<Item = (PathBuf, String, L)> + '_ {
+    devices.iter().map(|d| (PathBuf::from(&d.parsing), d.name.clone(), L::Usb))
+}
+
 /// The devices to show after a look at This PC that found `found`: a device that is missing keeps its place until it has been missing
 /// `limit` looks in a row (`misses` counts them). Issue 217: a receiver on the Wi-Fi (Denon AVR-X1800H), a DSL box, are media devices
 /// the shell finds on the network on one look and not on the next, and they came and went in the sidebar every few seconds; Explorer
@@ -2212,6 +2317,15 @@ mod steady_device_tests {
 
     fn dev(name: &str) -> ShellChild {
         ShellChild { name: name.into(), parsing: format!("::{{x}}\\{name}"), is_folder: true, fs_path: None, size: None, modified_ms: None, created_ms: None }
+    }
+
+    #[test]
+    fn send_to_uses_the_device_parsing_name_even_without_a_drive() {
+        let mut phone = dev("Apple iPhone");
+        phone.parsing = r"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}\\\?\usb#phone".into();
+        let (target, label, _) = super::send_to_devices(std::slice::from_ref(&phone)).next().unwrap();
+        assert_eq!(target.as_os_str(), std::ffi::OsStr::new(&phone.parsing));
+        assert_eq!(label, phone.name);
     }
 
     #[test]
@@ -2333,6 +2447,55 @@ mod drive_name_tests {
         let drives = [drive('l', "Видео разное", DriveKind::Fixed), drive('K', " DOC PROJECTS ", DriveKind::Fixed), drive('C', "SYSTEMA", DriveKind::Fixed), drive('A', "", DriveKind::Network)];
         let names: Vec<String> = super::sorted_by_letter(&drives).into_iter().map(super::drive_name_letter_first).collect();
         assert_eq!(names, ["A:  Ağ Sürücüsü", "C:  SYSTEMA", "K:  DOC PROJECTS", "L:  Видео разное"]);
+    }
+
+    fn roots(letters: &str) -> Vec<std::path::PathBuf> {
+        letters.chars().map(|l| format!("{l}:\\").into()).collect()
+    }
+
+    /// The letters as the sidebar lists the drives `present` with the order `saved`.
+    fn listed(saved: &str, present: &str) -> String {
+        let drives = present.chars().map(|l| drive(l, "", DriveKind::Fixed)).collect();
+        super::in_drive_order(&roots(saved), drives).iter().map(|d| d.letter).collect()
+    }
+
+    fn moved(saved: &str, present: &str, from: char, to: char) -> Option<String> {
+        let (from, to) = (roots(&from.to_string()), roots(&to.to_string()));
+        super::moved_drive_order(&roots(saved), &roots(present), &from[0], &to[0]).map(|l| l.iter().map(|p| p.to_string_lossy().chars().next().unwrap()).collect())
+    }
+
+    /// Issue 2779: the sidebar's drives stand in the order the user gave them.
+    #[test]
+    fn drives_are_listed_in_the_users_order() {
+        assert_eq!(listed("", "CDE"), "CDE", "nothing moved: by letter, as before");
+        assert_eq!(listed("ECD", "CDE"), "ECD");
+        assert_eq!(listed("DDC", "CD"), "DC", "a letter twice in the file counts once");
+        // a drive that is away leaves no gap, and is back in its place when it returns
+        assert_eq!(listed("ECD", "CD"), "CD");
+        assert_eq!(listed("CED", "CDE"), "CED");
+        // a drive that was never in the order goes where its letter puts it
+        assert_eq!(listed("DC", "CDE"), "DCE");
+        assert_eq!(listed("DC", "ACD"), "ADC");
+        assert_eq!(listed("CDEF", "CDEFG"), "CDEFG");
+        assert_eq!(listed("FCD", "CDEF"), "FCDE");
+        assert_eq!(listed("CDG", "CDEFG"), "CDEFG");
+        assert_eq!(listed("XY", "CD"), "CD", "an order of drives that are all away");
+    }
+
+    /// Issue 2779: down goes after the drive it is dropped on, up before it, and the drives that are away keep their places.
+    #[test]
+    fn a_dragged_drive_takes_the_place_it_is_dropped_on() {
+        assert_eq!(moved("", "CDE", 'C', 'E').as_deref(), Some("DEC"));
+        assert_eq!(moved("", "CDE", 'E', 'C').as_deref(), Some("ECD"));
+        assert_eq!(moved("DEC", "CDE", 'C', 'D').as_deref(), Some("CDE"));
+        // E is away: it stays behind D, and is there again when it is back
+        assert_eq!(moved("CDEF", "CDF", 'F', 'C').as_deref(), Some("FCDE"));
+        assert_eq!(listed("FCDE", "CDEF"), "FCDE");
+        // a new drive (G) is written down with the first move
+        assert_eq!(moved("DC", "CDG", 'G', 'D').as_deref(), Some("GDC"));
+        assert_eq!(moved("", "CD", 'C', 'C'), None);
+        assert_eq!(moved("", "CD", 'E', 'C'), None, "the drive was pulled out during the drag");
+        assert_eq!(moved("", "CD", 'C', 'E'), None);
     }
 
     #[test]
