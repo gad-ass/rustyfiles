@@ -4,6 +4,7 @@
 //! renkleri ters çevir, 90° döndür (yalnız görünüm), koyu/açık zemin.
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -13,13 +14,25 @@ use std::time::{Duration, Instant};
 use gpui::*;
 use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 use rf_win::look::decode::DecodedSource;
+use rf_win::look::frame::{self, Pass};
 use rf_win::thumbs::Bgra;
 
 use super::zoom;
 use crate::look::viewer::{MoreItem, Prepared, Probe, ThemeChoice, Viewer};
 use crate::look::config::LookSettings;
 use crate::settings::LookImageTheme;
+use crate::sequence::bar::note_text;
+use crate::sequence::player::{LETTERS, Note, Options, Player, PlayerEvent};
+use crate::sequence::reader::{self, Shape, Shot};
+use crate::sequence::timeline::{Stamp, Timeline};
 use crate::t;
+
+mod channels;
+mod film;
+mod layers;
+use channels::Channels;
+use layers::Layers;
+pub(crate) use layers::{open_layers, pane_view};
 
 /// QuickLook'un resim görüntüleyicisinin tanıdığı uzantılar.
 pub const EXTENSIONS: &[&str] = &[
@@ -31,11 +44,15 @@ pub const EXTENSIONS: &[&str] = &[
 /// Tam görüntünün en uzun kenarı (GPU doku sınırının altında).
 const MAX_SIDE: u32 = 8192;
 const RAW_PREVIEW_SIDE: u32 = 2560;
+/// The same in the preview pane, which is seldom larger than this.
+const PANE_SIDE: u32 = 2048;
 
 #[derive(Default)]
 pub struct ImageViewer {
     view: Option<Entity<ImageView>>,
     active: Option<Rc<Cell<bool>>>,
+    /// The file turned out to be a frame of a sequence.
+    sequence: Rc<Cell<bool>>,
 }
 
 impl Viewer for ImageViewer {
@@ -52,12 +69,27 @@ impl Viewer for ImageViewer {
     fn prepare(&mut self, f: &Probe, cx: &mut App) -> Prepared {
         let name = super::file_name(&f.path);
         let raw = rf_win::look::decode::is_raw(&f.ext);
-        let dims = if raw { None } else { rf_win::look::decode::dimensions(&f.path) };
+        // (how many layers there are is known before the first picture, so that it does not jump when their bar comes)
+        let exr = (f.ext == "exr").then(|| rf_win::look::exr::layers(&f.path).ok()).flatten();
+        let (size, list) = exr.map_or((None, Vec::new()), |l| (Some(l.size), l.list));
+        let only = if let [only] = &list[..] { Some(only.clone()) } else { None };
+        let layers = Layers::new(list);
+        let has_bar = layers.is_some();
+        let dims = if raw { None } else { size.or_else(|| rf_win::look::decode::dimensions(&f.path)) };
         let path = f.path.clone();
         self.cleanup();
         let active = Rc::new(Cell::new(true));
         self.active = Some(active.clone());
-        self.view = Some(cx.new(|cx| ImageView::new(path, dims, raw, active, cx)));
+        self.sequence = Rc::default();
+        let sequence = self.sequence.clone();
+        self.view = Some(cx.new(|cx| {
+            let mut v = ImageView::new(path, dims, layers, None, raw, active, cx);
+            v.channels.only = only;
+            if !raw {
+                v.look_for_sequence(sequence, cx);
+            }
+            v
+        }));
         let (w, h) = dims.map_or((800.0, 600.0), |(w, h)| (w as f32, h as f32));
         let title = match dims {
             // (a design file's picture is its preview, not the design's size)
@@ -66,6 +98,9 @@ impl Viewer for ImageViewer {
             None => name,
         };
         let mut p = Prepared::new((w.max(240.0), h.max(160.0)), title);
+        if has_bar {
+            p.below = Layers::bar_height(f32::MAX);
+        }
         p.overlay_titlebar = true;
         p.drag_by_body = false;
         p.theme = Some(match cx.global::<LookSettings>().look_image_theme {
@@ -111,10 +146,55 @@ impl Viewer for ImageViewer {
             }),
         ]
     }
-    fn on_key(&mut self, key: &str, mods: &Modifiers, _window: &mut Window, cx: &mut App) -> bool {
-        let (Some(v), Some(quarters)) = (&self.view, turn_of_key(key, mods)) else { return false };
-        v.update(cx, |v, cx| v.turn(quarters, cx));
-        true
+    fn current(&self, opened: &Path, cx: &App) -> Option<PathBuf> {
+        match self.view.as_ref().and_then(|v| v.read(cx).player.clone()) {
+            Some(player) => player.read(cx).path(),
+            None => Some(opened.to_path_buf()),
+        }
+    }
+    fn title(&self, cx: &App) -> Option<String> {
+        let v = self.view.as_ref()?.read(cx);
+        let set = v.player.as_ref()?.read(cx).line().title();
+        let set = crate::rtl::display_text(&set);
+        Some(v.dims.map_or(set.to_string(), |(w, h)| format!("{w}×{h}: {set}")))
+    }
+    fn below(&self, cx: &App) -> Option<f32> {
+        let v = self.view.as_ref()?.read(cx);
+        (!v.looks_for_sequence).then(|| v.below())
+    }
+    fn follows_files(&self) -> bool {
+        self.sequence.get()
+    }
+    fn on_key(&mut self, key: &str, mods: &Modifiers, window: &mut Window, cx: &mut App) -> bool {
+        let Some(v) = &self.view else { return false };
+        if let Some(quarters) = turn_of_key(key, mods) {
+            v.update(cx, |v, cx| v.turn(quarters, cx));
+            return true;
+        }
+        // (a frame's number is being typed: the keys are the field's)
+        let typing = v.read(cx).player.as_ref().is_some_and(|p| p.read(cx).field().is_some());
+        if !mods.modified() && !typing {
+            match key {
+                "pageup" | "pagedown" => {
+                    v.update(cx, |v, cx| v.step_layer(key == "pagedown", cx));
+                    return true;
+                }
+                "escape" => return v.update(cx, |v, cx| v.close_all_layers(cx)),
+                "r" | "g" | "b" | "a" | "z" | "d" => return v.update(cx, |v, cx| v.channel_key(key, cx)),
+                _ => {}
+            }
+        }
+        if mods.control || mods.alt || mods.platform {
+            return false;
+        }
+        let Some(player) = v.read(cx).player.clone() else {
+            // (the folder is still being looked through: the film's letters are nobody else's meanwhile)
+            return !mods.shift && v.read(cx).looks_for_sequence && LETTERS.contains(&key);
+        };
+        player.update(cx, |p, cx| p.key(key, mods.shift, window, cx))
+    }
+    fn title_note(&self, cx: &App) -> Option<String> {
+        self.view.as_ref()?.read(cx).channel_on().map(|(_, name)| name)
     }
     fn cleanup(&mut self) {
         if let Some(active) = self.active.take() {
@@ -188,6 +268,8 @@ pub struct ImageView {
     active: Rc<Cell<bool>>,
     /// Asıl boyut (döndürülmüş); yakınlaştırma buna göre.
     dims: Option<(f32, f32)>,
+    /// `dims` are the picture's own, and not those of a thumbnail or an icon that Windows gave for a file that could not be read.
+    dims_are_own: bool,
     thumb: Option<Arc<RenderImage>>,
     /// Each frame's delay (ms); the pixels live once, in `frames`.
     delays: Vec<u32>,
@@ -211,8 +293,37 @@ pub struct ImageView {
     redraw_task: Option<Task<()>>,
     redraw_generation: u64,
     show_exif: bool,
+    /// The layers of an EXR file that has more than one.
+    layers: Option<Layers>,
+    channels: Channels,
+    /// In the preview pane: the box it stands in (measured) and the pane's colour. The wheel and the mouse are the pane's own there.
+    pane: Option<((f32, f32), Hsla)>,
     raw_detail: Option<Task<()>>,
     pending_actions: PendingActions,
+    /// The sequence this file is a frame of (`crate::sequence`). It gives the pictures while they move; the frame the user stays at is
+    /// loaded whole, like any other picture, and `path` is then that frame's.
+    player: Option<Entity<Player>>,
+    /// It is not known yet whether there is one.
+    looks_for_sequence: bool,
+    /// The state the file had when its picture was read, to read it again when a render writes over it.
+    stamp: Option<Stamp>,
+    whole_frame: Option<Task<()>>,
+    /// Where the mouse button went down on the picture.
+    pressed_at: Option<(f32, f32)>,
+    /// The longer side of the pictures the player makes, in the screen's pixels.
+    player_side: f32,
+    /// The longer side of the picture as it is drawn now, in the screen's pixels (never more than the file has).
+    drawn_side: f32,
+    /// The layer the film plays; `None`: the finished picture.
+    film_pass: Option<Pass>,
+    /// What is black and what is white in it is being found out (see [`film`]).
+    choosing: Option<Task<()>>,
+    /// The same of the layers that were chosen before: one range for the whole film.
+    ranges: HashMap<String, (f32, f32)>,
+    /// The film is opened, and waits for that.
+    opens: bool,
+    /// The layer (its place in the bar) that `frames` are of.
+    frames_layer: usize,
     _tasks: Vec<Task<()>>,
 }
 
@@ -230,6 +341,11 @@ pub(super) fn render_image_owned(b: Bgra) -> Option<Arc<RenderImage>> {
 fn pixels_of(img: &RenderImage) -> Option<Bgra> {
     let s = img.size(0);
     Some(Bgra { width: s.width.0 as u32, height: s.height.0 as u32, data: img.as_bytes(0)?.to_vec() })
+}
+
+/// One channel of a picture (see `channels`).
+pub(crate) fn one_channel(img: &RenderImage, channel: usize, inverted: bool) -> Option<Arc<RenderImage>> {
+    render_image_owned(channels::channel_of(pixels_of(img)?, channel, inverted))
 }
 
 /// The decoded image as the view keeps it, made off the UI thread.
@@ -256,6 +372,16 @@ impl Ready {
     }
 }
 
+fn ready_frame(p: rf_win::look::frame::Picture) -> Ready {
+    let frames = render_image_owned(p.pixels).into_iter().collect();
+    Ready { source: DecodedSource::Image, width: p.width, height: p.height, exif: p.exif, has_alpha: p.see_through, delays: vec![0], frames, turned: 0 }
+}
+
+/// A player's picture's own size, turned the way it is drawn.
+fn size_of(shot: &Shot) -> (f32, f32) {
+    turned_size((shot.size.0 as f32, shot.size.1 as f32), shot.shape.turned)
+}
+
 fn ready(d: rf_win::look::decode::Decoded) -> Ready {
     // A GIF can open on an opaque canvas and clear it before the next frame.
     let has_alpha = d.frames.iter().any(|(b, _)| b.data.chunks_exact(4).any(|p| p[3] < 255));
@@ -264,7 +390,7 @@ fn ready(d: rf_win::look::decode::Decoded) -> Ready {
     Ready { source: d.source, width: d.width, height: d.height, exif: d.exif, has_alpha, delays, frames, turned: 0 }
 }
 
-fn invert_pixels(data: &mut [u8]) {
+pub(crate) fn invert_pixels(data: &mut [u8]) {
     for px in data.chunks_exact_mut(4) {
         px[0] = 255 - px[0];
         px[1] = 255 - px[1];
@@ -273,7 +399,7 @@ fn invert_pixels(data: &mut [u8]) {
 }
 
 /// The picture turned clockwise by this many quarter turns.
-fn turn_pixels(b: Bgra, quarters: u8) -> Bgra {
+pub(crate) fn turn_pixels(b: Bgra, quarters: u8) -> Bgra {
     use image::imageops::{rotate90, rotate180, rotate270};
     let turn = match quarters % 4 {
         1 => rotate90,
@@ -353,11 +479,13 @@ fn checker(dark: bool) -> Arc<RenderImage> {
 }
 
 impl ImageView {
-    fn new(path: PathBuf, dims: Option<(u32, u32)>, raw: bool, active: Rc<Cell<bool>>, cx: &mut Context<Self>) -> Self {
+    fn new(path: PathBuf, dims: Option<(u32, u32)>, layers: Option<Layers>, pane: Option<Hsla>, raw: bool, active: Rc<Cell<bool>>, cx: &mut Context<Self>) -> Self {
+        let pane = pane.map(|bg| ((0.0, 0.0), bg));
         let mut v = Self {
             path: path.clone(),
             active,
             dims: dims.map(|(w, h)| (w as f32, h as f32)),
+            dims_are_own: dims.is_some(),
             thumb: None,
             delays: Vec::new(),
             frames: Vec::new(),
@@ -377,13 +505,31 @@ impl ImageView {
             redraw_task: None,
             redraw_generation: 0,
             show_exif: false,
+            layers,
+            channels: Channels::default(),
+            pane,
             raw_detail: None,
             pending_actions: PendingActions::default(),
+            player: None,
+            looks_for_sequence: false,
+            stamp: None,
+            whole_frame: None,
+            pressed_at: None,
+            player_side: 0.,
+            drawn_side: 0.,
+            film_pass: None,
+            choosing: None,
+            ranges: HashMap::new(),
+            opens: false,
+            frames_layer: 0,
             _tasks: Vec::new(),
         };
         // pencere kapanınca ya da başka dosyaya geçilince GPU dokuları bırakılır
         cx.on_release(|v: &mut Self, cx| {
-            for img in v.frames.drain(..).chain(v.thumb.take()) {
+            for img in v.frames.drain(..).chain(v.thumb.take()).chain(v.channels.take_picture()) {
+                cx.drop_image(img, None);
+            }
+            for img in v.layers.iter_mut().flat_map(Layers::take_pictures) {
                 cx.drop_image(img, None);
             }
         })
@@ -421,6 +567,178 @@ impl ImageView {
         v
     }
 
+    /// The height of the strip under the picture. (The preview pane draws its own, under this view.)
+    fn below(&self) -> f32 {
+        if self.player.is_some() && self.pane.is_none() { crate::sequence::bar::HEIGHT } else { 0. }
+    }
+
+    fn look_for_sequence(&mut self, found: Rc<Cell<bool>>, cx: &mut Context<Self>) {
+        if !reader::may_be_frame(&self.path) {
+            return;
+        }
+        self.looks_for_sequence = true;
+        let path = self.path.clone();
+        let look = cx.background_spawn(async move { reader::find(&path) });
+        self._tasks.push(cx.spawn(async move |this, cx| {
+            let line = look.await;
+            let _ = this.update(cx, |v, cx| {
+                v.looks_for_sequence = false;
+                cx.notify();
+                if let Some(line) = line
+                    && v.active.get()
+                {
+                    found.set(true);
+                    v.sequence_found(line, cx);
+                }
+            });
+        }));
+    }
+
+    fn sequence_found(&mut self, line: Timeline, cx: &mut Context<Self>) {
+        let Some(name) = self.path.file_name().and_then(|n| n.to_str()) else { return };
+        let settings = cx.global::<LookSettings>();
+        let options = Options { fps: settings.look_sequence_fps, end: settings.look_sequence_end, every_frame: settings.look_sequence_every_frame };
+        let shape = Shape { max_side: self.dims.map_or(1920., |(w, h)| w.max(h)).min(1920.) as u32, turned: self.turned, inverted: self.inverted };
+        let player = cx.new(|cx| Player::new(line, name, shape, reader::look_budget(), options, cx));
+        cx.subscribe(&player, |_, _, event, cx| {
+            if let PlayerEvent::Options(o) = event {
+                let o = *o;
+                crate::look::config::update(cx, |s| {
+                    (s.look_sequence_fps, s.look_sequence_end, s.look_sequence_every_frame) = (o.fps, o.end, o.every_frame);
+                });
+            }
+        })
+        .detach();
+        self.follow(player, cx);
+        self.film_found(cx);
+        cx.notify();
+    }
+
+    /// Shows the player's pictures from now on, and loads the frame it stops at.
+    fn follow(&mut self, player: Entity<Player>, cx: &mut Context<Self>) {
+        let line = player.read(cx).line();
+        let name = self.path.file_name().and_then(|n| n.to_str());
+        self.stamp = name.and_then(|n| line.slot_of_name(n)).and_then(|s| line.file_at(s)).map(|f| f.stamp);
+        cx.observe(&player, |v, player, cx| {
+            let p = player.read(cx);
+            // (opened at a frame that does not read, the film would play at the size of its icon)
+            if !v.dims_are_own
+                && let Some(shot) = p.shot()
+            {
+                (v.dims, v.dims_are_own) = (Some(size_of(shot)), true);
+            }
+            if p.moving() {
+                v.leave_thumbs();
+            }
+            // a render wrote over the frame on the screen, or it came back
+            let changed = !p.moving() && p.path().as_deref() == Some(&v.path) && p.line().file_at(p.slot()).is_some_and(|f| v.stamp.is_some_and(|s| s != f.stamp));
+            if changed {
+                v.load_whole_frame(cx);
+            }
+            cx.notify();
+        })
+        .detach();
+        cx.subscribe(&player, |v, _, event, cx| {
+            if matches!(event, PlayerEvent::Settled) {
+                v.load_whole_frame(cx);
+            }
+        })
+        .detach();
+        self.player = Some(player);
+    }
+
+    /// Loads the frame the player stands on the way any picture is loaded: at its own size, for zooming, copying and saving.
+    fn load_whole_frame(&mut self, cx: &mut Context<Self>) {
+        // (it is loaded once it is known how)
+        let Some(player) = self.player.as_ref().filter(|_| self.choosing.is_none()) else { return };
+        let p = player.read(cx);
+        let (Some(path), Some(stamp)) = (p.path(), p.line().file_at(p.slot()).map(|f| f.stamp)) else { return };
+        if path == self.path && self.stamp == Some(stamp) && matches!(self.state, State::Ready) {
+            self.make_layer_thumbs(cx);
+            return self.run_pending_actions(cx);
+        }
+        let (file, pass, side) = (path.clone(), self.film_pass.clone(), self.max_side());
+        let of = pass.clone();
+        let load = cx.background_spawn(async move { frame::open(&file, of.as_ref()).and_then(|f| f.whole(side)).map(ready_frame) });
+        self.whole_frame = Some(cx.spawn(async move |this, cx| {
+            let loaded = match load.await {
+                Ok(d) => Ok(Self::turn_like_view(&this, d, cx).await),
+                Err(fault) => Err(fault),
+            };
+            let _ = this.update(cx, |v, cx| {
+                let went_on = v.player.as_ref().is_some_and(|p| p.read(cx).moving() || p.read(cx).path().as_ref() != Some(&path));
+                let went_on = went_on || v.choosing.is_some() || v.film_pass != pass;
+                let d = match loaded {
+                    Ok(d) => d,
+                    // (a frame that cannot be read keeps what is on the screen; what is wrong with it stands in the bar)
+                    Err(fault) => {
+                        v.pending_actions = PendingActions::default();
+                        if let Some(player) = v.player.as_ref().filter(|_| !went_on) {
+                            player.update(cx, |p, cx| p.not_whole(stamp, fault, cx));
+                            let p = player.read(cx);
+                            let words = note_text(p.line(), Note { number: p.number(), fault });
+                            if v.frames_layer != v.layer_place() {
+                                v.state = State::Failed(words);
+                                v.layer_drawn();
+                            }
+                        }
+                        return;
+                    }
+                };
+                // the user went on meanwhile: the next stop loads its own frame
+                if went_on {
+                    return;
+                }
+                (v.path, v.stamp) = (path, Some(stamp));
+                // (the channel on the screen is of the frame before)
+                v.set_channel_picture(None, cx);
+                v.loaded(Ok(d), None, cx);
+            });
+        }));
+    }
+
+    /// The player's picture, while it is the one to show: the film runs, or the frame it stopped at is not loaded whole yet.
+    fn quick(&self, cx: &App) -> Option<Arc<Shot>> {
+        let p = self.player.as_ref()?.read(cx);
+        let shot = p.shot()?;
+        // (another layer was chosen: the picture before stays until there is one of the new layer)
+        let newer = self.frames_layer != self.layer_place() && self.is_as_asked(shot);
+        (p.moving() || p.path().as_ref() != Some(&self.path) || self.frames.is_empty() || newer).then(|| shot.clone())
+    }
+
+    /// The player's picture of the frame that stands, while it is as sharp as the screen can show it. The whole picture is there by
+    /// then (for zooming in, copying and saving), but the graphics card shrinks it another way: its grain and its bright points would
+    /// change each time the film stops.
+    fn standing(&self, cx: &App) -> Option<Arc<Shot>> {
+        let p = self.player.as_ref()?.read(cx);
+        let shot = p.shot_here()?;
+        let as_shown = (shot.shape.turned, shot.shape.inverted) == (self.turned, self.inverted);
+        // (while the whole picture's channel is being made, its colours must not flash up)
+        let in_place = self.channel_on().is_some() && !self.channels.has_picture();
+        (as_shown && self.is_as_asked(shot) && (in_place || self.drawn_side <= shot.shape.max_side as f32 + 0.5)).then(|| shot.clone())
+    }
+
+    /// Tells the player how large its pictures are drawn. They are made a little larger than needed and stay so for a while: every other
+    /// size would throw away what was read ahead, and a window is resized by a pixel at a time.
+    ///
+    /// Zoomed in, they are made as large as the files when the film runs as evenly in them; else the picture is as sharp as the file
+    /// only while the film stands.
+    fn shape_player(&mut self, zoom: f32, fit: f32, window: &Window, cx: &mut Context<Self>) {
+        let (Some(player), Some(dims)) = (&self.player, self.dims) else { return };
+        let whole = dims.0.max(dims.1).max(16.);
+        let side = |zoom: f32| (whole * zoom * window.scale_factor()).clamp(16., whole);
+        let (needed, fitted) = (side(zoom), side(fit));
+        self.drawn_side = needed;
+        let have = self.player_side;
+        if needed > fitted.max(have) && player.read(cx).could_play_in(dims) {
+            self.player_side = whole;
+        } else if have == 0. || fitted > have || needed.max(fitted) < have * 0.6 {
+            self.player_side = ((fitted / 128.).ceil() * 128.).min(whole);
+        }
+        let shape = Shape { max_side: self.player_side as u32, turned: self.turned, inverted: self.inverted };
+        player.update(cx, |p, _| p.set_shape(shape));
+    }
+
     fn load_with_thumbnail(&mut self, raw: bool, cx: &mut Context<Self>) {
         use rf_win::look::decode::{decode_full, decode_picture};
         use rf_win::thumbs::Kind;
@@ -443,13 +761,19 @@ impl ImageView {
         }));
         let path = self.path.clone();
         let decode = if raw { decode_picture } else { decode_full };
-        let full = cx.background_spawn(async move { decode(&path, MAX_SIDE).map(ready) });
+        let side = self.max_side();
+        let full = cx.background_spawn(async move { decode(&path, side).map(ready) });
         self._tasks.push(cx.spawn(async move |this, cx| {
             let r = match full.await {
                 Ok(d) => Ok(Self::turn_like_view(&this, d, cx).await),
                 e => e,
             };
-            let _ = this.update(cx, |v, cx| v.loaded(r, None, cx));
+            let _ = this.update(cx, |v, cx| {
+                // (another layer was chosen before the first one was there)
+                if !v.layers.as_ref().is_some_and(Layers::chosen) && v.choosing.is_none() && v.film_pass.is_none() {
+                    v.loaded(r, None, cx);
+                }
+            });
         }));
     }
 
@@ -476,7 +800,9 @@ impl ImageView {
                     _ => {}
                 }
                 crate::look::trace::mark(if preview.is_some() { "raw embedded preview" } else { "tam resim" });
+                self.frames_layer = self.layer_place();
                 self.dims = Some((d.width as f32, d.height as f32));
+                self.dims_are_own = !matches!(d.source, DecodedSource::ShellThumbnail | DecodedSource::ShellImage);
                 self.shown_turned = d.turned;
                 self.exif = d.exif;
                 self.has_alpha = d.has_alpha;
@@ -493,12 +819,18 @@ impl ImageView {
                 if self.frames.len() > 1 {
                     self.animate(cx);
                 }
+                self.make_layer_thumbs(cx);
+                if self.redraw_task.is_none() {
+                    self.make_channel(cx);
+                }
             }
             Err(e) => {
                 log::warn!("look image {}: {e:#}", self.path.display());
                 self.state = State::Failed(e.to_string());
+                self.make_channel(cx);
             }
         }
+        self.layer_drawn();
         if let Some(preview) = preview {
             self.load_raw_detail(preview, cx);
         } else if self.raw_detail.is_none() {
@@ -571,8 +903,16 @@ impl ImageView {
         }
     }
 
-    fn wait_for_image(&mut self, action: ImageAction) -> bool {
+    fn wait_for_image(&mut self, action: ImageAction, cx: &mut Context<Self>) -> bool {
         if !self.active.get() {
+            return true;
+        }
+        // of a film: the frame it is at now, whole
+        if self.quick(cx).is_some()
+            && let Some(player) = self.player.clone().filter(|p| p.read(cx).path().is_some())
+        {
+            self.pending_actions.push(action);
+            player.update(cx, |p, cx| p.pause(cx));
             return true;
         }
         if matches!(self.state, State::Loading) || self.raw_detail.is_some() {
@@ -646,41 +986,58 @@ impl ImageView {
         let frames = self.frames.clone();
         let generation = self.redraw_generation;
         let inverted = self.inverted;
+        let channel = self.channel_on().map(|(channel, _)| channel);
         let work = cx.background_spawn(async move {
-            frames.iter().map(|f| {
+            let redrawn = frames.iter().map(|f| {
                 let mut b = turn_pixels(pixels_of(f)?, quarters);
                 if invert {
                     invert_pixels(&mut b.data);
                 }
                 render_image_owned(b)
-            }).collect::<Option<Vec<_>>>()
+            }).collect::<Option<Vec<_>>>()?;
+            // (the channel on the screen comes with it: one turned later would be drawn in the turned shape first)
+            let grey = channel.zip(redrawn.first()).and_then(|(c, f)| render_image_owned(channels::channel_of(pixels_of(f)?, c, inverted)));
+            Some((redrawn, grey))
         });
         self.redraw_task = Some(cx.spawn(async move |this, cx| {
             let redrawn = work.await;
             let _ = this.update(cx, |v, cx| {
                 if v.active.get() && v.redraw_generation == generation {
                     v.redraw_task = None;
-                    if let Some(redrawn) = redrawn {
+                    if let Some((redrawn, grey)) = redrawn {
                         for img in std::mem::replace(&mut v.frames, redrawn) {
                             cx.drop_image(img, None);
                         }
                         v.frames_inverted = inverted;
                         v.set_shown_turn(quarters);
+                        v.set_channel_picture(grey, cx);
+                        if v.channel_on().map(|(c, _)| c) != channel {
+                            v.make_channel(cx);
+                        }
                         cx.notify();
                     }
+                    v.layer_drawn();
                 }
             });
         }));
     }
 
     fn png_bytes(&self) -> Option<Vec<u8>> {
+        // (a frame that does not have the layer on show)
+        if self.frames_layer != self.layer_place() {
+            return None;
+        }
         let f = self.frames.get(self.frame.min(self.frames.len().saturating_sub(1)))?;
         // (a turn or an inversion that is still being drawn is in the copy already)
-        encode_png(turn_pixels(pixels_of(f)?, turns_left(self.shown_turned, self.turned)), self.inverted != self.frames_inverted)
+        let mut b = turn_pixels(pixels_of(f)?, turns_left(self.shown_turned, self.turned));
+        if let Some((channel, _)) = self.channel_on() {
+            b = channels::channel_of(b, channel, self.frames_inverted);
+        }
+        encode_png(b, self.inverted != self.frames_inverted)
     }
 
     fn copy(&mut self, cx: &mut Context<Self>) {
-        if self.wait_for_image(ImageAction::Copy) {
+        if self.wait_for_image(ImageAction::Copy, cx) {
             return;
         }
         if let Some(png) = self.png_bytes() {
@@ -689,7 +1046,7 @@ impl ImageView {
     }
 
     fn save_png(&mut self, cx: &mut Context<Self>) {
-        if self.wait_for_image(ImageAction::SavePng) {
+        if self.wait_for_image(ImageAction::SavePng, cx) {
             return;
         }
         let Some(png) = self.png_bytes() else { return };
@@ -716,6 +1073,22 @@ impl ImageView {
         }));
     }
 
+    fn max_side(&self) -> u32 {
+        if self.pane.is_some() { PANE_SIDE } else { MAX_SIDE }
+    }
+
+    /// The window, or the box in the preview pane.
+    fn room(&self, window: &Window) -> (f32, f32) {
+        self.pane.map_or_else(|| area_of(window), |(size, _)| size)
+    }
+
+    /// Where the picture stands: the window without the player's strip and the layers' bar, which are under it and never on it.
+    fn area(&self, window: &Window) -> (f32, f32) {
+        let (w, h) = self.room(window);
+        let bar = if self.layers.is_some() { Layers::bar_height(h) } else { 0. };
+        (w, (h - bar - self.below()).max(1.))
+    }
+
     /// Şu anki ölçek, sığdırma ölçeği ve gösterilen boyut.
     fn layout(&self, area: (f32, f32)) -> Option<(f32, f32, (f32, f32))> {
         let dims = self.dims?;
@@ -732,24 +1105,46 @@ fn area_of(window: &Window) -> (f32, f32) {
 
 impl Render for ImageView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let light = cx.global::<LookSettings>().look_image_theme == LookImageTheme::Light;
-        let (bg, fg) = if light { (rgb(0xf3f3f3), rgb(0x1a1a1a)) } else { (rgb(0x1c1c1c), rgb(0xf0f0f0)) };
-        let area = area_of(window);
+        let p = crate::theme::Palette::for_window(window);
+        let light = if self.pane.is_some() { !p.dark } else { cx.global::<LookSettings>().look_image_theme == LookImageTheme::Light };
+        let (bg, fg): (Hsla, Hsla) = match self.pane {
+            Some((_, bg)) => (bg, p.text),
+            None if light => (rgb(0xf3f3f3).into(), rgb(0x1a1a1a).into()),
+            None => (rgb(0x1c1c1c).into(), rgb(0xf0f0f0).into()),
+        };
+        let area = self.area(window);
         let layout = self.layout(area);
+        if let Some((zoom, fit, _)) = layout {
+            self.shape_player(zoom, fit, window, cx);
+        }
+        let quick = self.quick(cx);
         if let Some((_, _, shown)) = layout {
             self.offset = zoom::clamp_offset(self.offset, shown, area);
         }
         let (ox, oy) = self.offset;
-        let image = self.frames.get(self.frame).cloned().or_else(|| self.thumb.clone());
+        let quick = quick.or_else(|| self.standing(cx));
+        let channel = self.channel_picture().filter(|_| quick.is_none());
+        let see_through = quick.as_ref().map_or(self.has_alpha && channel.is_none(), |shot| shot.see_through);
+        // (a frame of another size than the rest keeps its own proportions inside the film's)
+        let fit_picture = if quick.is_some() { ObjectFit::Contain } else { ObjectFit::Fill };
+        let image = quick.map(|shot| shot.image.clone()).or(channel).or_else(|| self.frames.get(self.frame).cloned()).or_else(|| self.thumb.clone());
         let label = self.label_until.filter(|t| Instant::now() < *t).and(layout).map(|(z, ..)| format!("{:.0}%", z * 100.0));
+        // (while the file itself has no picture yet, that is said below)
+        let moving = self.player.as_ref().is_some_and(|p| p.read(cx).moving());
+        let slow = !moving && self.layers.as_ref().is_some_and(Layers::slow) && (self.thumb.is_some() || !self.frames.is_empty());
+        let label = if slow { Some(t!("Yükleniyor…").to_owned()) } else { label };
+        // (a file with layers says it in their bar)
+        let label = label.or_else(|| self.channel_note().filter(|_| self.layers.is_none()).map(|n| n.to_string()));
 
         let mut root = div()
             .id("look-image")
             .relative()
-            .size_full()
+            .w_full()
+            .h(px(area.1))
             .overflow_hidden()
-            .bg(bg)
-            .on_scroll(cx.listener(|v, ev: &ScrollEvent, window, cx| {
+            .bg(bg);
+        if self.pane.is_none() {
+            root = root.on_scroll(cx.listener(|v, ev: &ScrollEvent, window, cx| {
                 // çentik: Windows'ta 3 satır (yumuşak kaydırma bunu parçalara bölerek gönderir);
                 // dokunmatik yüzeyin piksel kaydırmasında ~100 piksel
                 let dy = match ev.delta {
@@ -760,7 +1155,7 @@ impl Render for ImageView {
                 if dy == 0.0 {
                     return;
                 }
-                let area = area_of(window);
+                let area = v.area(window);
                 let Some((z, fit, _)) = v.layout(area) else { return };
                 let nz = zoom::step(z, fit, dy);
                 let cursor = (f32::from(ev.position.x), f32::from(ev.position.y));
@@ -770,6 +1165,7 @@ impl Render for ImageView {
                 cx.notify();
             }))
             .on_mouse_down(MouseButton::Left, cx.listener(|v, ev: &MouseDownEvent, _, cx| {
+                v.pressed_at = Some((f32::from(ev.position.x), f32::from(ev.position.y)));
                 if ev.click_count == 2 {
                     v.zoom = None;
                     v.show_label(cx);
@@ -778,7 +1174,15 @@ impl Render for ImageView {
                 }
                 v.drag = Some(((f32::from(ev.position.x), f32::from(ev.position.y)), v.offset));
             }))
-            .on_mouse_up(MouseButton::Left, cx.listener(|v, _: &MouseUpEvent, _, _| v.drag = None))
+            .on_mouse_up(MouseButton::Left, cx.listener(|v, ev: &MouseUpEvent, _, cx| {
+                v.drag = None;
+                // A click on the film plays and stops it, as on a video. One that moved has dragged a zoomed picture about. (The second
+                // click of a double click undoes the first, so a double click only fits the picture to the window.)
+                let still = v.pressed_at.take().is_some_and(|(x, y)| (f32::from(ev.position.x) - x).abs() + (f32::from(ev.position.y) - y).abs() < 4.);
+                if let Some(player) = v.player.clone().filter(|_| still) {
+                    player.update(cx, |p, cx| p.toggle(cx));
+                }
+            }))
             .on_mouse_move(cx.listener(|v, ev: &MouseMoveEvent, _, cx| {
                 if let Some((start, from)) = v.drag {
                     if ev.pressed_button != Some(MouseButton::Left) {
@@ -789,9 +1193,10 @@ impl Render for ImageView {
                     cx.notify();
                 }
             }));
+        }
 
         if let (Some(img_src), Some((_, _, shown))) = (image, layout) {
-            if self.has_alpha && !self.inverted {
+            if see_through && !self.inverted {
                 root = root.child(
                     div()
                         .absolute()
@@ -805,7 +1210,7 @@ impl Render for ImageView {
                         .children(checker_tiles(shown, !light)),
                 );
             }
-            root = root.child(gpui::img(img_src).absolute().left(px(ox)).top(px(oy)).w(px(shown.0)).h(px(shown.1)).object_fit(ObjectFit::Fill));
+            root = root.child(gpui::img(img_src).absolute().left(px(ox)).top(px(oy)).w(px(shown.0)).h(px(shown.1)).object_fit(fit_picture));
         } else if let State::Failed(e) = &self.state {
             root = root.child(
                 v_flex()
@@ -843,9 +1248,20 @@ impl Render for ImageView {
                     .children(self.exif.iter().map(|(k, v)| h_flex().gap_2().child(div().opacity(0.7).child(k.clone())).child(v.clone()))),
             );
         }
-        root.when(matches!(self.state, State::Loading) && self.thumb.is_none(), |d| {
+        let root = root.when(matches!(self.state, State::Loading) && self.thumb.is_none() && self.frames.is_empty(), |d| {
             d.child(div().absolute().inset_0().flex().items_center().justify_center().text_color(fg).opacity(0.6).child(t!("Yükleniyor…")))
-        })
+        });
+        let strip = self.player.clone().filter(|_| self.pane.is_none()).map(|p| crate::sequence::bar::bar(&p, light, area.0, cx));
+        if self.layers.is_none() {
+            return v_flex().size_full().bg(bg).child(root).children(strip).into_any_element();
+        }
+        let (colors, accent) = ((bg, fg), (p.accent, p.accent_text));
+        // (the pane's colour lets through what is under it, and under these is the picture)
+        let cover = if self.pane.is_some() { Hsla { a: 1.0, ..p.window_bg } } else { bg };
+        let all = self.all_layers((cover, fg), accent, cx);
+        let bar = self.layer_bar(self.room(window), colors, accent, cx);
+        // (the picture's part begins at the window's corner, as it does without a bar: the wheel and the drag count from there)
+        v_flex().relative().size_full().children(self.measure_pane(cx)).child(root.flex_1().min_h_0().children(all)).children(strip).children(bar).into_any_element()
     }
 }
 

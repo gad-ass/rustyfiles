@@ -6,4 +6,6 @@ pub mod guest;
 pub mod hook;
 pub mod win;
 pub mod decode;
+pub mod exr;
+pub mod frame;
 pub mod pdf;

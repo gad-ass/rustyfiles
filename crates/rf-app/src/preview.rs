@@ -18,6 +18,9 @@ use crate::theme::{self, Palette};
 // the same pane laid out for a wide and low box (setting preview_position = bottom)
 #[path = "preview_wide.rs"]
 mod wide;
+// a frame of an image sequence plays the sequence
+#[path = "preview_film.rs"]
+mod film;
 #[path = "preview_histogram.rs"]
 mod histogram;
 
@@ -80,6 +83,8 @@ pub struct Preview {
     scroll: ScrollHandle,
     /// The selected PDF drawn here (setting `preview_pdf_own`) instead of by the installed PDF program's preview handler.
     pdf: Option<(PathBuf, OwnPdf)>,
+    /// The selected EXR file with its layers, once it is known to have some (`None` inside: it has none, or they are still asked for).
+    exr: Option<(PathBuf, Option<Entity<crate::look::viewers::image::ImageView>>, Task<()>)>,
     /// What the hosted preview handler currently shows: (file, screen rect).
     host: Option<(PathBuf, [i32; 4])>,
     /// Pane hidden or covered by a dialog/flyout: the host window must not show.
@@ -93,6 +98,7 @@ pub struct Preview {
     large: bool,
     /// Quick Look: size of the visual box (measured while painting).
     ql_box: std::cell::Cell<(f32, f32)>,
+    film: Option<film::Film>,
     /// Archive top level / shortcut target for the current target.
     extra: Option<(PathBuf, Extra)>,
     _extra_task: Option<Task<()>>,
@@ -477,6 +483,7 @@ impl Preview {
             target: None,
             text: None,
             pdf: None,
+            exr: None,
             spans: None,
             folder_size: None,
             refreshed: false,
@@ -493,6 +500,7 @@ impl Preview {
             _visibility_sub: None,
             large: false,
             ql_box: Default::default(),
+            film: None,
             extra: None,
             _extra_task: None,
             player: None,
@@ -667,6 +675,7 @@ impl Preview {
         let real = self.real_of(&path);
         let pdf = self.own_pdf(real.as_ref(), &e, p.hover, cx);
         let handler = pdf.is_none() && !self.is_hidden() && real.is_some() && self.wants_handler(&path, &e, cx);
+        let pdf = pdf.or_else(|| if handler { None } else { self.own_layers(real.as_ref(), &e, p.hover, cx) });
         let text = self.text.as_ref().filter(|(tp, _)| *tp == path).map(|(_, t)| t.clone());
         // audio / video: our player, as in the pane
         let playable = !handler && self.playable(&path, &e);
@@ -725,7 +734,8 @@ impl Preview {
                 .into_any_element()
         } else {
             self.hide_host();
-            let thumb = self.thumb_or_hold(&dir, &e, 1280, cx);
+            self.look_for_film(&path, &e, 1280, cx);
+            let thumb = self.film_picture(cx).or_else(|| self.thumb_or_hold(&dir, &e, 1280, cx));
             match thumb {
                 Some(im) => {
                     // fit by hand: GPUI sizes images by their aspect ratio from the width, which
@@ -788,6 +798,7 @@ impl Preview {
             // absolute child = a definite box, so `contain` fits instead of overflowing
             .child(div().flex_1().min_h_0().w_full().relative().overflow_hidden().child(div().absolute().inset_0().child(visual)))
             .when(playable, |c| c.child(self.render_player_bar(&p, video, cx)))
+            .children(self.film_bar(!p.dark, self.ql_box.get().0, cx))
             .child(
                 h_flex()
                     .w_full()
@@ -1376,6 +1387,35 @@ impl Preview {
         Some(div().size_full().overflow_hidden().rounded(theme::RADIUS).bg(bg).children(pages).into_any_element())
     }
 
+    /// An EXR file with more than one layer, with the bar of its layers under it as in DirectLook. None for every other file, and until the
+    /// layers are known: the picture then stands there as any other.
+    fn own_layers(&mut self, real: Option<&PathBuf>, e: &Entry, bg: Hsla, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let real = real.filter(|_| !e.is_dir() && !e.is_cloud_placeholder() && e.ext.eq_ignore_ascii_case("exr"))?;
+        if self.exr.as_ref().is_none_or(|(p, ..)| p != real) {
+            let path = real.clone();
+            let task = cx.spawn(async move |this, cx| {
+                // (stepping through a folder with the arrow keys does not open every file on the way)
+                cx.background_executor().timer(std::time::Duration::from_millis(120)).await;
+                let asked = path.clone();
+                let Some(layers) = cx.background_spawn(async move { crate::look::viewers::image::open_layers(&asked) }).await else { return };
+                let _ = this.update(cx, |v, cx| {
+                    let view = crate::look::viewers::image::pane_view(path, layers, bg, cx);
+                    if let Some((_, shown, _)) = &mut v.exr {
+                        *shown = Some(view);
+                        cx.notify();
+                    }
+                });
+            });
+            self.exr = Some((real.clone(), None, task));
+        }
+        let view = self.exr.as_ref()?.1.clone()?;
+        self.hide_host();
+        // (it was counted from the thumbnail: wrong for another layer or channel, and standing still under a film)
+        self.histogram = None;
+        self.play_layers_in(&view, cx);
+        Some(div().size_full().overflow_hidden().rounded(theme::RADIUS).child(view).into_any_element())
+    }
+
     /// Whether `path` should go to a Windows preview handler (Office, PDF, video, fonts…):
     /// everything we don't preview ourselves, when a handler is registered.
     fn wants_handler(&mut self, path: &Path, e: &Entry, cx: &mut Context<Self>) -> bool {
@@ -1587,7 +1627,9 @@ impl Preview {
             let _ = this.update(cx, |_, cx| cx.notify());
         }));
         self.stop_player();
+        self.film = None;
         self.pdf = None;
+        self.exr = None;
         self._autoplay_task = None;
         self._task = None;
         self.ts_video = None;
@@ -2119,6 +2161,8 @@ impl Preview {
         // The picture's height at the right: dragged from the line under it (issue 1133); a document page starts taller than a picture.
         let picture_default = if handler || pdf.is_some() { rf_core::previewpane::PICTURE_HANDLER_DEFAULT_H } else { rf_core::previewpane::PICTURE_DEFAULT_H };
         let picture_h = rf_core::previewpane::stored_picture_height(cx.global::<crate::settings::Settings>().preview_picture_height, picture_default);
+        // (after the height: the layers' bar takes its room from the picture, so nothing below moves when it comes)
+        let pdf = pdf.or_else(|| if handler { None } else { self.own_layers(real.as_ref(), &e, p.hover, cx) });
         let visual_box: AnyElement = if video_on {
             // our player draws the video here (its own window, kept over this box)
             let me = cx.entity().downgrade();
@@ -2172,7 +2216,12 @@ impl Preview {
                 };
                 pane_picture_px(logical * window.scale_factor())
             };
-            let thumb = self.thumb_or_hold(&dir, &e, want, cx);
+            self.look_for_film(&path, &e, want, cx);
+            let film = self.film_picture(cx);
+            if let Some(im) = &film {
+                self.film_histogram(im, cx);
+            }
+            let thumb = film.or_else(|| self.thumb_or_hold(&dir, &e, want, cx));
             // Settings › "Windows' icons while pictures load" › "Preview pane": what has no picture shows Windows' own big icon for its
             // type (a folder's, a program's own), as Explorer's preview pane does, instead of ours
             let preview_win_icons = cx.global::<crate::settings::Settings>().effective_windows_preview_icons().applies(e.is_dir());
@@ -2207,6 +2256,7 @@ impl Preview {
         // A horizontal line under the picture starts a drag that makes the picture taller or shorter (issue 1133). Where the picture
         // fills the pane (no file details) there is no line: it already takes the pane's whole height.
         let resizable_picture = !fill && !text_only;
+        let pane_w = cx.global::<crate::settings::Settings>().preview_width - 24.;
         col = col
             .when(!text_only, |c| {
                 if !resizable_picture {
@@ -2226,6 +2276,8 @@ impl Preview {
                     )
                 }
             })
+            // (right under the picture: the histogram comes and goes with the film, and the controls stay under the pointer)
+            .children(self.film_bar(!p.dark, pane_w, cx))
             .when(matches!(cat, Category::Image) && !handler, |c| {
                 c.children(self.histogram.as_ref().and_then(|h| h.chart(&p)))
             })
