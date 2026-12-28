@@ -901,6 +901,8 @@ impl Render for LookWindow {
             .text_color(p.text)
             .when(!overlay, |d| d.bg(p.window_bg))
             .when_some(cx.global::<LookSettings>().look_backdrop_color, |d, c| d.bg(rgb(c)))
+            // (the first child: it hears the wheel's press before everything else)
+            .children(rf_ui::wheel_pan::in_window(window, cx))
             .child(selection.clone())
             .on_mouse_move(cx.listener(|v, ev: &MouseMoveEvent, window, cx| v.pointer_moved(ev.position, window, cx)))
             .on_key_down(cx.listener(move |v, ev: &KeyDownEvent, window, cx| {

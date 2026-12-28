@@ -150,12 +150,12 @@ fn pointer_moved(path: &Path, x: f32, cx: &mut App) {
     if !h.open {
         return;
     }
+    let slides = !h.none && h.step() != before;
     let serial = h.serial;
-    // (the details card stands over the pictures one goes through: it comes back once the pointer rests, issue 7379)
-    if !h.none && h.step() != before {
-        crate::hover_tip::moved(path, cx);
-    }
     next_frame(serial, cx);
+    if slides {
+        crate::hover_tip::slide(cx);
+    }
 }
 
 impl Hovered {

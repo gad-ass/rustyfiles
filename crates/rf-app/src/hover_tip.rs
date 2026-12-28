@@ -31,9 +31,9 @@ pub enum TipInput<K> {
     /// The pointer left this item. Ignored when it is already on another one: the toolkit may report the new item's enter
     /// before the old item's leave, and that leave must not cancel the new item's wait.
     Leave(K),
-    /// The pointer goes on moving over this item, whose picture follows it (`flip_tiles`): the card is in the way until it rests again.
-    Moved(K),
     Press,
+    /// The pointer slides over the item it is on, which shows something as it goes (a video's pictures, `flip_tiles`).
+    Slide,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,12 +84,12 @@ impl<K: Clone + PartialEq> HoverTipMachine<K> {
                 self.suppressed = self.on_item.clone();
                 self.hide()
             }
-            TipInput::Moved(k) => {
-                if self.on_item.as_ref() != Some(&k) || self.suppressed.as_ref() == Some(&k) {
-                    return TipOutput::Nothing;
-                }
+            // The card covered the pictures (issue 7379): it goes, and waits for the pointer to rest again.
+            TipInput::Slide => {
                 let out = self.hide();
-                self.dwell = Some((k, now_ms.saturating_add(DWELL_MS)));
+                if let Some(k) = self.on_item.clone().filter(|k| self.suppressed.as_ref() != Some(k)) {
+                    self.dwell = Some((k, now_ms.saturating_add(DWELL_MS)));
+                }
                 out
             }
             TipInput::Leave(k) => {
@@ -431,14 +431,6 @@ pub fn hover_leave(key: ItemTipKey, cx: &mut App) {
     }
 }
 
-/// The pointer moves over the item at `path`, whose picture follows it (see `TipInput::Moved`).
-pub fn moved(path: &std::path::Path, cx: &mut App) {
-    let Some(host) = cx.try_global::<HoverTipHost>() else { return };
-    if let Some(key) = host.machine.on_item.clone().filter(|k| std::path::Path::new(&k.1) == path) {
-        feed(TipInput::Moved(key), cx);
-    }
-}
-
 pub fn update_media(path: &PathBuf, media: Vec<(&'static str, String)>, cx: &mut App) {
     if !cx.has_global::<HoverTipHost>() {
         return;
@@ -488,6 +480,13 @@ pub fn update_folder_size(path: &PathBuf, size: Option<String>, cx: &mut App) {
 pub fn press(cx: &mut App) {
     if cx.has_global::<HoverTipHost>() {
         feed(TipInput::Press, cx);
+    }
+}
+
+/// The pointer slides over the item it is on (see `TipInput::Slide`).
+pub fn slide(cx: &mut App) {
+    if cx.has_global::<HoverTipHost>() {
+        feed(TipInput::Slide, cx);
     }
 }
 
@@ -1081,6 +1080,24 @@ mod tests {
         assert_eq!(m.tick(3 * D), TipOutput::Nothing);
     }
 
+    /// Issue 7379: the card is away while the pointer slides over a video, and back once it rests there.
+    #[test]
+    fn sliding_over_an_item_hides_its_card_until_the_pointer_rests() {
+        let mut m = HoverTipMachine::new();
+        m.input(0, TipInput::Item(Some(1)));
+        assert_eq!(m.tick(D), TipOutput::Show(1));
+        assert_eq!(m.input(D + 10, TipInput::Slide), TipOutput::Hide);
+        assert_eq!(m.input(D + 50, TipInput::Slide), TipOutput::Nothing);
+        assert_eq!(m.tick(D + 10 + D), TipOutput::Nothing, "it slid on meanwhile");
+        assert_eq!(m.tick(D + 50 + D), TipOutput::Show(1));
+        // a click took the card away: sliding does not bring it back; nor is there one with the pointer on nothing
+        m.input(3 * D, TipInput::Press);
+        assert_eq!(m.input(3 * D + 10, TipInput::Slide), TipOutput::Nothing);
+        assert_eq!(m.deadline(), None);
+        let mut away = HoverTipMachine::<i32>::new();
+        assert_eq!((away.input(0, TipInput::Slide), away.deadline()), (TipOutput::Nothing, None));
+    }
+
     #[test]
     fn moving_to_another_item_hides_at_once_and_waits_the_dwell_again() {
         let mut m = HoverTipMachine::new();
@@ -1123,23 +1140,6 @@ mod tests {
         // the real leave of item 2 still counts
         assert_eq!(m.input(2 * D + 30, TipInput::Leave(2)), TipOutput::Nothing);
         assert_eq!(m.tick(2 * D + 150), TipOutput::Hide);
-    }
-
-    /// Issue 7379: the card stood over the pictures of a video the pointer slid over.
-    #[test]
-    fn moving_over_a_video_hides_the_card_until_the_pointer_rests() {
-        const D: u64 = super::DWELL_MS;
-        let mut m = super::HoverTipMachine::<u32>::new();
-        m.input(0, TipInput::Item(Some(1)));
-        assert_eq!(m.input(D - 10, TipInput::Moved(1)), TipOutput::Nothing);
-        assert_eq!(m.tick(D), TipOutput::Nothing, "still moving");
-        assert_eq!(m.tick(2 * D), TipOutput::Show(1));
-        assert_eq!(m.input(2 * D + 5, TipInput::Moved(1)), TipOutput::Hide);
-        assert_eq!(m.tick(3 * D + 5), TipOutput::Show(1), "it rested again");
-        assert_eq!(m.input(3 * D + 10, TipInput::Moved(2)), TipOutput::Nothing, "not the item under the pointer");
-        m.input(3 * D + 20, TipInput::Press);
-        m.input(3 * D + 30, TipInput::Moved(1));
-        assert_eq!(m.tick(9 * D), TipOutput::Nothing, "pressed: no card for this item");
     }
 
     #[test]
