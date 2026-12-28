@@ -87,12 +87,18 @@ pub(super) struct DropPreview {
 }
 
 impl Workspace {
-    /// The bar, when Settings has it on (not in the Open / Save dialog).
-    pub(super) fn render_bookmarks_bar(&mut self, p: &Palette, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// Whether this window has the bar: the setting is on, and in the Open / Save dialog its own setting too.
+    pub(super) fn has_bookmarks_bar(&self, cx: &App) -> bool {
         let s = cx.global::<crate::settings::Settings>();
-        if !s.bookmarks_bar || self.picker.is_some() {
+        s.bookmarks_bar && (self.picker.is_none() || s.bookmarks_bar_in_dialogs)
+    }
+
+    /// The bar, when `has_bookmarks_bar`.
+    pub(super) fn render_bookmarks_bar(&mut self, p: &Palette, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.has_bookmarks_bar(cx) {
             return None;
         }
+        let s = cx.global::<crate::settings::Settings>();
         let explorer_look = s.windows_file_explorer_theme;
         let live = s.bookmarks_live_drag;
         let m = Measures::now(window, cx);
@@ -503,27 +509,39 @@ impl Workspace {
     pub(super) fn open_bookmark(&mut self, target: &str, new_tab: Option<bool>, window: &mut Window, cx: &mut Context<Self>) {
         match bookmarks::local_path(target) {
             Some(path) => {
+                // The Open / Save dialog has no tabs to add, and a file there is what is being chosen, not something to start.
+                let dialog = self.picker.is_some();
+                let new_tab = new_tab.filter(|_| !dialog);
                 // Probe and shell-open off the UI thread so unreachable shares or slow disks never freeze the window.
                 let target_tab = new_tab.is_none().then(|| {
                     let tab = self.active_tab();
                     (tab.downgrade(), tab.read(cx).location().clone())
                 });
                 let probe = path.clone();
-                let opened = cx.background_spawn(async move {
-                    if probe.is_file() {
+                let is_file = cx.background_spawn(async move {
+                    let is_file = probe.is_file();
+                    if is_file && !dialog {
                         if let Err(e) = rf_win::shell::open(&probe) {
                             log::warn!("bookmark: {e:#}");
                         }
-                        true
-                    } else {
-                        false
                     }
+                    is_file
                 });
                 cx.spawn_in(window, async move |this, cx| {
-                    if opened.await {
+                    let is_file = is_file.await;
+                    if is_file && !dialog {
                         return;
                     }
                     let _ = this.update_in(cx, |ws, window, cx| {
+                        if is_file {
+                            if let Some((tab, start_loc)) = target_tab
+                                && let Some(tab) = tab.upgrade()
+                                && tab.read(cx).location() == &start_loc
+                            {
+                                crate::picker::pick_address_file(ws, tab, path, window, cx);
+                            }
+                            return;
+                        }
                         let loc = Location::Path(path);
                         if let Some(shift) = new_tab {
                             ws.open_tab_as_set(loc, shift, window, cx);

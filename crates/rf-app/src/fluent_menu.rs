@@ -1065,6 +1065,13 @@ fn sync_popups(view: &Entity<MenuView>, cx: &mut App) -> bool {
     true
 }
 
+/// Whether Windows is asked to round a menu's window: an opaque one, on Windows 11, which does not round a popup window unasked.
+/// The plain menu (the Black theme without glass, a Windows 11 without materials) is opaque too and was never asked: the desktop's
+/// right-click menu had square corners.
+fn windows_rounds(surface: Popup, os_corners: bool, build: u32) -> bool {
+    build >= 22000 && (surface == Popup::Plain || (surface == Popup::Card && os_corners))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn open_level(
     view: Entity<MenuView>,
@@ -1108,7 +1115,7 @@ fn open_level(
         if replaces {
             rf_win::window::set_no_transitions(hwnd);
         }
-        if surface == Popup::Card && os_corners {
+        if windows_rounds(surface, os_corners, rf_win::osver::build()) {
             rf_win::window::set_rounded_no_border(hwnd);
         }
         if passive {
@@ -2693,6 +2700,18 @@ mod tests {
         assert_eq!(level_height(&rows(5, 2), false, &m), 12.0 + 5.0 * 34.0 + 2.0 * 9.0);
         assert_eq!(Item::Separator.height(&m), 9.0);
         assert_eq!(rows(1, 0)[0].height(&m), 34.0);
+    }
+
+    #[test]
+    fn every_opaque_menu_window_is_rounded_on_windows_11() {
+        use super::windows_rounds;
+        use rf_ui::look::Popup;
+        assert!(windows_rounds(Popup::Plain, false, 22631));
+        assert!(windows_rounds(Popup::Card, true, 22000));
+        // a see-through card clears its own corners; glass and the system materials are rounded elsewhere
+        assert!(!windows_rounds(Popup::Card, false, 22631));
+        assert!(!windows_rounds(Popup::Acrylic, false, 22631));
+        assert!(!windows_rounds(Popup::Plain, false, 19045));
     }
 
     /// Issue 1877: the opaque panel's `border_1` sits inside its popup window, so a window opened at `level_height`

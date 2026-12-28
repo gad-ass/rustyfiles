@@ -1295,12 +1295,15 @@ pub struct Settings {
     pub sidebar_rail: bool,
     /// The strip opens into the full sidebar, over the files, while the pointer rests on it.
     pub sidebar_rail_opens_on_hover: bool,
+    /// The sidebar goes from the top of the window to the bottom, with the tabs and the address row beside it instead of over it (off;
+    /// issue 3576). The narrow strip of icons stays under them: its panel opens over the list.
+    pub sidebar_full_height: bool,
     /// Pane widths (drag the pane edge to resize).
     pub sidebar_width: f32,
     /// Width used only while the Windows File Explorer look is enabled.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub explorer_sidebar_width: Option<f32>,
-    /// Sidebar sections the user turned off ("drives", "devices", "cloud", "libraries", "network", "tags").
+    /// Sidebar sections the user turned off ("home", "drives", "devices", "cloud", "libraries", "network", "tags", "recycle").
     pub sidebar_hidden: Vec<String>,
     /// Set once a build where "devices" has a switch of its own has read the file (see `migrate`).
     pub sidebar_devices_split: bool,
@@ -1427,6 +1430,9 @@ pub struct Settings {
     /// The file's details under its preview (type, size, dates, location, the hash button). Asked for on the rustyfiles Discord: "Hope
     /// the Properties can have an option to hide".
     pub preview_details: bool,
+    /// An RGB histogram of the picture displayed in the right pane.
+    #[serde(skip_serializing_if = "is_false")]
+    pub preview_histogram: bool,
     /// The preview pane lists what is in the selected folder (issue 4163). Off.
     pub preview_folder_contents: bool,
     pub preview_autoplay_video: bool,
@@ -1949,6 +1955,8 @@ pub struct Settings {
     pub windows_preview_icons: Option<PlaceholderIconsPref>,
     /// The bookmarks bar under the address bar (`bookmarks`, issue 694).
     pub bookmarks_bar: bool,
+    /// The bar in the Open / Save dialogs too (off; it needs `bookmarks_bar`).
+    pub bookmarks_bar_in_dialogs: bool,
     /// A bookmark dragged along the bar takes its new place while it is dragged, the others making room, as tabs do in a browser,
     /// instead of a line where it will go.
     pub bookmarks_live_drag: bool,
@@ -2033,6 +2041,11 @@ pub struct Settings {
     /// Home's recent list also shows the files that arrived lately: new in Downloads, or copied onto this PC (issue 421); off, only
     /// what was opened (issue 563).
     pub recent_arrivals: bool,
+    /// Skip matching files on Home only. Keep the list when switched off so a user can temporarily show everything.
+    pub recent_filter_enabled: bool,
+    pub recent_excluded_exts: String,
+    /// Paused entries stay in the list, in the same position, even when the whole filter is off.
+    pub recent_paused_exts: Vec<String>,
     /// A folder's tab shows its whole path (smaller, shortened from the front) instead of its name (issue 162).
     pub tab_shows_path: bool,
     /// Explorer windows that other programs open are closed and their place opened here (issue 37). Off by default; a new install's
@@ -2218,6 +2231,8 @@ pub struct Settings {
     pub sidebar_tree: bool,
     /// The tree opens the branch to the open folder, marks it and scrolls it into view after every navigation.
     pub sidebar_tree_follow: bool,
+    /// The pinned folders always show, without their heading, and each has an arrow that opens its subfolders in place. Off by default.
+    pub sidebar_pins_tree: bool,
     /// Text typed into the address field that names no place that exists is tried as a program (`cmd`, `wt`, `"C:\Tools\x.exe" /s`) and
     /// started in the open folder, as Explorer does (see `workspace/address_cmd.rs`). On by default, as in Explorer (the issue that asked
     /// for it expects it to work); only a name that IS a program on the search path starts anything, and the switch turns it off.
@@ -2625,6 +2640,10 @@ pub struct Settings {
     pub dock_icon_gap: u8,
     /// The size of the window previews over the Dock's icons, in percent of the normal (issue 463): 80, 100, 130 or 160.
     pub dock_preview_size: u8,
+    /// Time on a running app's icon before the first preview opens (0 to 500 ms).
+    pub dock_preview_open_ms: u16,
+    /// Time on another app's icon before the preview switches (0 to 200 ms).
+    pub dock_preview_switch_ms: u16,
     /// How long the hover preview stays after the pointer leaves the icon or the preview, in ms (220 to 500; default 300; issue 6202).
     /// Clamped above `SWAP_MS` (200) where it is applied so an open preview does not close before a swap.
     pub dock_preview_close_ms: u16,
@@ -3023,6 +3042,7 @@ impl Default for Settings {
             sidebar_open: true,
             sidebar_rail: false,
             sidebar_rail_opens_on_hover: true,
+            sidebar_full_height: false,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             sidebar_text_percent: 0,
             sidebar_icon_px: 16,
@@ -3274,6 +3294,7 @@ impl Default for Settings {
             windows_placeholder_icons: PlaceholderIconsPref::Off,
             windows_preview_icons: None,
             bookmarks_bar: false,
+            bookmarks_bar_in_dialogs: false,
             bookmarks_live_drag: true,
             bookmarks_bar_tab_height: false,
             show_overlays: true,
@@ -3308,6 +3329,9 @@ impl Default for Settings {
             pinch_zoom: false,
             swipe_history: false,
             recent_arrivals: true,
+            recent_filter_enabled: false,
+            recent_excluded_exts: ".lock".into(),
+            recent_paused_exts: Vec::new(),
             tab_shows_path: false,
             catch_explorer_windows: false,
             theme_folder: String::new(),
@@ -3316,6 +3340,7 @@ impl Default for Settings {
             before_bundle: None,
             tab_terminal_button: true,
             preview_details: true,
+            preview_histogram: false,
             preview_folder_contents: false,
             preview_autoplay_video: false,
             preview_autoplay_audio: false,
@@ -3386,6 +3411,7 @@ impl Default for Settings {
             sidebar_network_drives_apart: false,
             sidebar_tree: false,
             sidebar_tree_follow: true,
+            sidebar_pins_tree: false,
             address_commands: true,
             address_real_names: false,
             address_slashes: false,
@@ -3534,6 +3560,8 @@ impl Default for Settings {
             dock_edge_gap: 4,
             dock_icon_gap: 10,
             dock_preview_size: 100,
+            dock_preview_open_ms: 80,
+            dock_preview_switch_ms: 200,
             dock_preview_close_ms: 300,
             dock_preview_near: false,
             dock_ignored_apps: String::new(),
@@ -4661,6 +4689,28 @@ mod preview_prefetch_tests {
             let text = toml::to_string(&settings).unwrap();
             let loaded: Settings = toml::from_str(&text).unwrap();
             assert_eq!(loaded.preview_prefetch_jpeg, enabled);
+        }
+    }
+}
+
+#[cfg(test)]
+mod recent_filter_tests {
+    use super::Settings;
+
+    #[test]
+    fn filtering_is_opt_in_and_remembers_paused_extensions() {
+        assert!(!Settings::default().recent_filter_enabled);
+        let mut settings: Settings = toml::from_str("recent_arrivals = true").unwrap();
+        assert!(!settings.recent_filter_enabled);
+        assert_eq!(settings.recent_excluded_exts, ".lock");
+        settings.recent_excluded_exts = ".lock;.bak".into();
+        settings.recent_paused_exts = vec![".bak".into()];
+        for enabled in [true, false] {
+            settings.recent_filter_enabled = enabled;
+            let loaded: Settings = toml::from_str(&toml::to_string(&settings).unwrap()).unwrap();
+            assert_eq!(loaded.recent_filter_enabled, enabled);
+            assert_eq!(loaded.recent_excluded_exts, ".lock;.bak");
+            assert_eq!(loaded.recent_paused_exts, [".bak"]);
         }
     }
 }

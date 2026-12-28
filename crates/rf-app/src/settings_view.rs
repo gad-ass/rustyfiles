@@ -29,6 +29,7 @@ use crate::settings_nav::{self as nav, Cat, Place, Sub};
 use crate::t;
 use crate::look::config::LookSettings;
 use crate::theme::{self, Palette};
+use crate::places::recent_filter::Rules;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
@@ -2392,7 +2393,10 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
             .left_0()
             .size_full(),
         )
-        .child(nav)
+        .child(
+            // (the same scrollbar as the page's: with no wheel to turn, nothing showed that the list goes on)
+            div().relative().flex_shrink_0().h_full().child(nav).child(Scrollbar::vertical("settings-nav-scrollbar", &nav_scroll, ScrollbarMode::Always)),
+        )
         .child(
             v_flex().flex_1().min_w_0().h_full().when_some(summary_keys, |d, focus| {
                 let on_page = focus.clone();
@@ -4302,6 +4306,12 @@ fn glass_choice_label() -> String {
     format!("HyperGlass ({})", t!("yalnızca GPU"))
 }
 
+/// Whether the glass failed because Desktop Duplication answered DXGI_ERROR_UNSUPPORTED: Windows' answer to a program that runs
+/// on another graphics card than the one the screen hangs on (two-card laptops). The bare code said nothing to the reader (issue 7331).
+fn screen_is_on_the_other_card(why: &str) -> bool {
+    why.contains("0x887A0004")
+}
+
 fn backdrop_card(p: &Palette, s: &Settings) -> AnyElement {
     // On a Windows without materials (before Windows 11 22H2, issue 24) the windows are "Solid" whatever was chosen, and that is the
     // one choice shown: a list of four materials that all look the same would be a lie.
@@ -4353,7 +4363,11 @@ fn backdrop_card(p: &Palette, s: &Settings) -> AnyElement {
             notes.push(t!("Bu Windows sürümünde ya da ekran görüntüsü kenarlığı izni kapalıyken rustyfiles pencereleri ekran görüntülerinde, kayıtlarda ve ekran paylaşımında görünmez.").to_string());
         }
         if let Some(why) = crate::glass::failure() {
-            notes.push(t!("Cam başlatılamadı: {reason}. Akrilik kullanılıyor.").replace("{reason}", &why));
+            notes.push(if screen_is_on_the_other_card(&why) {
+                t!("HyperGlass ekranın canlı görüntüsünü alamadı, yerine Akrilik kullanılıyor. İki ekran kartlı dizüstülerde rustyfiles diğer kartta çalışınca böyle olur. Windows Ayarlar › Sistem › Ekran › Grafik bölümünde rustyfiles.exe dosyasını ekleyip “Güç tasarrufu” seçeneğini seçin, sonra oturumu kapatıp açın.").to_string()
+            } else {
+                t!("Cam başlatılamadı: {reason}. Akrilik kullanılıyor.").replace("{reason}", &why)
+            });
         }
     }
     shell(p)
@@ -5116,6 +5130,13 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         (ag(AppearanceGroup::Toolbar), card(
             p,
             L::Bookmark,
+            t!("Aç / Kaydet pencerelerinde yer imleri çubuğu"),
+            Some(t!("Yer imleri çubuğu açıkken diğer programların Aç ve Kaydet pencerelerinde de görünür")),
+            sw("bookmarks-dialogs", p, s.bookmarks_bar_in_dialogs, |s, v| s.bookmarks_bar_in_dialogs = v),
+        )),
+        (ag(AppearanceGroup::Toolbar), card(
+            p,
+            L::Bookmark,
             t!("Sürüklenen yer imine yer açılsın"),
             Some(t!("Sürüklenen yer imi yeni yerini hemen alır, diğerleri kayar (tarayıcı sekmeleri gibi)")),
             sw("bookmarks-live", p, s.bookmarks_live_drag, |s, v| s.bookmarks_live_drag = v),
@@ -5306,6 +5327,14 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             t!("Dar kenar çubuğu üzerine gelince açılsın"),
             Some(t!("Kapalıyken simge şeridi dar kalır ve üzerine gelinen simgenin adı gösterilir. Aç / Kaydet penceresinde de geçerlidir.")),
             sw("sidebar-rail-hover", p, s.sidebar_rail_opens_on_hover, |s, v| s.sidebar_rail_opens_on_hover = v),
+        )),
+        // (issue 3576)
+        (ag(AppearanceGroup::Sidebar), card(
+            p,
+            L::PanelLeft,
+            t!("Kenar çubuğu pencere boyunca"),
+            Some(t!("Kenar çubuğu pencerenin en üstünden en altına uzanır; sekmeler ve adres çubuğu yanında durur. Dar kenar çubuğunda geçerli değildir.")),
+            sw("sidebar-full-height", p, s.sidebar_full_height, |s, v| s.sidebar_full_height = v),
         )),
         (ag(AppearanceGroup::Files), card(
             p,
@@ -5739,6 +5768,13 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     )));
     v.push((ag(AppearanceGroup::Preview), card(
         p,
+        L::FileImage,
+        t!("Önizleme histogramı"),
+        Some(t!("Sağdaki bölmede önizleme piksellerinin RGB dağılımını gösterir")),
+        sw("preview-histogram", p, s.preview_histogram, |s, v| s.preview_histogram = v),
+    )));
+    v.push((ag(AppearanceGroup::Preview), card(
+        p,
         L::FolderOpen,
         t!("Önizlemede klasör içeriği"),
         Some(t!("Seçilen klasörün içindeki dosya ve klasörleri önizleme panelinde listeler")),
@@ -5840,7 +5876,7 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     let eject = s.sidebar_eject_button;
     let net_apart = s.sidebar_network_drives_apart;
     let recycle_place = s.sidebar_recycle_place;
-    let (tree_on, tree_follow) = (s.sidebar_tree, s.sidebar_tree_follow);
+    let (tree_on, tree_follow, pins_tree) = (s.sidebar_tree, s.sidebar_tree_follow, s.sidebar_pins_tree);
     let pp = *p;
     v.push((ag(AppearanceGroup::Sidebar), expander(
         "sidebar",
@@ -5852,6 +5888,11 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         move || {
             let shown = |k: &str| !hidden.iter().any(|h| h == k);
             vec![
+                // (issue 3576)
+                sub(&pp, t!("Ana Sayfa"), Some(t!("En üstteki satır; kapalıyken adres çubuğundaki ev düğmesi yine oraya götürür")), switch("sb-home-shown", &pp, shown("home"), {
+                    let on = shown("home");
+                    move |_, cx| settings::update(cx, |s| show_section(s, "home", !on))
+                })),
                 sub(&pp, t!("Kullanıcı klasörleri"), Some(t!("Masaüstü, İndirilenler, Belgeler, Resimler, Müzik ve Videolar sabitlenenlerden ayrı, kendi bölümlerinde")), switch("sb-user-folders", &pp, user_folders, move |_, cx| {
                     settings::update(cx, |s| s.sidebar_user_folders = !user_folders)
                 })),
@@ -5952,6 +5993,9 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 })),
                 sub(&pp, t!("Açık klasörü izle"), Some(t!("Gezindikçe ağaç, açık klasöre giden dalı açar, klasörü seçili gösterir ve görünür yere kaydırır")), switch("sb-tree-follow", &pp, tree_follow, move |_, cx| {
                     settings::update(cx, |s| s.sidebar_tree_follow = !tree_follow)
+                })),
+                sub(&pp, t!("Sabitlenen klasörler yerinde açılsın"), Some(t!("Sabitlenenler başlığı kalkar ve klasörler hep görünür; her birinin yanındaki ok alt klasörlerini yerinde açar")), switch("sb-pins-tree", &pp, pins_tree, move |_, cx| {
+                    settings::update(cx, |s| s.sidebar_pins_tree = !pins_tree)
                 })),
             ]
         },
@@ -6230,6 +6274,8 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     }
     let home_hidden = s.home_hidden.clone();
     let recent_arrivals = s.recent_arrivals;
+    let filter_enabled = s.recent_filter_enabled;
+    let recent_rules = Rules::read(&s.recent_excluded_exts, &s.recent_paused_exts);
     let split_drives = s.home_split_drives;
     v.push((AppearanceGroup::Home, card(
         p,
@@ -6269,6 +6315,13 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 Some(t!("İndirilenler'e yeni gelen ve bu bilgisayara kopyalanan dosyalar, açılmasalar da listede görünür. Kapalıyken yalnızca açtığınız öğeler.")),
                 switch("hm-recent-arrivals", &pp, recent_arrivals, move |_, cx| settings::update(cx, |s| s.recent_arrivals = !recent_arrivals)),
             ));
+            rows.push(sub(
+                &pp,
+                t!("Son kullanılanlarda dosya uzantılarını filtrele"),
+                Some(t!("Yalnızca Ana Sayfa'daki listeyi etkiler. Dosyalar klasörlerinde görünmeye devam eder.")),
+                switch("hm-recent-filter", &pp, filter_enabled, move |_, cx| settings::update(cx, |s| s.recent_filter_enabled = !filter_enabled)),
+            ));
+            rows.extend(recent_extension_rows(&pp, filter_enabled, &recent_rules));
             // the drives in groups, as This PC has them, each group on its own switch
             rows.push(sub(&pp, crate::i18n::t("Sürücüleri gruplara ayır"), Some(crate::i18n::t("Yerel diskler, çıkarılabilir sürücüler (USB, disk) ve ağ sürücüleri ayrı başlıklar altında gösterilir, Bu bilgisayar'daki gibi.")), switch("hm-split-drives", &pp, split_drives, move |_, cx| settings::update(cx, |s| s.home_split_drives = !split_drives))));
             // the drives as This PC's Details view lists them, a row each (2026-12-14)
@@ -6883,7 +6936,8 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 Kid::of(sub(
                     &pp,
                     t!("Videoların üzerinde kaydırarak gezin"),
-                    Some(t!("Izgarada işaretçiyi bir videonun kutucuğu üzerinde kaydırınca videoda ileri geri gidilir.")),
+                    // (issue 7180: the containers our own video reader opens, `video_thumb::handles`, and the codecs it does not decode)
+                    Some(t!("Izgarada işaretçiyi bir videonun kutucuğu üzerinde kaydırınca videoda ileri geri gidilir. MP4, M4V, MOV, 3GP, 3G2, MKV, WebM, TS, M2TS, MTS, AVI, MPG, MPEG, M2V, VOB ve MXF dosyalarında çalışır, WMV'de çalışmaz; Xvid ve DivX gibi eski kodlamalarda da resim gelmez.")),
                     switch("tile-flip", &pp, tile_flip, move |_, cx| settings::update(cx, |s| s.tile_flip = !tile_flip)),
                 )),
                 Kid::of(sub(
@@ -8949,6 +9003,70 @@ fn look(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     v
 }
 
+fn update_recent_rules(cx: &mut App, change: impl FnOnce(&mut Rules)) {
+    settings::update(cx, |s| {
+        let mut rules = Rules::read(&s.recent_excluded_exts, &s.recent_paused_exts);
+        change(&mut rules);
+        (s.recent_excluded_exts, s.recent_paused_exts) = rules.values();
+    });
+}
+
+fn add_recent_extensions(window: &mut Window, cx: &mut App) {
+    let ok = crate::prompt::Button::new(t!("Ekle"), crate::prompt::Kind::Primary, |text, _, cx| {
+        let added = normalize_exts(&text.unwrap_or_default());
+        if added.is_empty() || added.split(';').any(|ext| ext.ends_with('.') || ext.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])) {
+            return Err(t!("Geçerli bir dosya uzantısı girin.").to_string());
+        }
+        let current = &cx.global::<Settings>().recent_excluded_exts;
+        if added.split(';').all(|ext| current.split(';').any(|e| e == ext)) {
+            return Err(t!("Bu uzantılar zaten listede.").to_string());
+        }
+        update_recent_rules(cx, |rules| rules.add(&added));
+        Ok(())
+    });
+    crate::prompt::show(
+        t!("Dosya uzantısı ekle"),
+        Some(t!("Uzantıları virgülle ayırın. Örnek: .lock, .tmp, .bak").to_string()),
+        Some((String::new(), ".lock, .bak".to_string())),
+        vec![ok, crate::prompt::Button::cancel()],
+        window,
+        cx,
+    );
+}
+
+fn recent_extension_rows(p: &Palette, enabled: bool, rules: &Rules) -> Vec<AnyElement> {
+    let help = if enabled {
+        t!("Açık olan uzantılar gizlenir. Kapalı olanlar listede kalır.")
+    } else {
+        t!("Ana filtre kapalı. Seçimleriniz saklanır.")
+    };
+    let mut rows = vec![sub(
+        p,
+        t!("Son kullanılanlarda gizlenecek uzantılar"),
+        Some(help),
+        button("hm-recent-add", p, t!("Ekle"), add_recent_extensions),
+    )];
+    for (i, (ext, on)) in rules.entries.iter().enumerate() {
+        let active = *on;
+        let change = ext.clone();
+        let remove = ext.clone();
+        let controls = h_flex().gap_3().items_center()
+            .child(switch(("hm-recent-toggle", i), p, active, move |_, cx| {
+                update_recent_rules(cx, |r| r.set_active(&change, !active));
+            }))
+            .child(icon_button(("hm-recent-remove", i), p, L::X, t!("Listeden kaldır"), move |_, cx| {
+                update_recent_rules(cx, |r| r.remove(&remove));
+            }));
+        let hint = if enabled && !active {
+            rules.covered_by(ext).map(|other| format!("{} {other}", t!("Şu uzantı nedeniyle hâlâ gizli")))
+        } else {
+            None
+        };
+        rows.push(sub(p, ext, hint.as_deref(), controls.into_any_element()));
+    }
+    rows
+}
+
 /// "iso, .PSD ;; insv" → ".iso;.psd;.insv": dots added, lowercase, no duplicates.
 fn normalize_exts(text: &str) -> String {
     let mut out: Vec<String> = Vec::new();
@@ -9349,6 +9467,8 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     // (Explorer's own icon on the taskbar starts Explorer itself, which the switches above may not catch: issue 4618)
     #[cfg(windows)]
     out.push(crate::taskbar_pin::row(p, cx));
+    #[cfg(windows)]
+    out.push(crate::explorer_entry::row(p, cx));
     // The one switch for the jobs that need administrator rights (off by default; crate::admin_helper): Windows asks once when it is
     // turned on, and again when it is turned off (the helper and its task are removed then). Shown once a feature uses it
     // (`admin_helper::OFFERED`), or in a debug build, or when it is on already.
@@ -11712,6 +11832,14 @@ mod placement_tests {
 
 #[cfg(test)]
 mod bug_report_tests {
+    /// Issue 7331: the reason as the engine words it, from Windows' own error text.
+    #[test]
+    fn a_two_card_laptop_is_told_apart_from_other_glass_failures() {
+        let why = "screen capture stayed unavailable for 10 s: Desktop Duplication is not available: (0x887A0004)";
+        assert!(super::screen_is_on_the_other_card(why));
+        assert!(!super::screen_is_on_the_other_card("cannot create the D3D11 device: (0x887A0005)"));
+    }
+
     #[test]
     fn the_bug_form_comes_with_the_version_and_the_setup_filled_in() {
         let setup = super::setup_line(true, 26300, "x86_64", 150, "shell mode", "Glass", "tr");

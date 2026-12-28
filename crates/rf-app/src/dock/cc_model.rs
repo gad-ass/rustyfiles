@@ -992,12 +992,16 @@ pub fn signal_icon(bars: u8) -> L {
     network_icon(NetworkGlyph::WiFi(wifi_steps(bars)))
 }
 
-/// The Wi-Fi tile's symbol: off, on, or the strength of the network it is on.
-pub fn wifi_icon(s: &WifiSnapshot) -> L {
+/// The tile and connected row use the Dock's reading for the same network. A scan can be older or see a stronger access point.
+pub fn wifi_icon(s: &WifiSnapshot, net: Option<&NetworkSnapshot>) -> L {
     if s.power != Power::On {
         return L::WifiOff;
     }
-    s.connected().map_or(L::Wifi, |n| signal_icon(n.bars))
+    let connected = s.connected();
+    match net.map(|n| &n.link) {
+        Some(Link::WiFi { name, bars }) if connected.is_none_or(|n| &n.ssid == name) => signal_icon(*bars),
+        _ => connected.map_or(L::Wifi, |n| signal_icon(n.bars)),
+    }
 }
 
 pub fn volume_icon(g: VolumeGlyph) -> L {
@@ -1758,10 +1762,13 @@ mod tests {
         assert_eq!(wifi_text(&wifi(Power::On, &[]), Some(&on_wifi), TR).subtitle, "Ev");
         assert_eq!(wifi_text(&wifi(Power::On, &[]), Some(&net(Link::Ethernet, Reach::Internet)), TR).subtitle, "Bağlı değil");
         // the symbol: off, on, the strength of the network it is on
-        assert_eq!(wifi_icon(&wifi(Power::Off, &[])), L::WifiOff);
-        assert_eq!(wifi_icon(&wifi(Power::On, &[("Komşu", 5, false)])), L::Wifi);
-        assert_eq!(wifi_icon(&wifi(Power::On, &[("Ev", 2, true)])), L::WifiLow);
-        assert_eq!(wifi_icon(&wifi(Power::On, &[("Ev", 5, true)])), L::Wifi);
+        assert_eq!(wifi_icon(&wifi(Power::Off, &[]), Some(&on_wifi)), L::WifiOff);
+        assert_eq!(wifi_icon(&wifi(Power::On, &[("Komşu", 5, false)]), None), L::Wifi);
+        assert_eq!(wifi_icon(&wifi(Power::On, &[("Ev", 2, true)]), None), L::WifiLow);
+        assert_eq!(wifi_icon(&wifi(Power::On, &[("Ev", 5, true)]), None), L::Wifi);
+        assert_eq!(wifi_icon(&wifi(Power::On, &[]), Some(&on_wifi)), L::WifiHigh);
+        assert_eq!(wifi_icon(&wifi(Power::On, &[("Ev", 5, true)]), Some(&on_wifi)), L::WifiHigh);
+        assert_eq!(wifi_icon(&wifi(Power::On, &[("Yeni", 2, true)]), Some(&on_wifi)), L::WifiLow);
         assert_eq!([0u8, 1, 3, 5].map(signal_icon), [L::WifiZero, L::WifiLow, L::WifiHigh, L::Wifi]);
     }
 

@@ -1446,6 +1446,19 @@ pub(crate) fn copy_pending() -> bool {
     PENDING.load(std::sync::atomic::Ordering::SeqCst) > 0 && !rf_win::clipboard::can_paste()
 }
 
+/// Whether Paste is offered: there is something to paste, or a copy is still fetching it and the paste waits for that.
+///
+/// WHY not the clipboard alone: it is empty until the files are out, and nothing draws the toolbar again when they are, so its
+/// Paste button stayed dim after a copy out of an archive (issue 7159).
+pub(crate) fn can_paste() -> bool {
+    PENDING.load(std::sync::atomic::Ordering::SeqCst) > 0 || rf_win::clipboard::can_paste()
+}
+
+/// [`can_paste`] for a place that takes files only (a cloud folder): text or a picture on the clipboard does not count.
+pub(crate) fn can_paste_files() -> bool {
+    PENDING.load(std::sync::atomic::Ordering::SeqCst) > 0 || rf_win::clipboard::has_files()
+}
+
 /// Ctrl+C on items inside an archive: the clipboard is emptied at once (a quick paste must not
 /// paste what was there before), the items are extracted, then the copies go on the clipboard
 /// unless something else was copied meanwhile. Cut copies: the archive is left as it is.
@@ -1602,6 +1615,14 @@ fn names(paths: &[PathBuf]) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// Issue 7159: Paste is offered while a copy out of an archive is still fetching its files.
+    #[test]
+    fn paste_is_offered_while_a_copy_fetches_its_files() {
+        let pending = super::Pending::begin();
+        assert!(super::can_paste() && super::can_paste_files());
+        drop(pending);
+    }
+
     #[test]
     fn folders_on_a_server_and_in_an_archive_are_not_measured() {
         use std::path::Path;
