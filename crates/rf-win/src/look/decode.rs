@@ -295,6 +295,9 @@ fn with_image_crate_frames(
         let (width, height) = (frames[0].0.width, frames[0].0.height);
         return Ok(Decoded { source: DecodedSource::Image, frames, orientation: 1, exif: Vec::new(), width, height });
     }
+    if format == image::ImageFormat::OpenExr {
+        super::exr_strips::check(bytes)?;
+    }
     still_of(reader, format, max_side, default_orientation, resize, manage_jpeg)
 }
 
