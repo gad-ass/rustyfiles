@@ -159,6 +159,11 @@ pub trait Viewer: 'static {
     fn follows_files(&self) -> bool {
         false
     }
+    /// The plain keys (no Ctrl, Alt, Shift) this viewer does something with now, by GPUI's names: [`Viewer::on_key`] gets them, also from
+    /// the list the preview was opened from when that is switched on (`look_keys_from_list`). Asked at every draw: keep it cheap.
+    fn keys(&self, _cx: &App) -> Vec<&'static str> {
+        Vec::new()
+    }
     /// The keys the window does not use itself; true when the viewer used it.
     fn on_key(&mut self, _key: &str, _mods: &Modifiers, _window: &mut Window, _cx: &mut App) -> bool {
         false

@@ -393,22 +393,15 @@ impl Workspace {
         }
     }
 
-    /// The pointer, dragging something, is over the bookmark at place `k` among the others (`last`: the rightmost, which takes the
-    /// rest of the bar): once past its middle, what is dragged takes the place on its other side. (Past its middle, not just over
+    /// The pointer, dragging something, is over the bookmark at place `k` among the others (`last`: the one at the bar's end, which takes
+    /// the rest of the bar): once past its middle, what is dragged takes the place on its other side. (Past its middle, not just over
     /// it: bookmarks of different widths would otherwise trade places back and forth under a pointer that stands still.)
     fn bookmark_drop_over(&mut self, k: usize, last: bool, bounds: Bounds<Pixels>, pos: Point<Pixels>, cx: &mut Context<Self>) {
         let Some(pv) = self.bookmark_drop.as_mut() else { return };
-        if pos.y < bounds.top() - px(2.) || pos.y > bounds.bottom() + px(2.) || (k > 0 && pos.x < bounds.left()) || (!last && pos.x >= bounds.right()) {
+        if pos.y < bounds.top() - px(2.) || pos.y > bounds.bottom() + px(2.) {
             return;
         }
-        let middle = bounds.center().x;
-        let to = if k >= pv.to && pos.x > middle {
-            k + 1
-        } else if k < pv.to && pos.x < middle {
-            k
-        } else {
-            return;
-        };
+        let Some(to) = place_over(k, last, pv.to, bounds, pos.x, gpui::layout_rtl()) else { return };
         if to != pv.to {
             pv.to = to;
             cx.notify();
@@ -425,6 +418,7 @@ impl Workspace {
             Bookmark::Folder { children, .. } => crate::organizer::plural(children.len(), t!("1 yer imi"), t!("{n} yer imi")).into(),
         };
         let accent = p.accent;
+        let rtl = gpui::layout_rtl();
         let drag = BookmarkDrag {
             ix: i,
             name: name.clone().into(),
@@ -484,8 +478,8 @@ impl Workspace {
             // else a line where it will go, and the drop is the bookmark's
             None => button
                 .drag_over::<BookmarkDrag>(move |st, d: &BookmarkDrag, _, _| {
-                    // (moving right puts it after this one, moving left before it)
-                    if d.ix < i { st.border_r_2().border_color(accent) } else { st.border_l_2().border_color(accent) }
+                    // (moving on along the bar puts it after this one, moving back before it; a border is not mirrored right to left)
+                    if (d.ix < i) != rtl { st.border_r_2().border_color(accent) } else { st.border_l_2().border_color(accent) }
                 })
                 .on_drop(cx.listener(move |_, d: &BookmarkDrag, _, cx| {
                     cx.stop_propagation();
@@ -497,7 +491,7 @@ impl Workspace {
                         }
                     })
                 }))
-                .drag_over::<PinDrag>(move |st, _, _, _| st.border_l_2().border_color(accent))
+                .drag_over::<PinDrag>(move |st, _, _, _| if rtl { st.border_r_2() } else { st.border_l_2() }.border_color(accent))
                 .on_drop(cx.listener(move |_, d: &PinDrag, _, cx| {
                     cx.stop_propagation();
                     let b = Bookmark::for_path(&d.path);
@@ -863,10 +857,52 @@ fn bookmark_items(me: WeakEntity<Workspace>, list: &[Bookmark], cx: &App) -> Vec
         .collect()
 }
 
+/// The place what is dragged takes with the pointer at `x` over the bookmark at place `k` (`bounds`; `last`: nothing stands after it),
+/// when it has the place `to` now. `None`: it keeps it. The pointer's place is never mirrored, and right to left the bar runs to the
+/// left: measured from the left there, a bookmark moved on by one went to the bar's end and could not be brought back.
+fn place_over(k: usize, last: bool, to: usize, bounds: Bounds<Pixels>, x: Pixels, rtl: bool) -> Option<usize> {
+    let x = if rtl { bounds.left() + bounds.right() - x } else { x };
+    if (k > 0 && x < bounds.left()) || (!last && x >= bounds.right()) {
+        return None;
+    }
+    let middle = bounds.center().x;
+    if k >= to && x > middle {
+        Some(k + 1)
+    } else if k < to && x < middle {
+        Some(k)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{bookmarks_that_fit, end_along};
     use gpui::{Bounds, point, px, size};
+
+    #[test]
+    fn a_dragged_bookmark_follows_the_pointer_in_both_directions() {
+        use super::place_over;
+        use gpui::{Bounds, point, size};
+        // three other bookmarks, 100 wide, on a bar 300 wide; `at`: how far along the bar the pointer is
+        let over = |k: usize, to: usize, at: f32, rtl: bool| {
+            let left = if rtl { 200. - 100. * k as f32 } else { 100. * k as f32 };
+            let bounds = Bounds::new(point(px(left), px(0.)), size(px(100.), px(26.)));
+            place_over(k, k == 2, to, bounds, px(if rtl { 300. - at } else { at }), rtl)
+        };
+        for rtl in [false, true] {
+            // on past the first one's middle: after it, and not before that
+            assert_eq!(over(0, 0, 40., rtl), None, "{rtl}");
+            assert_eq!(over(0, 0, 60., rtl), Some(1), "{rtl}");
+            // the ones it is not over leave it where it is
+            assert_eq!(over(1, 0, 60., rtl), None, "{rtl}");
+            assert_eq!(over(2, 0, 60., rtl), None, "{rtl}");
+            // past the end of the last: the bar's end; and back again
+            assert_eq!(over(2, 1, 340., rtl), Some(3), "{rtl}");
+            assert_eq!(over(2, 3, 240., rtl), Some(2), "{rtl}");
+            assert_eq!(over(0, 1, 40., rtl), Some(0), "{rtl}");
+        }
+    }
 
     #[test]
     fn the_bookmarks_past_the_bars_end_go_behind_the_overflow_button() {

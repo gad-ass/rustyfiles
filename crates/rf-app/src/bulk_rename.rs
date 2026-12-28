@@ -1,5 +1,5 @@
 //! Bulk rename dialog card (Files' "Bulk rename", improved): find & replace (plain/regex),
-//! pattern with counter, case change, prefix/suffix. Live preview with conflict highlighting;
+//! pattern with counter, case change, prefix/suffix, or each name typed by hand. Live preview with conflict highlighting;
 //! Apply is disabled while any conflict exists. Renames run on a background thread using a
 //! swap-safe two-phase scheme (`rf_core::rename::plan`).
 //!
@@ -9,10 +9,10 @@
 #![allow(dead_code)]
 
 use crate::t;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-use rf_ui::input::{InputEvent, InputState};
+use rf_ui::input::{InputEvent, InputState, NextField, PreviousField};
 use rf_ui::{Icon, IconName as L, tokens::icon};
 use gpui::*;
 use rf_core::rename::{self, CaseKind, Mode, RenameError, RenameItem, RenameSpec};
@@ -30,6 +30,7 @@ enum Tab {
     Pattern,
     Case,
     Affix,
+    Manual,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,6 +39,7 @@ enum TabFocus {
     Pattern,
     Dialog,
     Prefix,
+    FirstName,
 }
 
 fn tab_focus_target(tab: Tab) -> TabFocus {
@@ -46,7 +48,24 @@ fn tab_focus_target(tab: Tab) -> TabFocus {
         Tab::Pattern => TabFocus::Pattern,
         Tab::Case => TabFocus::Dialog,
         Tab::Affix => TabFocus::Prefix,
+        Tab::Manual => TabFocus::FirstName,
     }
+}
+
+/// What a row of the Manual tab starts with: the name, without its extension unless that is renamed too.
+fn shown_name(item: &RenameItem, include_ext: bool) -> &str {
+    if include_ext { &item.name } else { rename::split_ext(&item.name, item.is_dir).0 }
+}
+
+/// A typed name after "Rename the extension too" was turned on (`include_ext`) or off: the item's own extension comes to its end, or the
+/// extension leaves it. What was typed before it stays.
+fn retyped(item: &RenameItem, typed: &str, include_ext: bool) -> String {
+    if include_ext { format!("{typed}{}", rename::split_ext(&item.name, item.is_dir).1) } else { rename::split_ext(typed, item.is_dir).0.to_string() }
+}
+
+/// The row Tab, Shift+Tab or Enter goes to from row `i` of `n`; past the end it begins again.
+fn next_row(i: usize, n: usize, back: bool) -> usize {
+    if back { (i + n - 1) % n } else { (i + 1) % n }
 }
 
 /// The page's size, as a card and as a window.
@@ -66,6 +85,11 @@ pub struct BulkRename {
     step: Entity<InputState>,
     prefix: Entity<InputState>,
     suffix: Entity<InputState>,
+    /// The Manual tab (issue 7318): what was typed, by row (none: the name stays), and the boxes of the rows that were in sight. A box is
+    /// made when its row is first drawn, so a selection of thousands costs only the rows looked at.
+    typed: HashMap<usize, String>,
+    fields: HashMap<usize, (Entity<InputState>, Subscription)>,
+    list_scroll: UniformListScrollHandle,
     case_insensitive: bool,
     regex: bool,
     include_ext: bool,
@@ -233,6 +257,9 @@ impl BulkRename {
             step,
             prefix,
             suffix,
+            typed: HashMap::new(),
+            fields: HashMap::new(),
+            list_scroll: UniformListScrollHandle::new(),
             case_insensitive: true,
             regex: false,
             include_ext: false,
@@ -253,12 +280,76 @@ impl BulkRename {
         this
     }
 
-    fn focus_tab(&self, tab: Tab, window: &mut Window, cx: &mut App) {
+    /// The box of row `i` in the Manual tab.
+    fn name_field(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
+        if let Some((input, _)) = self.fields.get(&i) {
+            return input.clone();
+        }
+        let text = self.typed.get(&i).cloned().unwrap_or_else(|| shown_name(&self.items[i], self.include_ext).to_string());
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(text));
+        let sub = cx.subscribe_in(&input, window, move |this, input, ev: &InputEvent, window, cx| match ev {
+            InputEvent::Change => {
+                let text = input.read(cx).value().to_string();
+                if text == shown_name(&this.items[i], this.include_ext) {
+                    this.typed.remove(&i);
+                } else {
+                    this.typed.insert(i, text);
+                }
+                this.recompute(cx);
+            }
+            // Enter goes down the list here, as the next name is what comes after this one; Ctrl+Enter is the Rename button
+            InputEvent::PressEnter { secondary: true, .. } => this.apply(cx),
+            InputEvent::PressEnter { shift, .. } => this.focus_name(next_row(i, this.names.len(), *shift), window, cx),
+            _ => {}
+        });
+        self.fields.insert(i, (input.clone(), sub));
+        input
+    }
+
+    /// Goes to row `i` of the Manual tab with its name selected (not the extension, as F2 does).
+    fn focus_name(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let input = self.name_field(i, window, cx);
+        let is_dir = self.items[i].is_dir;
+        self.list_scroll.scroll_to_item(i, ScrollStrategy::Nearest);
+        input.update(cx, |s, cx| {
+            let text = s.value();
+            let end = if self.include_ext { rename::split_ext(&text, is_dir).0.len() } else { text.len() };
+            s.focus(window, cx);
+            s.set_selected_range(0..end, cx);
+        });
+        cx.notify();
+    }
+
+    /// Tab and Shift+Tab in a name go to the row below and above. The next row may not be drawn yet, and then the window does not know it
+    /// as the next stop. Everywhere else they do what they always do.
+    fn tab_name(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        match self.focused_name(window, cx).filter(|_| self.tab == Tab::Manual) {
+            Some(i) => self.focus_name(next_row(i, self.names.len(), back), window, cx),
+            None => cx.propagate(),
+        }
+    }
+
+    fn focused_name(&self, window: &Window, cx: &App) -> Option<usize> {
+        self.fields.iter().find(|(_, (input, _))| input.focus_handle(cx).is_focused(window)).map(|(i, _)| *i)
+    }
+
+    /// Writes the names the boxes should hold into them, after all of them changed at once.
+    fn refill_names(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for (i, (input, _)) in &self.fields {
+            let text = self.typed.get(i).cloned().unwrap_or_else(|| shown_name(&self.items[*i], self.include_ext).to_string());
+            input.update(cx, |s, cx| s.set_value(text, window, cx));
+        }
+        self.recompute(cx);
+    }
+
+    fn focus_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
         match tab_focus_target(tab) {
             TabFocus::Find => self.find.update(cx, |s, cx| s.focus(window, cx)),
             TabFocus::Pattern => self.pattern.update(cx, |s, cx| s.focus(window, cx)),
             TabFocus::Prefix => self.prefix.update(cx, |s, cx| s.focus(window, cx)),
-            TabFocus::Dialog => self.focus.focus(window, cx),
+            // (until the disk has said which items are folders, the names are only shown: a folder's dot begins no extension)
+            TabFocus::FirstName if self.meta_ready => self.focus_name(0, window, cx),
+            TabFocus::Dialog | TabFocus::FirstName => self.focus.focus(window, cx),
         }
     }
 
@@ -275,6 +366,7 @@ impl BulkRename {
             Tab::Pattern => Mode::Pattern { pattern: text(&self.pattern), start: num(&self.start), step: num(&self.step) },
             Tab::Case => Mode::Case(self.case_kind),
             Tab::Affix => Mode::PrefixSuffix { prefix: text(&self.prefix), suffix: text(&self.suffix) },
+            Tab::Manual => Mode::Names((0..self.items.len()).map(|i| self.typed.get(&i).cloned()).collect()),
         };
         RenameSpec { mode, include_ext: self.include_ext, existing: self.siblings.clone() }
     }
@@ -551,7 +643,7 @@ impl Render for BulkRename {
             );
 
         // Mode segmented control
-        let tabs = [(Tab::Find, t!("Bul ve değiştir")), (Tab::Pattern, t!("Desen")), (Tab::Case, t!("Büyük/küçük harf")), (Tab::Affix, t!("Önek/sonek"))];
+        let tabs = [(Tab::Find, t!("Bul ve değiştir")), (Tab::Pattern, t!("Desen")), (Tab::Case, t!("Büyük/küçük harf")), (Tab::Affix, t!("Önek/sonek")), (Tab::Manual, t!("Elle"))];
         let mut seg = h_flex().p_0p5().gap_0p5().rounded(theme::RADIUS).bg(p.hover);
         for (i, (t, label)) in tabs.into_iter().enumerate() {
             seg = seg.child(chip(("br-tab", i), label, self.tab == t, &p).on_click(cx.listener(move |this, _, window, cx| {
@@ -646,12 +738,31 @@ impl Render for BulkRename {
                 .child(field(t!("Önek"), &self.prefix, &p))
                 .child(field(t!("Sonek (uzantıdan önce)"), &self.suffix, &p))
                 .into_any_element(),
+            Tab::Manual => {
+                let edited = !self.typed.is_empty();
+                h_flex()
+                    .gap_3()
+                    .items_center()
+                    .child(div().flex_1().min_w_0().text_xs().text_color(p.text_secondary).child(t!("Her yeni adı kendi satırına yazın. Tab veya Enter sonraki ada geçer, Ctrl+Enter uygular.")))
+                    .child(button("br-reset", t!("Özgün adlara dön"), false, edited, &p).when(edited, |d| {
+                        d.on_click(cx.listener(|this, _, window, cx| {
+                            this.typed.clear();
+                            this.refill_names(window, cx);
+                        }))
+                    }))
+                    .into_any_element()
+            }
         };
 
         let options = h_flex().items_center().child(
-            checkbox("br-ext", t!("Uzantıyı da değiştir"), self.include_ext, &p).on_click(cx.listener(|this, _, _, cx| {
+            checkbox("br-ext", t!("Uzantıyı da değiştir"), self.include_ext, &p).on_click(cx.listener(|this, _, window, cx| {
                 this.include_ext = !this.include_ext;
-                this.recompute(cx);
+                for (i, text) in this.typed.iter_mut() {
+                    *text = retyped(&this.items[*i], text, this.include_ext);
+                }
+                let (items, include_ext) = (&this.items, this.include_ext);
+                this.typed.retain(|i, text| text != shown_name(&items[*i], include_ext));
+                this.refill_names(window, cx);
             })),
         );
 
@@ -674,8 +785,15 @@ impl Render for BulkRename {
         let list = uniform_list(
             "br-rows",
             n,
-            cx.processor(move |this, range: std::ops::Range<usize>, window, _cx| {
+            cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
                 let p = Palette::for_window(window);
+                let by_hand = this.tab == Tab::Manual && this.meta_ready;
+                // A box scrolled out of sight is not drawn and gets no keys, Escape neither: the page takes the focus (as in issue 6790).
+                // (one row alone is the list measuring its height)
+                if by_hand && range.len() > 1 && this.focused_name(window, cx).is_some_and(|i| !range.contains(&i)) {
+                    let page = this.focus.clone();
+                    window.defer(cx, move |window, cx| page.focus(window, cx));
+                }
                 range
                     .map(|i| {
                         let old = this.names[i].clone();
@@ -684,10 +802,16 @@ impl Render for BulkRename {
                             Err(e) => (String::new(), Some(crate::i18n::td(&e.to_string())), false),
                         };
                         let bad = err.is_some();
+                        let name_box = by_hand.then(|| {
+                            let input = this.name_field(i, window, cx);
+                            let focused = input.focus_handle(cx).is_focused(window);
+                            let border = if bad { p.danger } else if focused { p.accent } else { p.border };
+                            crate::text_menu::input(&input).filled(px(26.), p.hover).border_1().border_color(border)
+                        });
                         h_flex()
                             .id(("br-row", i))
                             .w_full()
-                            .h(px(28.))
+                            .h(px(if by_hand { 32. } else { 28. }))
                             .px_3()
                             .gap_2()
                             .items_center()
@@ -705,8 +829,29 @@ impl Render for BulkRename {
                                     .child(old),
                             )
                             .child(Icon::new(L::ArrowRight).size(icon::SM).text_color(p.text_tertiary))
-                            .child(match err {
-                                Some(e) => h_flex()
+                            .child(match (name_box, err) {
+                                // (the box stays beside what is wrong with it, or it could not be put right)
+                                (Some(name_box), err) => h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(div().flex_1().min_w_0().child(name_box))
+                                    .children(err.map(|e| {
+                                        let tip: SharedString = e.clone().into();
+                                        h_flex()
+                                            .id(("br-why", i))
+                                            .max_w(px(130.))
+                                            .gap_1()
+                                            .items_center()
+                                            .text_xs()
+                                            .text_color(p.danger)
+                                            .tooltip(move |_, cx| rf_ui::tooltip::text(&tip, cx))
+                                            .child(Icon::new(L::TriangleAlert).size(px(13.)))
+                                            .child(div().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(e))
+                                    }))
+                                    .into_any_element(),
+                                (None, Some(e)) => h_flex()
                                     .flex_1()
                                     .min_w_0()
                                     .gap_1()
@@ -715,7 +860,7 @@ impl Render for BulkRename {
                                     .child(Icon::new(L::TriangleAlert).size(px(13.)))
                                     .child(div().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(e))
                                     .into_any_element(),
-                                None => div()
+                                (None, None) => div()
                                     .flex_1()
                                     .min_w_0()
                                     .overflow_hidden()
@@ -731,6 +876,7 @@ impl Render for BulkRename {
                     .collect::<Vec<_>>()
             }),
         )
+        .track_scroll(&self.list_scroll)
         .flex_1()
         .p_1p5();
 
@@ -806,6 +952,8 @@ impl Render for BulkRename {
                     }
                 }
             }))
+            .on_action(cx.listener(|this, _: &NextField, window, cx| this.tab_name(false, window, cx)))
+            .on_action(cx.listener(|this, _: &PreviousField, window, cx| this.tab_name(true, window, cx)))
             .child(header)
             .child(top)
             .child(list_head)
@@ -819,7 +967,20 @@ impl Render for BulkRename {
 mod tests {
     use std::path::PathBuf;
 
-    use super::{Tab, TabFocus, can_bulk_rename, rename_all, tab_focus_target};
+    use super::{Tab, TabFocus, can_bulk_rename, next_row, rename_all, retyped, shown_name, tab_focus_target};
+    use rf_core::rename::RenameItem;
+
+    /// Issue 7318: what a row of the Manual tab holds when the extension is renamed too, and when not.
+    #[test]
+    fn a_typed_name_keeps_up_with_the_extension_switch() {
+        let (file, folder) = (RenameItem::new("a.b.jpg", false, 0), RenameItem::new("v1.2", true, 0));
+        assert_eq!((shown_name(&file, false), shown_name(&file, true)), ("a.b", "a.b.jpg"));
+        assert_eq!((shown_name(&folder, false), shown_name(&folder, true)), ("v1.2", "v1.2"));
+        assert_eq!(retyped(&file, "beach 1.5", true), "beach 1.5.jpg");
+        assert_eq!(retyped(&file, "beach 1.5.jpg", false), "beach 1.5");
+        assert_eq!((retyped(&folder, "v1.3", true), retyped(&folder, "v1.3", false)), ("v1.3".to_string(), "v1.3".to_string()));
+        assert_eq!((next_row(0, 3, false), next_row(2, 3, false), next_row(0, 3, true)), (1, 0, 2));
+    }
 
     #[test]
     fn switching_tabs_targets_the_first_input_or_the_dialog() {
@@ -827,6 +988,7 @@ mod tests {
         assert_eq!(tab_focus_target(Tab::Pattern), TabFocus::Pattern);
         assert_eq!(tab_focus_target(Tab::Case), TabFocus::Dialog);
         assert_eq!(tab_focus_target(Tab::Affix), TabFocus::Prefix);
+        assert_eq!(tab_focus_target(Tab::Manual), TabFocus::FirstName);
     }
 
     #[test]
