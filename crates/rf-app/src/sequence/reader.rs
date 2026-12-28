@@ -96,7 +96,7 @@ pub enum Mode {
     /// Nobody pressed play yet, but somebody has been looking at the frame for a moment: the first ones of the film are made ready, so
     /// that it starts at once. Only from a disk where that costs nothing (see [`Source::reads_unasked`]).
     Ahead,
-    /// Stopped after playing or stepping: the frames around are kept.
+    /// Stopped after playing or stepping: the frames around are kept, and a film that has played is read on as far as there is memory.
     Near,
     /// `rolling` once the clock runs. Before that the frames at the playhead matter most; after it a frame that cannot be ready
     /// when its time comes is not started at all, except where the film waits for every frame (`every_frame`).
@@ -284,6 +284,8 @@ struct State {
     stop: bool,
     /// The threads are there: not before the first frame is wanted.
     started: bool,
+    /// Play has been pressed: the whole film is wanted.
+    played: bool,
     /// The files may be read before play is pressed (until one says no).
     unasked: bool,
 }
@@ -450,7 +452,14 @@ impl State {
             Mode::Ahead => ((0..AHEAD.min(n)).map(|d| ((head + d) % n, lap)).find(wanted)?, AHEAD),
             Mode::Near => {
                 let around = (0..=AHEAD).flat_map(|d| [head.checked_add(d), (d > 0 && d <= NEAR).then(|| head.checked_sub(d)).flatten()]);
-                (around.flatten().filter(|s| *s < n).map(|s| (s, lap)).find(wanted)?, n)
+                match around.flatten().filter(|s| *s < n).map(|s| (s, lap)).find(wanted) {
+                    Some(near) => (near, n),
+                    // Then the rest of the film, in the order it will be played in, as long as nothing has to be let go for it (a reach of
+                    // none). WHY: files that are read more slowly than they are due come in time once they wait in the memory, and a
+                    // pause is the time to read them.
+                    None if self.played => ((1..n).map(|d| ((head + d) % n, lap)).find(wanted)?, 0),
+                    None => return None,
+                }
             }
             Mode::Play { fps, rolling, route, every_frame } => {
                 // A frame takes `pace` to read. One that is due sooner would come too late: the thread is better used further on.
@@ -667,6 +676,7 @@ impl Reader {
             budget: allowed(budget, source.free_memory()),
             stop: false,
             started: false,
+            played: false,
             unasked: true,
         };
         let shared = Arc::new(Shared { state: Mutex::new(state), turn: Condvar::new(), source, events, name });
@@ -691,6 +701,7 @@ impl Reader {
         let jumped = s.distance(head) > 2;
         let (was, ran) = (s.position(s.head), matches!(s.mode, Mode::Play { .. }));
         (s.mode, s.head, s.lap) = (mode, head, lap);
+        s.played |= matches!(mode, Mode::Play { .. });
         if !ran || s.position(head) < was {
             s.read_on = 0.;
         }

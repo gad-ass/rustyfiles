@@ -217,6 +217,50 @@ fn a_sequence_nobody_plays_reads_nothing() {
 }
 
 #[test]
+fn a_film_that_is_paused_is_read_on_until_the_memory_is_full() {
+    let one = 64 * 64 * 4;
+    // stepped through and never played: the frames around, and no more
+    let s = Pretend::new(1..=100, Duration::ZERO, 4);
+    let r = s.open(PLENTY);
+    r.place(Mode::Near, 50, 0);
+    until("the frames around are ready", || r.settled(38, 33) == 33);
+    std::thread::sleep(Duration::from_millis(60));
+    assert_eq!(s.0.reads.lock().len(), 33);
+    // played for a moment
+    r.place(PLAY, 50, 0);
+    r.place(Mode::Near, 50, 0);
+    until("all of it", || r.settled(0, 100) == 100);
+    // (near its end the start of the film comes next)
+    let s = Pretend::new(1..=100, Duration::from_millis(5), 1);
+    let r = s.open(PLENTY);
+    r.place(PLAY, 95, 0);
+    r.place(Mode::Near, 95, 0);
+    until("the start of it too", || r.settled(0, 100) == 100);
+
+    // room for sixty: they are read once, and none is let go for another
+    let s = Pretend::new(1..=100, Duration::from_millis(1), 4);
+    let r = s.open(60 * one);
+    r.place(PLAY, 50, 0);
+    until("the first ones", || r.settled(50, 8) == 8);
+    r.place(Mode::Near, 50, 0);
+    let mut read = 0;
+    until("it rests", || {
+        std::thread::sleep(Duration::from_millis(80));
+        let now = s.0.reads.lock().len();
+        std::mem::replace(&mut read, now) == now
+    });
+    let (held, _) = r.memory();
+    assert!((50 * one..=60 * one).contains(&held), "{} pictures", held / one);
+    assert!(read <= 64, "{read} files read");
+    assert_eq!(r.settled(50, 40), 40, "the ones that come next");
+    // another layer while it is paused: the pictures of the one before give their room up at once
+    r.set_pass(layer(100));
+    until("as many of the new layer", || r.settled(50, 40) == 40);
+    assert_eq!(grey(&r, 51), Some(151));
+    until("nothing of the one before is left", || r.memory().0 == r.in_memory().iter().map(|(_, n)| n * one).sum::<usize>());
+}
+
+#[test]
 fn a_picture_looked_at_for_a_moment_has_the_start_of_its_film_ready_and_no_more() {
     let s = Pretend::new(1..=60, Duration::from_millis(2), 4);
     let r = s.open(PLENTY);
