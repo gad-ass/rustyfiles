@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 use anyhow::{Context, ensure};
-use rf_convert::{AudioFormat, AudioOptions, DocFormat, Metadata, PictureFormat, PictureOptions, TableFormat, TableOptions, TextFormat, VideoOptions, VideoQuality, VideoTarget};
+use rf_convert::{AudioFormat, AudioOptions, DocFormat, Metadata, PictureFormat, PictureOptions, Place, TableFormat, TableOptions, TextFormat, VideoOptions, VideoQuality, VideoTarget};
 
 pub const ARG: &str = "convert";
 pub const HEIF_WORKER_ARG: &str = "--heif-worker";
@@ -177,9 +177,9 @@ fn is_heif(path: &Path) -> bool {
 
 /// Windows' HEIF codec can report an apartment conflict while copying pixels in the GUI process.
 /// Run these files in the windowless converter process, where Windows can set up its codec.
-pub fn menu_picture(source: &Path, format: PictureFormat, options: &PictureOptions) -> anyhow::Result<PathBuf> {
+pub fn menu_picture(source: &Path, format: PictureFormat, options: &PictureOptions, place: &Place) -> anyhow::Result<PathBuf> {
     if !is_heif(source) {
-        return rf_win::convert::picture(source, format, options);
+        return rf_win::convert::picture_to(source, format, options, place);
     }
 
     #[cfg(windows)]
@@ -193,6 +193,10 @@ pub fn menu_picture(source: &Path, format: PictureFormat, options: &PictureOptio
         .arg(source)
         .arg(format.ext())
         .arg(serde_json::to_string(options)?)
+        // (a folder's name need not be readable text, so it goes as it is and not in JSON; the date is the source's, read there again)
+        .arg(&place.folder)
+        .arg(&place.name)
+        .arg(if place.date.is_some() { KEEP_DATE } else { "" })
         .stdin(Stdio::null());
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW.0);
@@ -205,22 +209,28 @@ pub fn menu_picture(source: &Path, format: PictureFormat, options: &PictureOptio
     }
     let name = Path::new(reply);
     ensure!(name.file_name() == Some(name.as_os_str()), "the HEIF converter returned an invalid file name");
-    Ok(source.parent().context("the source has no folder")?.join(name))
+    Ok(place.folder.join(name))
 }
 
-fn heif_job(args: &[OsString]) -> anyhow::Result<(PathBuf, PictureFormat, PictureOptions)> {
-    let [source, format, options] = args else { anyhow::bail!("the HEIF converter was started wrongly") };
+/// The HEIF converter's last argument when the result is to get the source's date.
+const KEEP_DATE: &str = "keep-date";
+
+fn heif_job(args: &[OsString]) -> anyhow::Result<(PathBuf, PictureFormat, PictureOptions, Place)> {
+    let [source, format, options, folder, name, date] = args else { anyhow::bail!("the HEIF converter was started wrongly") };
     let source = PathBuf::from(source);
     ensure!(is_heif(&source), "the HEIF converter was not given a HEIF file");
     let format = format.to_str().and_then(PictureFormat::of_ext).context("unknown picture format")?;
     let options = serde_json::from_str(options.to_str().context("invalid picture options")?)?;
-    Ok((source, format, options))
+    let name = name.to_str().context("invalid file name")?.to_string();
+    let date = if date == KEEP_DATE { std::fs::metadata(&source).and_then(|m| m.modified()).ok() } else { None };
+    Ok((source, format, options, Place { folder: folder.into(), name, date }))
 }
 
 /// The helper returns the new file's name on success or the conversion error on failure.
 pub fn run_heif_worker(args: &[OsString]) -> i32 {
-    let result = heif_job(args).and_then(|(source, format, options)| {
-        rf_win::convert::pictures(&[source], format, &options, &AtomicBool::new(false), &|_, _, _| {})
+    let result = heif_job(args).and_then(|(source, format, options, place)| {
+        let convert = |source: &Path| rf_win::convert::picture_to(source, format, &options, &place);
+        rf_win::convert::pictures_with(&[source], &AtomicBool::new(false), &|_, _, _| {}, &convert)
             .pop()
             .context("the picture conversion did not run")?
             .result
@@ -414,8 +424,16 @@ mod tests {
             metadata: Metadata::KeepWithoutLocation,
             first_frame_only: true,
         };
-        let mut args = [source.clone().into_os_string(), "webp".into(), serde_json::to_string(&options).unwrap().into()];
-        assert_eq!(super::heif_job(&args).unwrap(), (source, PictureFormat::Webp, options));
+        let place = rf_convert::Place { folder: PathBuf::from(r"C:\pictures\small ones"), name: "photo fête_small.webp".into(), date: None };
+        let mut args = [
+            source.clone().into_os_string(),
+            "webp".into(),
+            serde_json::to_string(&options).unwrap().into(),
+            place.folder.clone().into_os_string(),
+            place.name.clone().into(),
+            "".into(),
+        ];
+        assert_eq!(super::heif_job(&args).unwrap(), (source, PictureFormat::Webp, options, place));
         args[0] = "photo.png".into();
         assert!(super::heif_job(&args).is_err());
     }

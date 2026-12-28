@@ -2451,21 +2451,29 @@ fn is_hidden(entry: &std::fs::DirEntry) -> bool {
     entry.file_name().to_string_lossy().starts_with('.')
 }
 
-/// Pictures written in another format next to their originals (the converter); of folders, the pictures in them. Nothing is replaced:
-/// a name that is taken gets a number. The files run a few at a time; one that cannot be read is named when the work ends, and the
-/// others are still made.
-pub fn convert_pictures(cx: &mut App, sources: Vec<std::path::PathBuf>, format: rf_convert::PictureFormat, options: rf_convert::PictureOptions) {
+/// Pictures written in another format (the converter), next to their originals or where `output` says; of folders, the pictures in
+/// them. Nothing is replaced: a name that is taken gets a number (of a sequence its folder does, see `rf_convert::output`). The files
+/// run a few at a time; one that cannot be read is named when the work ends, and the others are still made.
+pub fn convert_pictures(cx: &mut App, sources: Vec<std::path::PathBuf>, format: rf_convert::PictureFormat, options: rf_convert::PictureOptions, output: rf_convert::Output) {
     let title = format!("{} {} → {}", t!("Dönüştürülüyor:"), named(&sources), format.label());
     let (reread, noted) = reread_after();
-    start_with(cx, title, move |t| {
+    // the folders made for sequences whose names were taken in the chosen one: they are said when the work is over
+    let apart: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let set_apart = apart.clone();
+    let this_id = std::rc::Rc::new(std::cell::Cell::new(0u64));
+    let id_for_done = this_id.clone();
+    let id = start_with_id(cx, title, move |t| {
         let mut sources = sources;
         if sources.iter().all(|p| p.is_dir()) {
             sources = pictures_in(&sources, format)?;
             anyhow::ensure!(!sources.is_empty(), "{}", t!("Burada {format} biçimine dönüştürülecek resim yok").replace("{format}", format.label()));
         }
-        noted.note_made(&sources.iter().filter_map(|p| p.parent().map(|d| d.to_path_buf())).collect::<Vec<_>>());
+        let places = rf_convert::Places::new(&sources, format.ext(), &output)?;
+        *set_apart.lock().unwrap() = places.own_folders().map(|d| rf_core::history::display_name(d)).collect();
+        // (the originals' folders too: a folder made there is new in them)
+        noted.note_made(&sources.iter().filter_map(|p| p.parent()).chain(places.folders().map(|d| d.as_path())).map(|d| d.to_path_buf()).collect::<Vec<_>>());
         let progress = |done: u32, total: u32, name: &str| (t.on_progress)(total, done, Some(name.to_string()));
-        let convert = |source: &std::path::Path| crate::convert_cli::menu_picture(source, format, &options);
+        let convert = |source: &std::path::Path| crate::convert_cli::menu_picture(source, format, &options, &places.of(source)?);
         let outcomes = rf_win::convert::pictures_with(&sources, &t.cancel, &progress, &convert);
         let failed: Vec<(String, String)> = outcomes
             .iter()
@@ -2482,7 +2490,15 @@ pub fn convert_pictures(cx: &mut App, sources: Vec<std::path::PathBuf>, format: 
             // (stopped before every file was begun: cancelled, not done)
             None => Ok(outcomes.len() == sources.len()),
         }
-    }, Some(Box::new(move |_, cx: &mut App| reread(cx))));
+    }, Some(Box::new(move |ok, cx: &mut App| {
+        reread(cx);
+        let apart = std::mem::take(&mut *apart.lock().unwrap());
+        if ok && !apart.is_empty() {
+            let words = t!("Adlar alınmıştı, sekans kendi klasöründe: {folder}").replace("{folder}", &apart.join(", "));
+            set_result(cx, id_for_done.get(), Some(words), None);
+        }
+    })));
+    this_id.set(id);
 }
 
 /// Archives into another archive format, each beside itself (`rf_archive::convert`; the converter's step 1e). One after another in one

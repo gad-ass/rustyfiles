@@ -8,31 +8,44 @@
 //! WHY the kept ones are values (`Settings::convert_pictures`): they were the places of the chosen buttons in their rows
 //! (`Settings::convert_defaults`), which cannot say 80, and would mean something else once a row gets another button. A record kept
 //! that way is still read (see [`old_rows`]) and is written as values the next time defaults are kept for its format.
+//!
+//! The folder and the name of the results are behind "Show more options": most conversions leave them alone, and the dialog has to
+//! fit a low window.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui::*;
-use rf_convert::{Metadata, PictureFormat, PictureOptions};
+use rf_convert::{Folder, Metadata, Output, PictureFormat, PictureOptions, output::NAME};
+use rf_ui::FluentBuilder as _;
 use rf_ui::input::{InputEvent, InputState};
 use rf_ui::{h_flex, v_flex};
 
-use crate::prompt::{Body, Button, Kind, SideButton, segmented, text_box};
+use crate::prompt::{Body, Button, Check, Kind, SideButton, segmented, text_box};
 use crate::settings::Settings;
 use crate::t;
 use crate::theme::{self, Palette};
 
-/// The options kept for `format`, `None` when none are.
-pub(crate) fn kept(cx: &App, format: PictureFormat) -> Option<PictureOptions> {
+/// What the dialog asks for: how the pictures are written, and where.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Answers {
+    pub options: PictureOptions,
+    pub output: Output,
+}
+
+/// What is kept for `format`, `None` when nothing is.
+pub(crate) fn kept(cx: &App, format: PictureFormat) -> Option<Answers> {
     kept_in(cx.global::<Settings>(), format)
 }
 
-fn kept_in(s: &Settings, format: PictureFormat) -> Option<PictureOptions> {
-    match s.convert_pictures.get(format.label()) {
+fn kept_in(s: &Settings, format: PictureFormat) -> Option<Answers> {
+    let options = match s.convert_pictures.get(format.label()) {
         Some(o) => Some(sound(*o, format)),
         None => s.convert_defaults.get(&old_key(format)).and_then(|v| old_rows(format, v)),
-    }
+    };
+    let output = s.convert_outputs.get(&output_key(format)).cloned();
+    (options.is_some() || output.is_some()).then(|| Answers { options: options.unwrap_or_default(), output: output.unwrap_or_default() })
 }
 
 /// The options with what no dialog could have kept put right: the settings file can be edited by hand.
@@ -40,15 +53,24 @@ fn sound(o: PictureOptions, format: PictureFormat) -> PictureOptions {
     PictureOptions { quality: o.quality.clamp(1, 100), max_side: o.max_side.filter(|s| *s > 0).map(|s| s.min(longest(format))), ..o }
 }
 
-fn keep_in(s: &mut Settings, format: PictureFormat, options: PictureOptions) {
+fn keep_in(s: &mut Settings, format: PictureFormat, answers: Answers) {
     forget_in(s, format);
-    s.convert_pictures.insert(format.label().to_string(), options);
+    s.convert_pictures.insert(format.label().to_string(), answers.options);
+    if answers.output != Output::default() {
+        s.convert_outputs.insert(output_key(format), answers.output);
+    }
 }
 
 /// Forgets the options kept for `format`, an old record of them too: it would come back in their place.
 fn forget_in(s: &mut Settings, format: PictureFormat) {
     s.convert_pictures.remove(format.label());
+    s.convert_outputs.remove(&output_key(format));
     s.convert_defaults.remove(&old_key(format));
+}
+
+/// Where a format's kept output is. (With its family: the other families' results can have one too.)
+fn output_key(format: PictureFormat) -> String {
+    format!("picture:{}", format.label())
 }
 
 /// Where a format's old record is. The ICO key is its own: rows kept under "picture:ICO" name the longest sides of before issue
@@ -85,6 +107,9 @@ enum Row {
     Quality,
     Side,
     Background,
+    /// The name of the folder made beside the originals.
+    Subfolder,
+    Name,
 }
 
 impl Row {
@@ -98,6 +123,7 @@ impl Row {
         if !format.keeps_transparency() {
             rows.push(Row::Background);
         }
+        rows.extend([Row::Subfolder, Row::Name]);
         rows
     }
 
@@ -108,6 +134,8 @@ impl Row {
             Row::Quality => t!("Kalite"),
             Row::Side => t!("En uzun kenar"),
             Row::Background => t!("Arka plan (saydam yerler)"),
+            Row::Subfolder => t!("Kayıt yeri"),
+            Row::Name => t!("Dosya adı"),
         }
     }
 
@@ -120,11 +148,13 @@ impl Row {
                 std::iter::once((t!("Asıl boyut").into(), String::new())).chain(sides.iter().map(|s| (format!("{s} px").into(), s.to_string()))).collect()
             }
             Row::Background => vec![(t!("Beyaz").into(), "#FFFFFF".to_string()), (t!("Siyah").into(), "#000000".to_string())],
+            Row::Subfolder | Row::Name => Vec::new(),
         }
     }
 
-    /// The box's text for `options`.
-    fn text(self, options: &PictureOptions) -> String {
+    /// The box's text for `answers`.
+    fn text(self, answers: &Answers, format: PictureFormat) -> String {
+        let options = &answers.options;
         match self {
             Row::Quality => options.quality.to_string(),
             Row::Side => options.max_side.map(|s| s.to_string()).unwrap_or_default(),
@@ -132,12 +162,19 @@ impl Row {
                 let [r, g, b] = options.background;
                 rf_win::accent::to_hex(u32::from_be_bytes([0, r, g, b]))
             }
+            Row::Subfolder => match &answers.output.folder {
+                Folder::Below(name) => name.clone(),
+                // (what the box holds when a subfolder is asked for: "JPEG")
+                _ => format.label().to_string(),
+            },
+            Row::Name => answers.output.name.clone(),
         }
     }
 
-    /// Puts what the box says into `options`, or says what is wrong with it.
-    fn read(self, text: &str, format: PictureFormat, options: &mut PictureOptions) -> Result<(), String> {
+    /// Puts what the box says into `answers`, or says what is wrong with it.
+    fn read(self, text: &str, format: PictureFormat, answers: &mut Answers) -> Result<(), String> {
         let text = text.trim();
+        let options = &mut answers.options;
         match self {
             Row::Quality => {
                 let quality = text.parse::<u8>().ok().filter(|q| (1..=100).contains(q));
@@ -154,6 +191,15 @@ impl Row {
                 let [_, r, g, b] = color.to_be_bytes();
                 options.background = [r, g, b];
             }
+            Row::Subfolder => {
+                file_name(text)?;
+                answers.output.folder = Folder::Below(text.to_string());
+            }
+            Row::Name if !text.contains(NAME) => return Err(t!("Adda {name} bulunmalı: yerine asıl dosyanın adı gelir").to_string()),
+            Row::Name => {
+                file_name(&text.replace(NAME, "x"))?;
+                answers.output.name = text.to_string();
+            }
         }
         Ok(())
     }
@@ -161,22 +207,46 @@ impl Row {
     /// Which button says the same as the box ("fff" is White too), if one does.
     fn picked(self, text: &str, format: PictureFormat) -> Option<usize> {
         let value = |text: &str| {
-            let mut o = PictureOptions::default();
-            self.read(text, format, &mut o).ok().map(|()| o)
+            let mut a = Answers::default();
+            self.read(text, format, &mut a).ok().map(|()| a)
         };
         let typed = value(text)?;
-        self.picks(format).iter().position(|(_, pick)| value(pick) == Some(typed))
+        self.picks(format).iter().position(|(_, pick)| value(pick).as_ref() == Some(&typed))
     }
+}
+
+/// Whether `name` can be a file's or a folder's, on every system.
+fn file_name(name: &str) -> Result<(), String> {
+    use rf_core::rename::RenameError;
+    rf_core::rename::validate(name).map_err(|e| {
+        let why = match e {
+            RenameError::Empty => t!("Bir ad girin"),
+            RenameError::InvalidChars => t!("Ad şu karakterleri içeremez: \\ / : * ? \" < > |"),
+            _ => t!("Bu ad kullanılamaz"),
+        };
+        why.to_string()
+    })
+}
+
+/// Where the results go, as the row of buttons has it.
+#[derive(Clone, Copy, PartialEq)]
+enum Where {
+    Same,
+    Below,
+    Chosen,
 }
 
 /// The options dialog, then the conversion of `items` to `format`.
 pub(crate) fn dialog(items: Vec<PathBuf>, format: PictureFormat, window: &mut Window, cx: &mut App) {
     let kept = kept(cx, format);
+    let was_kept = kept.is_some();
     let first = kept.unwrap_or_default();
+    let date = Rc::new(Cell::new(first.output.keep_date));
     let form: Rc<RefCell<Option<WeakEntity<Form>>>> = Rc::default();
     let made = form.clone();
+    let keep_date = date.clone();
     let body: crate::prompt::MakeBody = Box::new(move |submit, window, cx| {
-        let view = cx.new(|cx| Form::new(format, &first, submit, window, cx));
+        let view = cx.new(|cx| Form::new(format, &first, keep_date, submit, window, cx));
         *made.borrow_mut() = Some(view.downgrade());
         let (keys, enter) = (view.clone(), view.clone());
         Body {
@@ -187,14 +257,14 @@ pub(crate) fn dialog(items: Vec<PathBuf>, format: PictureFormat, window: &mut Wi
     });
 
     let (check, keep) = crate::convert_defaults::check();
-    let reset = kept.is_some().then(|| {
+    let reset = was_kept.then(|| {
         let form = form.clone();
         SideButton {
             icon: rf_ui::IconName::RotateCcw,
             tip: t!("Varsayılanı sıfırla").into(),
             run: Rc::new(move |window: &mut Window, cx: &mut App| {
                 if let Some(view) = form.borrow().as_ref().and_then(WeakEntity::upgrade) {
-                    view.update(cx, |f, cx| f.set(&PictureOptions::default(), window, cx));
+                    view.update(cx, |f, cx| f.set(&Answers::default(), window, cx));
                 }
                 crate::settings::update(cx, move |s| forget_in(s, format));
                 false
@@ -207,14 +277,16 @@ pub(crate) fn dialog(items: Vec<PathBuf>, format: PictureFormat, window: &mut Wi
     let go = Button::new(t!("Dönüştür"), Kind::Primary, move |_, _, cx| {
         let Some(view) = form.borrow().as_ref().and_then(WeakEntity::upgrade) else { return Ok(()) };
         // an error shows at its box; an empty one here keeps the dialog open
-        let Some(options) = view.update(cx, |f, cx| f.read(cx)) else { return Err(String::new()) };
+        let Some(answers) = view.update(cx, |f, cx| f.read(cx)) else { return Err(String::new()) };
         if keep.get() {
-            crate::settings::update(cx, move |s| keep_in(s, format, options));
+            let answers = answers.clone();
+            crate::settings::update(cx, move |s| keep_in(s, format, answers));
         }
-        crate::status_center::convert_pictures(cx, items.clone(), format, options);
+        crate::status_center::convert_pictures(cx, items.clone(), format, answers.options, answers.output);
         Ok(())
     });
-    crate::prompt::show_form_with(title, Some(message), body, vec![check], vec![go, Button::cancel()], reset, window, cx);
+    let date = Check { label: t!("Asıl dosyanın değiştirilme tarihi kalsın").into(), note: SharedString::default(), on: date };
+    crate::prompt::show_form_with(title, Some(message), body, vec![date, check], vec![go, Button::cancel()], reset, window, cx);
 }
 
 /// The rows under the dialog's message: those with a box, then the camera's notes and the frames.
@@ -223,14 +295,22 @@ struct Form {
     boxes: Vec<(Row, Entity<InputState>)>,
     metadata: Metadata,
     first_frame_only: bool,
+    /// "Show more options" was clicked, or what is behind it is not the usual: where the results go and their name.
+    more: bool,
+    place: Where,
+    /// The folder picked in Windows' dialog, for [`Where::Chosen`].
+    chosen: String,
+    /// The dialog's check box (its row is under the form).
+    keep_date: Rc<Cell<bool>>,
     error: Option<(Row, String)>,
+    _pick: Option<Task<()>>,
     _subs: Vec<Subscription>,
 }
 
 impl Form {
-    fn new(format: PictureFormat, options: &PictureOptions, submit: Rc<dyn Fn(&mut Window, &mut App)>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(format: PictureFormat, answers: &Answers, keep_date: Rc<Cell<bool>>, submit: Rc<dyn Fn(&mut Window, &mut App)>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let boxes: Vec<(Row, Entity<InputState>)> =
-            Row::of(format).into_iter().map(|row| (row, cx.new(|cx| InputState::new(window, cx).default_value(row.text(options))))).collect();
+            Row::of(format).into_iter().map(|row| (row, cx.new(|cx| InputState::new(window, cx).default_value(row.text(answers, format))))).collect();
         let subs = boxes
             .iter()
             .map(|(_, input)| {
@@ -246,29 +326,94 @@ impl Form {
                 })
             })
             .collect();
-        Self { format, boxes, metadata: options.metadata, first_frame_only: options.first_frame_only, error: None, _subs: subs }
+        let mut form = Self {
+            format,
+            boxes,
+            metadata: Metadata::default(),
+            first_frame_only: false,
+            more: false,
+            place: Where::Same,
+            chosen: String::new(),
+            keep_date,
+            error: None,
+            _pick: None,
+            _subs: subs,
+        };
+        form.set_buttons(answers);
+        form
     }
 
-    fn set(&mut self, options: &PictureOptions, window: &mut Window, cx: &mut Context<Self>) {
+    /// What is chosen with buttons, as `answers` have it.
+    fn set_buttons(&mut self, answers: &Answers) {
+        (self.metadata, self.first_frame_only) = (answers.options.metadata, answers.options.first_frame_only);
+        self.keep_date.set(answers.output.keep_date);
+        self.place = match &answers.output.folder {
+            Folder::Same => Where::Same,
+            Folder::Below(_) => Where::Below,
+            Folder::At(folder) => {
+                self.chosen = folder.clone();
+                Where::Chosen
+            }
+        };
+        self.more = self.place != Where::Same || answers.output.name != NAME;
+    }
+
+    fn set(&mut self, answers: &Answers, window: &mut Window, cx: &mut Context<Self>) {
         self.error = None;
         for (row, input) in &self.boxes {
-            input.update(cx, |s, cx| s.set_value(row.text(options), window, cx));
+            input.update(cx, |s, cx| s.set_value(row.text(answers, self.format), window, cx));
         }
-        (self.metadata, self.first_frame_only) = (options.metadata, options.first_frame_only);
+        self.set_buttons(answers);
+        // (the box that had the keyboard may be gone now: back to the first, or Esc and Enter would go nowhere)
+        if self.at(window, cx).is_some_and(|ix| !self.shown(self.boxes[ix].0)) {
+            self.enter(true, window, cx);
+        }
         cx.notify();
     }
 
-    /// The options as the dialog says them, or `None` with the first wrong box marked.
-    fn read(&mut self, cx: &mut Context<Self>) -> Option<PictureOptions> {
-        let mut options = PictureOptions { metadata: self.metadata, first_frame_only: self.first_frame_only, ..Default::default() };
-        for (row, input) in &self.boxes {
-            if let Err(e) = row.read(&input.read(cx).value(), self.format, &mut options) {
+    /// Whether the row's box is there to be seen, and counts.
+    fn shown(&self, row: Row) -> bool {
+        match row {
+            Row::Subfolder => self.more && self.place == Where::Below,
+            Row::Name => self.more,
+            _ => true,
+        }
+    }
+
+    /// Asks for the folder of the results in the system's dialog; `None` from it leaves what was chosen.
+    fn choose_folder(&mut self, cx: &mut Context<Self>) {
+        let (tx, rx) = futures::channel::oneshot::channel::<Option<PathBuf>>();
+        let title = t!("Hedef klasörü seçin");
+        rf_win::sta::run(move |owner| {
+            let _ = tx.send(rf_win::dialogs::pick(owner, title, rf_win::dialogs::Pick::Folder));
+        });
+        self._pick = Some(cx.spawn(async move |this, cx| {
+            let Ok(Some(folder)) = rx.await else { return };
+            let _ = this.update(cx, |f, cx| {
+                f.chosen = folder.to_string_lossy().into_owned();
+                f.place = Where::Chosen;
+                f.error = None;
+                cx.notify();
+            });
+        }));
+    }
+
+    /// What the dialog says, or `None` with the first wrong box marked.
+    fn read(&mut self, cx: &mut Context<Self>) -> Option<Answers> {
+        let mut answers = Answers::default();
+        (answers.options.metadata, answers.options.first_frame_only) = (self.metadata, self.first_frame_only);
+        answers.output.keep_date = self.keep_date.get();
+        if self.more && self.place == Where::Chosen {
+            answers.output.folder = Folder::At(self.chosen.clone());
+        }
+        for (row, input) in self.boxes.iter().filter(|(row, _)| self.shown(*row)) {
+            if let Err(e) = row.read(&input.read(cx).value(), self.format, &mut answers) {
                 self.error = Some((*row, e));
                 cx.notify();
                 return None;
             }
         }
-        Some(options)
+        Some(answers)
     }
 
     /// The box that has the keyboard.
@@ -288,14 +433,22 @@ impl Form {
 
     /// The keyboard onto the first box (`true`) or the last, coming round from the dialog's buttons.
     fn enter(&self, first: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.go(if first { 0 } else { self.boxes.len() - 1 }, window, cx);
+        let mut shown = self.boxes.iter().enumerate().filter(|(_, (row, _))| self.shown(*row)).map(|(ix, _)| ix);
+        if let Some(ix) = if first { shown.next() } else { shown.last() } {
+            self.go(ix, window, cx);
+        }
     }
 
     /// Tab (`step` 1) and Shift+Tab (-1): the next box, or on to the dialog's buttons past the first or the last.
     fn tab(&self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
-        match self.at(window, cx).and_then(|i| i.checked_add_signed(step)).filter(|n| *n < self.boxes.len()) {
-            Some(n) => self.go(n, window, cx),
-            None => cx.propagate(),
+        let mut at = self.at(window, cx);
+        loop {
+            at = at.and_then(|i| i.checked_add_signed(step)).filter(|n| *n < self.boxes.len());
+            match at {
+                Some(n) if !self.shown(self.boxes[n].0) => {}
+                Some(n) => return self.go(n, window, cx),
+                None => return cx.propagate(),
+            }
         }
     }
 }
@@ -304,7 +457,8 @@ impl Render for Form {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::for_window(window);
         let mut rows = Vec::new();
-        for (ix, (row, input)) in self.boxes.iter().enumerate() {
+        let mut last = Vec::new();
+        for (ix, (row, input)) in self.boxes.iter().enumerate().filter(|(_, (row, _))| self.shown(*row)) {
             let row = *row;
             let text = input.read(cx).value();
             let wrong = self.error.as_ref().filter(|(r, _)| *r == row).map(|(_, e)| e.clone());
@@ -316,11 +470,23 @@ impl Render for Form {
                 p.border
             };
             let suffix = match row {
-                Row::Quality => None,
+                Row::Quality | Row::Subfolder | Row::Name => None,
                 Row::Side => Some(div().flex_shrink_0().pl_1().text_sm().text_color(p.text_tertiary).child("px").into_any_element()),
                 Row::Background => rf_win::accent::parse_hex(&text)
                     .map(|c| div().flex_shrink_0().size(px(16.)).rounded(theme::RADIUS_SM).border_1().border_color(p.border).bg(rgb(c)).into_any_element()),
             };
+            let fault = wrong.map(|e| div().text_xs().text_color(p.danger).child(e));
+            // (a name takes the whole width; the folder's label is over the buttons it belongs to)
+            if matches!(row, Row::Subfolder | Row::Name) {
+                last.push(
+                    v_flex()
+                        .gap_1()
+                        .when(row == Row::Name, |d| d.child(div().text_xs().text_color(p.text_secondary).child(row.label(self.format))))
+                        .child(text_box(input, false, None, border, &p))
+                        .children(fault),
+                );
+                continue;
+            }
             let picks = row.picks(self.format);
             let lit = row.picked(&text, self.format).unwrap_or(picks.len());
             let (labels, texts): (Vec<SharedString>, Vec<String>) = picks.into_iter().unzip();
@@ -343,7 +509,7 @@ impl Render for Form {
                             .child(div().w(px(120.)).flex_shrink_0().child(text_box(input, false, suffix, border, &p))),
                     )
                     .child(segmented(format!("pic-{ix}"), &labels, lit, &p, move |i, window, cx| pick(&i, window, cx)))
-                    .children(wrong.map(|e| div().text_xs().text_color(p.danger).child(e))),
+                    .children(fault),
             );
         }
         let choice = |label: &'static str, row: Div| v_flex().gap_1().child(div().text_xs().text_color(p.text_secondary).child(label)).child(row);
@@ -366,6 +532,49 @@ impl Render for Form {
             });
             rows.push(choice(t!("Kareler"), segmented("pic-frames", &options, usize::from(self.first_frame_only), &p, move |i, window, cx| pick(&i, window, cx))));
         }
+        if self.more {
+            let options = [t!("Aynı klasör"), t!("Alt klasör"), t!("Klasör seç…")].map(SharedString::from);
+            let pick = cx.listener(|this, i: &usize, window, cx| {
+                match *i {
+                    0 => this.place = Where::Same,
+                    1 => {
+                        this.place = Where::Below;
+                        if let Some(ix) = this.boxes.iter().position(|(row, _)| *row == Row::Subfolder) {
+                            this.go(ix, window, cx);
+                        }
+                    }
+                    // (it counts once a folder was picked)
+                    _ => this.choose_folder(cx),
+                }
+                this.error = None;
+                // the subfolder's box may have the keyboard and go now, or once a folder was picked
+                if *i != 1 {
+                    this.enter(true, window, cx);
+                }
+                cx.notify();
+            });
+            rows.push(choice(Row::Subfolder.label(self.format), segmented("pic-place", &options, self.place as usize, &p, move |i, window, cx| pick(&i, window, cx))).when(
+                self.place == Where::Chosen,
+                |d| d.child(div().text_xs().text_color(p.text_secondary).child(self.chosen.clone())),
+            ));
+            rows.extend(last);
+        } else {
+            rows.push(
+                h_flex().child(
+                    div()
+                        .id("pic-more")
+                        .text_xs()
+                        .text_color(p.accent)
+                        .cursor_pointer()
+                        .hover(|s| s.underline())
+                        .child(t!("Diğer seçenekleri göster"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.more = true;
+                            cx.notify();
+                        })),
+                ),
+            );
+        }
         v_flex()
             .id("picture-form")
             .gap_3()
@@ -378,9 +587,13 @@ impl Render for Form {
 #[cfg(test)]
 mod tests {
     // named one by one: `super::*` would bring in GPUI's `test` attribute
-    use super::{Row, forget_in, keep_in, kept_in, old_rows};
+    use super::{Answers, Row, forget_in, keep_in, kept_in, old_rows};
     use crate::settings::Settings;
-    use rf_convert::{Metadata, PictureFormat as F, PictureOptions};
+    use rf_convert::{Folder, Metadata, Output, PictureFormat as F, PictureOptions};
+
+    fn plain(options: PictureOptions) -> Answers {
+        Answers { options, output: Output::default() }
+    }
 
     fn old(key: &str, rows: &[usize]) -> Settings {
         let mut s = Settings::default();
@@ -407,11 +620,11 @@ mod tests {
     #[test]
     fn an_old_record_counts_until_new_defaults_are_kept_or_it_is_reset() {
         let mut s = old("picture:JPEG", &[1, 4, 0, 0]);
-        assert_eq!(kept_in(&s, F::Jpeg).map(|o| (o.quality, o.max_side)), Some((75, Some(1280))));
+        assert_eq!(kept_in(&s, F::Jpeg).map(|a| (a.options.quality, a.options.max_side, a.output)), Some((75, Some(1280), Output::default())));
         assert_eq!(kept_in(&s, F::Png), None, "another format's");
         let own = PictureOptions { quality: 82, max_side: Some(1600), background: [0; 3], ..Default::default() };
-        keep_in(&mut s, F::Jpeg, own);
-        assert_eq!(kept_in(&s, F::Jpeg), Some(own));
+        keep_in(&mut s, F::Jpeg, plain(own));
+        assert_eq!(kept_in(&s, F::Jpeg), Some(plain(own)));
         assert!(s.convert_defaults.is_empty(), "the old record is gone, or a reset would bring it back");
         forget_in(&mut s, F::Jpeg);
         assert_eq!(kept_in(&s, F::Jpeg), None);
@@ -420,10 +633,10 @@ mod tests {
         assert_eq!(kept_in(&s, F::Jpeg), None);
         // the record of before issue 2947 has 4000 px where the icon's has 256
         assert_eq!(kept_in(&old("picture:ICO", &[3, 1, 0, 0]), F::Ico), None);
-        assert_eq!(kept_in(&old("picture:ICO:icon", &[3, 1, 0, 0]), F::Ico).unwrap().max_side, Some(256));
+        assert_eq!(kept_in(&old("picture:ICO:icon", &[3, 1, 0, 0]), F::Ico).unwrap().options.max_side, Some(256));
         // the other dialogs' records are not touched
         let mut s = old("audio:MP3", &[1, 0, 0, 0, 0]);
-        keep_in(&mut s, F::Jpeg, own);
+        keep_in(&mut s, F::Jpeg, plain(own));
         assert!(s.convert_defaults.contains_key("audio:MP3"));
     }
 
@@ -431,16 +644,26 @@ mod tests {
     fn kept_defaults_survive_the_settings_file() {
         let mut s = Settings::default();
         let own = PictureOptions { quality: 82, max_side: None, background: [0x20, 0, 0xFF], metadata: Metadata::Keep, first_frame_only: true };
-        keep_in(&mut s, F::Jpeg, own);
-        keep_in(&mut s, F::Jxl, PictureOptions { max_side: Some(1600), ..own });
-        let back = Settings::parse_lenient_pub(&toml::to_string(&s).unwrap()).unwrap();
-        assert_eq!(kept_in(&back, F::Jpeg), Some(own));
-        assert_eq!(kept_in(&back, F::Jxl).unwrap().max_side, Some(1600));
+        let below = Output { folder: Folder::Below("preview".into()), name: "{name}_small".into(), keep_date: true };
+        let at = Output { folder: Folder::At(r"D:\out put".into()), ..Default::default() };
+        keep_in(&mut s, F::Jpeg, Answers { options: own, output: below.clone() });
+        keep_in(&mut s, F::Jxl, Answers { options: PictureOptions { max_side: Some(1600), ..own }, output: at.clone() });
+        keep_in(&mut s, F::Png, plain(own));
+        assert!(!s.convert_outputs.contains_key("picture:PNG"), "the usual output is not written");
+        let mut back = Settings::parse_lenient_pub(&toml::to_string(&s).unwrap()).unwrap();
+        assert_eq!(kept_in(&back, F::Jpeg), Some(Answers { options: own, output: below }));
+        assert_eq!(kept_in(&back, F::Jxl).map(|a| (a.options.max_side, a.output)), Some((Some(1600), at)));
+        assert_eq!(kept_in(&back, F::Png), Some(plain(own)));
+        // kept again with the usual output: the other one is gone
+        keep_in(&mut back, F::Jpeg, plain(own));
+        assert_eq!(kept_in(&back, F::Jpeg), Some(plain(own)));
+        forget_in(&mut back, F::Jxl);
+        assert_eq!(kept_in(&back, F::Jxl), None);
     }
 
     #[test]
     fn a_kept_default_edited_by_hand_is_put_right() {
-        let read = |text: &str, f: F| kept_in(&Settings::parse_lenient_pub(text).unwrap(), f).unwrap();
+        let read = |text: &str, f: F| kept_in(&Settings::parse_lenient_pub(text).unwrap(), f).unwrap().options;
         assert_eq!(read("[convert_pictures.JPEG]\nquality = 70\n", F::Jpeg), PictureOptions { quality: 70, ..Default::default() }, "what is not said is the usual");
         let odd = read("[convert_pictures.JPEG]\nquality = 0\nmax_side = 0\n", F::Jpeg);
         assert_eq!((odd.quality, odd.max_side), (1, None));
@@ -452,28 +675,34 @@ mod tests {
 
     #[test]
     fn each_format_is_asked_only_what_it_can_use() {
-        assert_eq!(Row::of(F::Jpeg), [Row::Quality, Row::Side, Row::Background]);
-        assert_eq!(Row::of(F::Webp), [Row::Quality, Row::Side]);
-        assert_eq!(Row::of(F::Bmp), [Row::Side, Row::Background]);
-        assert_eq!(Row::of(F::Ico), [Row::Side]);
+        assert_eq!(Row::of(F::Jpeg), [Row::Quality, Row::Side, Row::Background, Row::Subfolder, Row::Name]);
+        assert_eq!(Row::of(F::Webp), [Row::Quality, Row::Side, Row::Subfolder, Row::Name]);
+        assert_eq!(Row::of(F::Bmp), [Row::Side, Row::Background, Row::Subfolder, Row::Name]);
+        assert_eq!(Row::of(F::Ico), [Row::Side, Row::Subfolder, Row::Name]);
     }
 
     #[test]
     fn a_box_is_read_or_refused() {
         let read = |row: Row, f: F, text: &str| {
-            let mut o = PictureOptions::default();
-            row.read(text, f, &mut o).ok().map(|()| o)
+            let mut a = Answers::default();
+            row.read(text, f, &mut a).ok().map(|()| a)
         };
-        let quality = |t: &str| read(Row::Quality, F::Jpeg, t).map(|o| o.quality);
+        let quality = |t: &str| read(Row::Quality, F::Jpeg, t).map(|a| a.options.quality);
         assert_eq!([quality("1"), quality(" 82 "), quality("100")], [Some(1), Some(82), Some(100)]);
         assert_eq!([quality(""), quality("0"), quality("101"), quality("300"), quality("8,5"), quality("-5")], [None; 6]);
-        let side = |f: F, t: &str| read(Row::Side, f, t).map(|o| o.max_side);
+        let side = |f: F, t: &str| read(Row::Side, f, t).map(|a| a.options.max_side);
         assert_eq!([side(F::Jpeg, ""), side(F::Jpeg, "1600"), side(F::Jpeg, "1600 px")], [Some(None), Some(Some(1600)), Some(Some(1600))]);
         assert_eq!([side(F::Jpeg, "65535"), side(F::Ico, "100")], [Some(Some(65_535)), Some(Some(100))]);
         assert_eq!([side(F::Jpeg, "0"), side(F::Jpeg, "65536"), side(F::Jpeg, "wide"), side(F::Ico, "257")], [None; 4]);
-        let background = |t: &str| read(Row::Background, F::Jpeg, t).map(|o| o.background);
+        let background = |t: &str| read(Row::Background, F::Jpeg, t).map(|a| a.options.background);
         assert_eq!([background("#102030"), background("fff")], [Some([0x10, 0x20, 0x30]), Some([255; 3])]);
         assert_eq!([background(""), background("black")], [None; 2]);
+        let folder = |t: &str| read(Row::Subfolder, F::Jpeg, t).map(|a| a.output.folder);
+        assert_eq!(folder(" small ones "), Some(Folder::Below("small ones".into())));
+        assert_eq!([folder(""), folder("a/b"), folder(".."), folder("nul"), folder("x.")], [const { None::<Folder> }; 5]);
+        let name = |t: &str| read(Row::Name, F::Jpeg, t).map(|a| a.output.name);
+        assert_eq!(name("{name}_small").as_deref(), Some("{name}_small"));
+        assert_eq!([name(""), name("small"), name(r"..\{name}"), name("{name}?")], [const { None::<String> }; 4]);
     }
 
     #[test]
@@ -483,13 +712,15 @@ mod tests {
                 for (i, (_, text)) in row.picks(f).iter().enumerate() {
                     assert_eq!(row.picked(text, f), Some(i), "{f:?} {row:?} {text}");
                 }
-                // the dialog opens with the usual options, and each has its button
-                assert!(row.picked(&row.text(&PictureOptions::default()), f).is_some(), "{f:?} {row:?}");
+                // the dialog opens with the usual options, and each has its button (a name has none)
+                assert_eq!(row.picked(&row.text(&Answers::default(), f), f).is_some(), !row.picks(f).is_empty(), "{f:?} {row:?}");
+                assert!(row.read(&row.text(&Answers::default(), f), f, &mut Answers::default()).is_ok(), "{f:?} {row:?}");
             }
         }
         assert_eq!(Row::Quality.picked("82", F::Jpeg), None);
         assert_eq!(Row::Background.picked("000", F::Jpeg), Some(1));
-        let own = PictureOptions { quality: 82, max_side: Some(1600), background: [0x10, 0x20, 0x30], ..Default::default() };
-        assert_eq!([Row::Quality, Row::Side, Row::Background].map(|r| r.text(&own)), ["82", "1600", "#102030"]);
+        let own = plain(PictureOptions { quality: 82, max_side: Some(1600), background: [0x10, 0x20, 0x30], ..Default::default() });
+        assert_eq!([Row::Quality, Row::Side, Row::Background].map(|r| r.text(&own, F::Jpeg)), ["82", "1600", "#102030"]);
+        assert_eq!([Row::Subfolder, Row::Name].map(|r| r.text(&own, F::Jpeg)), ["JPEG", "{name}"]);
     }
 }

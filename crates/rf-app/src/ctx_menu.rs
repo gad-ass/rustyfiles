@@ -2195,8 +2195,8 @@ fn archive_convert_menu(items: &[PathBuf], targets: &[rf_archive::Format]) -> Ve
         .collect()
 }
 
-/// One row a target format. A click converts every picture of `items` (pictures, or folders of them), next to its original, as the
-/// options last chosen say; a click with Shift held asks for the options first (quality, size).
+/// One row a target format. A click converts every picture of `items` (pictures, or folders of them), next to its original or where
+/// the kept defaults say; a click with Shift held asks for the options first (quality, size).
 fn picture_format_rows(items: &[PathBuf], targets: &[rf_convert::PictureFormat]) -> Vec<Item> {
     targets
         .iter()
@@ -2206,8 +2206,8 @@ fn picture_format_rows(items: &[PathBuf], targets: &[rf_convert::PictureFormat])
                 if shift_down() {
                     crate::convert_pictures::dialog(items.clone(), format, window, cx);
                 } else {
-                    let options = crate::convert_pictures::kept(cx, format).unwrap_or_default();
-                    crate::status_center::convert_pictures(cx, items.clone(), format, options);
+                    let kept = crate::convert_pictures::kept(cx, format).unwrap_or_default();
+                    crate::status_center::convert_pictures(cx, items.clone(), format, kept.options, kept.output);
                 }
             })
         })

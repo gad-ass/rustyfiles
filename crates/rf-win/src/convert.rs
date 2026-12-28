@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use rayon::prelude::*;
-use rf_convert::{Picture, PictureFormat, PictureOptions};
+use rf_convert::{Picture, PictureFormat, PictureOptions, Place};
 
 /// The source's EXIF note as the result is to carry it, when `options` ask for it and `format` holds one (JPEG, PNG, WebP).
 fn exif_for(source: &Path, format: PictureFormat, options: &PictureOptions) -> Option<Vec<u8>> {
@@ -20,20 +20,23 @@ fn exif_for(source: &Path, format: PictureFormat, options: &PictureOptions) -> O
 }
 
 /// One picture: `source` decoded, written as `format` into the folder it is in. Gives the new file.
+pub fn picture(source: &Path, format: PictureFormat, options: &PictureOptions) -> anyhow::Result<PathBuf> {
+    picture_to(source, format, options, &Place::beside(source, format.ext())?)
+}
+
+/// [`picture`], written to `place`.
 ///
 /// Three ways in, by what the source is: a 16-bit PNG or TIFF going to PNG or TIFF stays 16-bit (the decoders below give 8 bits); an
 /// animation going to GIF, PNG or WebP keeps its frames; anything else is its first frame as 8-bit RGBA.
-pub fn picture(source: &Path, format: PictureFormat, options: &PictureOptions) -> anyhow::Result<PathBuf> {
+pub fn picture_to(source: &Path, format: PictureFormat, options: &PictureOptions, place: &Place) -> anyhow::Result<PathBuf> {
     crate::shell::ensure_com();
-    let dir = source.parent().ok_or_else(|| anyhow::anyhow!("{} has no folder", source.display()))?;
-    let name = rf_convert::target_name(source, format.ext());
     let exif = exif_for(source, format, options);
     if matches!(format, PictureFormat::Png | PictureFormat::Tiff)
         && let Some(deep) = rf_convert::read_deep(source)
     {
         let bytes = rf_convert::encode_deep(&deep, format, options, exif.as_deref())?;
         drop(deep);
-        return Ok(rf_convert::write_new(dir, &name, &bytes)?);
+        return Ok(place.write(&bytes)?);
     }
     // a camera RAW file whole, through Windows' codec, never from the preview inside it
     let ext = rf_convert::ext_of(source);
@@ -61,7 +64,7 @@ pub fn picture(source: &Path, format: PictureFormat, options: &PictureOptions) -
         let rgba = rgba_of(frame.data);
         rf_convert::encode_picture_with(Picture { width: frame.width, height: frame.height, rgba: &rgba }, format, options, exif.as_deref())?
     };
-    Ok(rf_convert::write_new(dir, &name, &bytes)?)
+    Ok(place.write(&bytes)?)
 }
 
 /// What became of one file of a batch.
@@ -151,6 +154,9 @@ mod tests {
         // a second run keeps the first result
         let again = picture(&files[0], PictureFormat::Png, &PictureOptions::default()).unwrap();
         assert_eq!(again, dir.join("a (2).png"));
+        // and into a folder of its own, under another name
+        let place = Place { folder: dir.join("small"), name: "a_small.png".into(), date: None };
+        assert_eq!(picture_to(&files[0], PictureFormat::Png, &PictureOptions::default(), &place).unwrap(), dir.join("small").join("a_small.png"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

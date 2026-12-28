@@ -1700,6 +1700,9 @@ pub struct Settings {
     /// The picture converter's kept options, by format ("JPEG"): see `convert_pictures`. They were rows of `convert_defaults` before
     /// ("picture:JPEG"), which are still read for a format that is not here.
     pub convert_pictures: std::collections::BTreeMap<String, rf_convert::PictureOptions>,
+    /// The folder, name and date the converter's results get, by family and format ("picture:JPEG"), for the formats that are not
+    /// written the usual way.
+    pub convert_outputs: std::collections::BTreeMap<String, rf_convert::Output>,
     pub smooth_scroll: bool,
 
     // ---- Appearance
@@ -3161,6 +3164,7 @@ impl Default for Settings {
             menu: MenuPrefs::default(),
             convert_defaults: Default::default(),
             convert_pictures: Default::default(),
+            convert_outputs: Default::default(),
             smooth_scroll: true,
             show_scrollbar: true,
             scrollbar_always: false,

@@ -1601,7 +1601,7 @@ pub mod convert {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use rf_convert::{Frame, Picture, PictureFormat, PictureOptions};
+    use rf_convert::{Frame, Picture, PictureFormat, PictureOptions, Place};
 
     pub struct Outcome {
         pub source: PathBuf,
@@ -1650,18 +1650,20 @@ pub mod convert {
         Some(out)
     }
 
-    /// One picture: `source` decoded, written as `format` into the folder it is in. Gives the new file, which is never the
-    /// original (`rf_convert::write_new` numbers a name that is taken). An animated source keeps its frames for a format that
-    /// holds them, unless the options ask for the first frame only.
+    /// One picture: `source` decoded, written as `format` into the folder it is in. Gives the new file.
     pub fn picture(source: &Path, format: PictureFormat, options: &PictureOptions) -> anyhow::Result<PathBuf> {
-        let dir = source.parent().ok_or_else(|| anyhow::anyhow!("{} has no folder", source.display()))?;
-        let name = rf_convert::target_name(source, format.ext());
+        picture_to(source, format, options, &Place::beside(source, format.ext())?)
+    }
+
+    /// [`picture`], written to `place`. The new file is never the original (`Place::write` numbers a name that is taken). An animated source keeps its frames for a format that
+    /// holds them, unless the options ask for the first frame only.
+    pub fn picture_to(source: &Path, format: PictureFormat, options: &PictureOptions, place: &Place) -> anyhow::Result<PathBuf> {
         let exif = exif_for(source, format, options);
         if !options.first_frame_only && rf_convert::holds_animation(format)
             && let Some(frames) = animation(source)
         {
             let bytes = rf_convert::encode_animation(&frames, format, options)?;
-            return Ok(rf_convert::write_new(dir, &name, &bytes)?);
+            return Ok(place.write(&bytes)?);
         }
         let decoded = image::ImageReader::open(source)?.with_guessed_format()?.decode()?;
         let rgba = decoded.to_rgba8();
@@ -1671,7 +1673,7 @@ pub mod convert {
             options,
             exif.as_deref(),
         )?;
-        Ok(rf_convert::write_new(dir, &name, &bytes)?)
+        Ok(place.write(&bytes)?)
     }
 
     /// Converts a batch, one file after another: `progress(done, total, name)` as each file ends, and `cancel` stops the files not
@@ -1763,6 +1765,9 @@ pub mod convert {
             let back = image::open(&out).unwrap();
             assert_eq!((back.width(), back.height()), (40, 20));
             assert!(src.exists(), "the original stays");
+            // and into a folder of its own, under another name
+            let place = rf_convert::Place { folder: d.join("small"), name: "photo_small.jpg".into(), date: None };
+            assert_eq!(super::picture_to(&src, PictureFormat::Jpeg, &PictureOptions::default(), &place).unwrap(), d.join("small").join("photo_small.jpg"));
             let _ = std::fs::remove_dir_all(&d);
         }
 

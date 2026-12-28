@@ -22,6 +22,7 @@ mod doc_read;
 mod doc_write;
 pub mod mp3;
 mod mp3_tables;
+pub mod output;
 pub mod pdf;
 pub mod picture_more;
 pub mod table;
@@ -30,6 +31,7 @@ pub mod text;
 pub mod video;
 
 pub use picture_more::{Deep, Frame, Metadata, encode_animation, encode_deep, holds_animation, prepare_exif, read_deep, read_exif};
+pub use output::{Folder, Output, Place, Places};
 pub use table::{TableFormat, TableOptions, convert_table_file, table_targets};
 pub use audio::{AudioFormat, AudioOptions, audio_own_format, audio_targets, is_audio};
 pub use doc::{
@@ -361,8 +363,12 @@ pub fn encode_picture_with(picture: Picture<'_>, format: PictureFormat, options:
 
 /// The name a converted file is first tried under: the source's name with the target's extension.
 pub fn target_name(source: &Path, ext: &str) -> String {
-    let stem = source.file_stem().map(|s| s.to_string_lossy().into_owned()).filter(|s| !s.is_empty()).unwrap_or_else(|| "file".into());
-    format!("{stem}.{ext}")
+    format!("{}.{ext}", stem_of(source))
+}
+
+/// The source's name without its extension.
+pub(crate) fn stem_of(source: &Path) -> String {
+    source.file_stem().map(|s| s.to_string_lossy().into_owned()).filter(|s| !s.is_empty()).unwrap_or_else(|| "file".into())
 }
 
 /// The name to try for a converted file: `name` itself first (`n` 1), then `name (2)`, `name (3)`... with the number before the
@@ -396,6 +402,11 @@ pub(crate) fn candidate_name(name: &str, n: u32) -> String {
 /// extension). Never replaces a file: the name is taken with create-new, so two conversions running at once cannot pick the same
 /// one, and a file that appears between the look and the write is not written over. A write that fails leaves no half file.
 pub fn write_new(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    write_dated(dir, name, bytes, None)
+}
+
+/// [`write_new`], and the file gets `date` as its modified date. A disk that does not take the date keeps the file with today's.
+pub(crate) fn write_dated(dir: &Path, name: &str, bytes: &[u8], date: Option<std::time::SystemTime>) -> std::io::Result<PathBuf> {
     for n in 1u32.. {
         let path = dir.join(candidate_name(name, n));
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
@@ -404,6 +415,9 @@ pub fn write_new(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<PathBu
                     drop(file);
                     let _ = std::fs::remove_file(&path);
                     return Err(e);
+                }
+                if let Some(date) = date {
+                    let _ = file.set_modified(date);
                 }
                 return Ok(path);
             }
