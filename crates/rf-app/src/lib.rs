@@ -169,6 +169,8 @@ mod notices;
 mod settings_view;
 mod share;
 #[cfg(windows)]
+mod explorer_entry;
+#[cfg(windows)]
 mod taskbar_pin;
 #[cfg(windows)]
 mod taskbar_preview;
@@ -1997,6 +1999,8 @@ pub fn main() {
                 if rf_win::default_fm::add_archives(&me.display().to_string(), rf_win::default_fm::CLASSES) {
                     log::warn!("default file manager: archive registration updated");
                 }
+                #[cfg(windows)]
+                rf_win::default_fm::heal_menu_entry(&me.display().to_string(), t!("rustyfiles'ta aç"), rf_win::default_fm::CLASSES);
             }
         }
         // Open/Save dialogs: a registration of another build is pointed at this one's copy, one whose DLL is gone is removed

@@ -18,7 +18,7 @@ pub(super) struct Source {
 pub(super) fn read(path: &Path, ext: &str) -> Option<Source> {
     use std::os::windows::fs::MetadataExt;
     if !matches!(ext, "jpg" | "jpeg" | "jfif" | "jpe" | "png" | "apng" | "psd" | "psb" | "jxl" |
-        "avif" | "heic" | "heif" | "tif" | "tiff" | "dng" | "nef" | "arw" | "cr3" | "webp") {
+        "avif" | "heic" | "heif" | "hif" | "tif" | "tiff" | "dng" | "nef" | "arw" | "cr3" | "webp") {
         return None;
     }
     if crate::drives::is_network_path(path) { return None; }
@@ -33,7 +33,7 @@ pub(super) fn read(path: &Path, ext: &str) -> Option<Source> {
             if matches!(ext, "nef" | "arw") { image.dimensions = None; }
             return Some(image);
         }
-        "avif" | "heic" | "heif" => heif::depth(&mut file),
+        "avif" | "heic" | "heif" | "hif" => heif::depth(&mut file),
         "cr3" => cr3::depth(&mut file),
         "jxl" => {
             let (size, depth) = crate::look::decode::jxl_header(&mut std::io::BufReader::new(file))?;

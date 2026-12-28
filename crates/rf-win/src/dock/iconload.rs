@@ -217,6 +217,49 @@ fn shell_ask(need: u32) -> u32 {
     if need > SHELL_OK_PX { 256 } else { need }
 }
 
+/// An icon file on another computer, also one a pin saved by an earlier version still names: never opened, at any size
+/// (`folder_custom::icon_on_another_computer`).
+fn remote_resource(src: &IconSource) -> bool {
+    matches!(src, IconSource::Resource { file, .. } if crate::folder_custom::icon_on_another_computer(file, None))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DirectExeCandidate<'a> {
+    Absolute(std::path::PathBuf),
+    KnownFolder(&'a str),
+}
+
+fn is_local_exe_path(path: &Path) -> bool {
+    path.is_absolute()
+        && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+        && !crate::folder_custom::icon_on_another_computer(path, None)
+}
+
+fn parse_direct_exe_candidate(id: &str) -> Option<DirectExeCandidate<'_>> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('{') && trimmed.contains("}\\") {
+        let p = Path::new(trimmed);
+        return p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")).then_some(DirectExeCandidate::KnownFolder(trimmed));
+    }
+    let p = Path::new(trimmed);
+    is_local_exe_path(p).then(|| DirectExeCandidate::Absolute(p.to_path_buf()))
+}
+
+/// The local program file behind an "All apps" id that is a path.
+fn direct_exe_path(id: &str) -> Option<std::path::PathBuf> {
+    match parse_direct_exe_candidate(id)? {
+        DirectExeCandidate::Absolute(p) => p.is_file().then_some(p),
+        DirectExeCandidate::KnownFolder(raw) => {
+            let expanded = super::startpins::known_folder_id(raw)?;
+            let p = std::path::PathBuf::from(expanded);
+            (is_local_exe_path(&p) && p.is_file()).then_some(p)
+        }
+    }
+}
+
 /// The best picture one source has for an icon that needs `need` px, as it is stored (not resampled).
 pub fn fetch(src: &IconSource, need: u32) -> anyhow::Result<(Bgra, Used)> {
     // The shared LibreOffice process is not the module launcher. Asking the shell
@@ -226,12 +269,27 @@ pub fn fetch(src: &IconSource, need: u32) -> anyhow::Result<(Bgra, Used)> {
         anyhow::ensure!(!crate::folder_custom::icon_on_another_computer(path, None), "remote icon");
         return fetch(&IconSource::File(path.with_file_name("soffice.exe")), need);
     }
+    anyhow::ensure!(!remote_resource(src), "the icon file is on another computer");
     let shell = |used: Used| super::icons::raw_icon(src, shell_ask(need)).map(|b| (b, used));
     match src {
-        IconSource::Packaged(id) => match package_logo(id, need) {
-            Some(logo) => Ok((logo.bgra, Used::PackageAsset)),
-            None => shell(Used::Shell),
-        },
+        IconSource::Packaged(id) => {
+            if let Some(logo) = package_logo(id, need) {
+                return Ok((logo.bgra, Used::PackageAsset));
+            }
+            // The shell first: a shortcut in Start can have an icon of its own, which the program's file does not know. The file is
+            // read when the shell fails or does not answer in time.
+            match shell(Used::Shell) {
+                Ok(hit) => Ok(hit),
+                Err(e) => {
+                    if let Some(exe) = direct_exe_path(id)
+                        && let Some(bgra) = extract_icon_file(&exe, 0, need)
+                    {
+                        return Ok((bgra, Used::ProgramFrame));
+                    }
+                    Err(e)
+                }
+            }
+        }
         IconSource::File(p) if need > SHELL_OK_PX => match from_file(p, 0, need) {
             Some(r) => Ok(r),
             None => shell(Used::Shell),
@@ -250,6 +308,9 @@ pub fn fetch(src: &IconSource, need: u32) -> anyhow::Result<(Bgra, Used)> {
 /// shell could answer (a place, a program up to 48 px, a package whose files cannot be read). The probe counts with it, because the
 /// shell route needs the shell thread's window and is not worth starting to count. The size is the picture's own side.
 pub fn fetch_without_shell(src: &IconSource, need: u32) -> Option<(Used, u32)> {
+    if remote_resource(src) {
+        return None;
+    }
     match src {
         IconSource::Packaged(id) => package_logo(id, need).map(|l| (Used::PackageAsset, l.bgra.width)),
         IconSource::File(p) if need > SHELL_OK_PX => from_file(p, 0, need).map(|(b, u)| (u, b.width.max(b.height))),
@@ -644,6 +705,18 @@ mod tests {
         assert_eq!(rank(&[IconSource::File("a.exe".into())]), vec![0]);
     }
 
+    #[test]
+    fn an_icon_file_on_another_computer_is_not_opened_at_any_size() {
+        // (there on this disk, and refused by the same rule as a share: no network needed)
+        let far = IconSource::Resource { file: r"\\.\C:\Windows\System32\shell32.dll".into(), index: 3 };
+        let near = IconSource::Resource { file: r"C:\Windows\System32\shell32.dll".into(), index: 3 };
+        for need in [32, 64, 96] {
+            assert!(fetch(&far, need).is_err(), "{need}");
+            assert!(fetch_without_shell(&far, need).is_none(), "{need}");
+        }
+        assert!(fetch(&near, 64).is_ok());
+    }
+
     fn group_bytes(entries: &[(u8, u8, u16, u16)]) -> Vec<u8> {
         let mut b = vec![0, 0, 1, 0];
         b.extend((entries.len() as u16).to_le_bytes());
@@ -908,5 +981,17 @@ mod tests {
         assert!(package_dir("No.Such.Package_0000000000000").is_none());
         assert!(package_logo("No.Such.Package_0000000000000!App", 69).is_none());
         assert!(package_assets("not a package id").is_none());
+    }
+
+    #[test]
+    fn direct_exe_candidate_accepts_local_and_known_folder_exes_only() {
+        let abs = r"C:\Users\me\AppData\Local\Programs\DevCentr\DevHome.exe";
+        assert_eq!(parse_direct_exe_candidate(abs), Some(DirectExeCandidate::Absolute(PathBuf::from(abs))));
+        let kf = r"{6D809377-6AF0-444B-8957-A3773F02200E}\WizTree\WizTree64.exe";
+        assert_eq!(parse_direct_exe_candidate(kf), Some(DirectExeCandidate::KnownFolder(kf)));
+        assert_eq!(parse_direct_exe_candidate(r"\\server\share\App\App.exe"), None);
+        assert_eq!(parse_direct_exe_candidate("Microsoft.MicrosoftOfficeHub_8wekyb3d8bbwe!Microsoft.MicrosoftOfficeHub"), None);
+        assert_eq!(parse_direct_exe_candidate(r"C:\Apps\readme.txt"), None);
+        assert_eq!(parse_direct_exe_candidate(""), None);
     }
 }
