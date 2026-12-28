@@ -278,6 +278,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     // 1.2 appearance/text
     p("font", Some(AppearanceText), Top),
     p("text_percent", Some(AppearanceText), Top),
+    p("own_text_size", Some(AppearanceText), State),
     p("sidebar_text_percent", Some(AppearanceText), Top),
     p("sidebar_icon_px", Some(AppearanceText), Top),
     p("compact_window", Some(AppearanceText), Top),

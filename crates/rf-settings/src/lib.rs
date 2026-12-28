@@ -1859,6 +1859,10 @@ pub struct Settings {
     /// the current font size is too large". It sets the windows' base size, which the texts are measured in.
     #[serde(skip_serializing_if = "is_hundred")]
     pub text_percent: u16,
+    /// `text_percent` goes before the size the theme sets: the text's size was left out when a preset was put on (issue 4728). Another
+    /// theme picked ends it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub own_text_size: bool,
     /// The season's decorations (the New Year's: snow on the Dock's islands, ice on the search fields), drawn only while the season an
     /// update turned on holds (`seasonal::SEASON`). Off by default (2026-12-13: a look that changes by itself should be asked for):
     /// while a season holds, a notice strip offers it once (`notices`). Settings > General > Seasonal.
@@ -3240,6 +3244,7 @@ impl Default for Settings {
             cursor_shake: false,
             font: None,
             text_percent: 100,
+            own_text_size: false,
             seasonal_decor: false,
             seasonal_decor_no_dock: false,
             seasonal_desktop_snow: false,

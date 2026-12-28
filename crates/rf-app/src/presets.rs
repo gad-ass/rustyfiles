@@ -30,6 +30,9 @@ pub(crate) mod ready;
 mod tests;
 
 const THEME: &str = "theme_folder";
+
+/// The size of the text: these are taken or left together, by a tick of their own ([`Choice::own_text`]).
+const TEXT: [&str; 3] = ["text_percent", "sidebar_text_percent", "own_text_size"];
 const BACKGROUND: &str = "background_image";
 
 /// Settings that hold the path of a picture: the most it may take, and the kinds it may be. The preset carries the picture, never
@@ -494,18 +497,27 @@ impl Review {
         self.file.parent() == Some(places.presets.as_path())
     }
 
-    /// The text size the preset's theme sets. It goes before the user's own (`themes::text_percent`), so the summary has to say it.
-    /// Reads the theme: not on the interface thread.
-    pub(crate) fn theme_text(&self, places: &Places) -> Option<u16> {
-        let toml = match &self.theme {
-            ThemeHere::Same(folder) => files::read_up_to(&places.themes.join(folder).join(files::THEME_TOML), crate::theme_bundle::member_limit(files::THEME_TOML)?).ok(),
-            ThemeHere::New | ThemeHere::Differs => {
-                let name = self.preset.values().into_iter().find(|(n, _)| n == THEME).and_then(|(_, r)| if let Read::Value(v) = r { Some(v) } else { None })?;
-                files::theme_toml(&self.file, name.as_str()?)
-            }
-            ThemeHere::None | ThemeHere::Absent => None,
+    /// The size of the windows' text and of the sidebar's with the preset on, as they are seen: a theme's size goes before the
+    /// setting's. `keep_theme` as in [`Choice`]. Reads the theme: not on the interface thread.
+    pub(crate) fn text_sizes(&self, s: &Settings, keep_theme: bool, places: &Places) -> (u16, u16) {
+        let left = self.plan.left_names();
+        let values = self.preset.values().into_iter().filter(|(n, _)| !left.contains(n)).filter_map(|(n, v)| if let Read::Value(v) = v { Some((n, v)) } else { None });
+        let (theme, text): (Vec<_>, Vec<_>) = values.filter(|(n, _)| n == THEME || TEXT.contains(&n.as_str())).partition(|(n, _)| n == THEME);
+        let theme = theme.first().map(|(_, v)| v.as_str().unwrap_or_default());
+        let mut start = s.clone();
+        // (as `put` does)
+        start.own_text_size &= theme.is_none();
+        let after = with_values(&start, &LookSettings::default(), &text).map_or(start, |x| x.0);
+        let here = |folder: &str| files::read_up_to(&places.themes.join(folder).join(files::THEME_TOML), crate::theme_bundle::member_limit(files::THEME_TOML)?).ok();
+        let theme_size = match (&self.theme, theme) {
+            // (the theme on now stays)
+            (_, None) => crate::themes::text_percent(),
+            (_, Some("")) | (ThemeHere::None | ThemeHere::Absent, _) => None,
+            (ThemeHere::Same(folder), _) => here(folder).and_then(|t| crate::themes::text_percent_in(&t)),
+            (ThemeHere::Differs, Some(name)) if keep_theme => here(name).and_then(|t| crate::themes::text_percent_in(&t)),
+            (ThemeHere::New | ThemeHere::Differs, Some(name)) => files::theme_toml(&self.file, name).and_then(|t| crate::themes::text_percent_in(&t)),
         };
-        crate::themes::text_percent_in(&toml?)
+        (crate::settings::text_size(&after, theme_size), after.sidebar_text_percent)
     }
 }
 
@@ -691,6 +703,8 @@ pub(crate) struct Choice {
     pub keep_theme: bool,
     /// Take [`Review::weaker`] too.
     pub weaken: bool,
+    /// The size the windows' text has now, where the text is to stay as it is: the preset's size and its theme's are left out.
+    pub own_text: Option<u16>,
 }
 
 /// A preset ready to be put on: its theme and pictures are on this device.
@@ -714,6 +728,11 @@ pub(crate) fn prepare(r: &Review, choice: &Choice, places: &Places) -> Result<Re
         .filter(|(n, _)| !left.contains(n) && !guarded.contains(&n.as_str()) && part_named(n).is_some_and(|p| choice.parts.contains(&p)))
         .filter_map(|(n, v)| if let Read::Value(v) = v { Some((n, v)) } else { None })
         .collect();
+    let own_text = choice.own_text.filter(|_| choice.parts.contains(&Part::Look));
+    if let Some(size) = own_text {
+        values.retain(|(n, _)| !TEXT.contains(&n.as_str()));
+        values.extend([("text_percent".to_string(), json!(size)), ("own_text_size".to_string(), json!(true))]);
+    }
     let named = values.iter().find(|(n, _)| n == THEME).map(|(_, v)| v.as_str().unwrap_or_default().to_string());
     let keeps = choice.keep_theme && r.theme == ThemeHere::Differs;
     let folder = match (&r.theme, named.clone().unwrap_or_default()) {
@@ -732,7 +751,7 @@ pub(crate) fn prepare(r: &Review, choice: &Choice, places: &Places) -> Result<Re
         r.preset.more.get("active").and_then(|v| serde_json::from_value(v.clone()).ok())
     } else {
         let not_taken = Part::ALL.iter().filter(|p| r.preset.parts.contains_key(p.key()) && !choice.parts.contains(p)).map(|p| p.key());
-        let without = not_taken.chain(keeps.then_some(THEME)).chain(guarded.iter().copied()).map(str::to_string).collect();
+        let without = not_taken.chain(keeps.then_some(THEME)).chain(guarded.iter().copied()).chain(own_text.iter().flat_map(|_| TEXT)).map(str::to_string).collect();
         Some(ActivePreset { id: r.preset.id.clone(), since: chrono::Utc::now().timestamp_millis(), without })
     };
     Ok(Ready { values, under, active })

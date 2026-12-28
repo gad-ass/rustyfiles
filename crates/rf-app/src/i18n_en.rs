@@ -4676,7 +4676,6 @@ pub const EN: &[(&str, &str)] = &[
     ("Ön ayarda tema yok, şimdiki tema kapanır.", "The preset has no theme, so yours is taken off."),
     ("Bu bilgisayarda var.", "It is on this computer."),
     ("Burada yok. Ön ayarla birlikte gelir.", "It is not here. It comes with the preset."),
-    ("Metin boyutunu da belirler: {from} → {to}.", "It also sets the text size: {from} → {to}."),
     ("Burada aynı adda başka bir sürümü var. Ön ayardaki onun yanına konur, buradaki olduğu gibi kalır.", "Another version with this name is here. The preset's is put beside it, and yours stays as it is."),
     ("Ön ayardaki", "The preset's"),
     ("Buradaki", "The one here"),

@@ -57,7 +57,7 @@ fn all_changed() -> (Settings, LookSettings) {
 }
 
 fn all(keep_theme: bool) -> Choice {
-    Choice { parts: Part::ALL.to_vec(), keep_theme, weaken: true }
+    Choice { parts: Part::ALL.to_vec(), keep_theme, weaken: true, own_text: None }
 }
 
 fn seen(file: &Path, s: &Settings, look: &LookSettings, places: &Places) -> Review {
@@ -240,7 +240,7 @@ fn what_protects_less_is_named_and_taken_only_on_purpose() {
 
     // not ticked: they stay, the rest is taken, and the preset is on without a change
     let (mut s, mut l) = (safe.clone(), look.clone());
-    put(&prepare(&r, &Choice { parts: Part::ALL.to_vec(), keep_theme: false, weaken: false }, &a).unwrap(), &mut s, &mut l).unwrap();
+    put(&prepare(&r, &Choice { parts: Part::ALL.to_vec(), keep_theme: false, weaken: false, own_text: None }, &a).unwrap(), &mut s, &mut l).unwrap();
     assert!(GUARDS.iter().all(|(_, protects)| protects(&s) == protects(&safe)));
     assert_eq!(s.show_hidden, bold.show_hidden);
     assert!(changed_since(&seen(&to_bold, &s, &l, &a), s.preset_active.as_ref().unwrap()).is_empty());
@@ -255,7 +255,7 @@ fn what_protects_less_is_named_and_taken_only_on_purpose() {
     // going back is exact, whatever it protects
     let back = save_before("Before".into(), Vec::new(), &bold, &look, &a).unwrap();
     let (mut s, mut l) = (safe.clone(), look.clone());
-    put(&prepare(&seen(&back, &s, &l, &a), &Choice { parts: Part::ALL.to_vec(), keep_theme: false, weaken: false }, &a).unwrap(), &mut s, &mut l).unwrap();
+    put(&prepare(&seen(&back, &s, &l, &a), &Choice { parts: Part::ALL.to_vec(), keep_theme: false, weaken: false, own_text: None }, &a).unwrap(), &mut s, &mut l).unwrap();
     assert_eq!(held(&s, &l), held(&bold, &look));
     fs::remove_dir_all(d).unwrap();
 }
@@ -326,7 +326,7 @@ fn a_preset_touches_only_the_parts_taken() {
     let r = seen(&file, &plain.0, &plain.1, &a);
     for part in Part::ALL {
         let (mut s, mut look) = plain.clone();
-        put(&prepare(&r, &Choice { parts: vec![part], keep_theme: false, weaken: true }, &a).unwrap(), &mut s, &mut look).unwrap();
+        put(&prepare(&r, &Choice { parts: vec![part], keep_theme: false, weaken: true, own_text: None }, &a).unwrap(), &mut s, &mut look).unwrap();
         let (now, before, theirs) = (held(&s, &look), held(&plain.0, &plain.1), held(&from, &from_look));
         for n in names() {
             let wanted = if part_named(n) == Some(part) { &theirs[n] } else { &before[n] };
@@ -394,10 +394,10 @@ fn the_theme_comes_along_and_never_over_another() {
     };
     // not there: it is unpacked, licence and all, and what stood under it comes back when it is taken off
     let (e, b) = device("theme-b");
-    let text = || seen(&file, &Settings::default(), &look, &b).theme_text(&b);
-    assert_eq!(text(), Some(80), "said before the theme is here");
+    let text = || seen(&file, &Settings::default(), &look, &b).text_sizes(&Settings::default(), false, &b).0;
+    assert_eq!(text(), 80, "said before the theme is here");
     let (was, mut t) = go(&b, false);
-    assert_eq!(text(), Some(80));
+    assert_eq!(text(), 80);
     assert_eq!((was, t.theme_folder.as_str()), (ThemeHere::New, "Ink"));
     assert_eq!(fs::read_to_string(b.themes.join("Ink/LICENSE")).unwrap(), "CC BY 4.0, someone");
     assert_eq!((t.background_image.clone(), t.background_opacity), (Some(b.themes.join("Ink").join("background.png")), 0.2));
@@ -468,7 +468,7 @@ fn a_file_from_someone_else_changes_nothing_unasked() {
     assert!(!r.plan.changes.iter().any(|c| ["search_history", "ferry_inbox", "preset_active"].contains(&c.name.as_str())), "this device's own things are not even offered");
     let default: Vec<Part> = Part::ALL.into_iter().filter(|p| p.by_default()).collect();
     let (mut s, mut l) = (plain.clone(), look.clone());
-    put(&prepare(&r, &Choice { parts: default, keep_theme: false, weaken: true }, &a).unwrap(), &mut s, &mut l).unwrap();
+    put(&prepare(&r, &Choice { parts: default, keep_theme: false, weaken: true, own_text: None }, &a).unwrap(), &mut s, &mut l).unwrap();
     assert!(s.show_hidden, "one bad value costs that value only");
     s.show_hidden = false;
     s.preset_active = None;
@@ -670,10 +670,79 @@ fn the_ready_made_presets_are_whole() {
     }
 }
 
+/// The text size the theme that is on sets.
+fn theme_size(s: &Settings, a: &Places) -> Option<u16> {
+    crate::themes::text_percent_in(&fs::read(a.themes.join(&s.theme_folder).join("theme.toml")).ok()?)
+}
+
+/// Issue 4728: the size of the text is left out by itself, whichever theme sets one, and comes back with "Before: ...".
+#[test]
+fn the_text_stays_as_large_as_it_is_when_its_size_is_left_out() {
+    let plain = || (Settings { text_percent: 125, sidebar_text_percent: 110, ..Default::default() }, LookSettings::default());
+    let left_out = |now: u16| Choice { own_text: Some(now), ..all(false) };
+    for (made, _) in ready::PRESETS.iter() {
+        let key = made.key;
+        let (d, a) = device(&format!("text-{key}"));
+        let file = made.file(&a).unwrap();
+        let ((mut s, mut look), (mut with, mut with_look)) = (plain(), plain());
+        let r = seen(&file, &s, &look, &a);
+        let back = save_before("Before".into(), Vec::new(), &s, &look, &a).unwrap();
+        put(&prepare(&r, &all(false), &a).unwrap(), &mut with, &mut with_look).unwrap();
+        put(&prepare(&r, &left_out(125), &a).unwrap(), &mut s, &mut look).unwrap();
+        assert_eq!((crate::settings::text_size(&s, theme_size(&s, &a)), s.sidebar_text_percent), (125, 110), "{key}");
+        // all the rest is the preset's
+        let mut same = s.clone();
+        (same.text_percent, same.sidebar_text_percent, same.own_text_size) = (with.text_percent, with.sidebar_text_percent, with.own_text_size);
+        assert_eq!(held(&same, &look), held(&with, &with_look), "{key}");
+        // left out on purpose it is no change
+        let again = seen(&file, &s, &look, &a);
+        assert_eq!(changed_since(&again, s.preset_active.as_ref().unwrap()), [""; 0], "{key}");
+        // the size of a theme that is on is the size there is, and stays too
+        if let Some(size) = theme_size(&with, &a) {
+            put(&prepare(&r, &left_out(size), &a).unwrap(), &mut with, &mut with_look).unwrap();
+            crate::theme_bundle::switch(&mut with, String::new(), None);
+            assert_eq!((with.text_percent, with.own_text_size), (size, false), "{key}: another theme picked ends it");
+        }
+        put(&prepare(&seen(&back, &s, &look, &a), &all(false), &a).unwrap(), &mut s, &mut look).unwrap();
+        let was = plain();
+        assert_eq!(held(&s, &look), held(&was.0, &was.1), "{key}: going back");
+        fs::remove_dir_all(d).unwrap();
+    }
+    // without the look nothing of the text is touched
+    let (d, a) = device("text-no-look");
+    let (mut s, mut look) = plain();
+    let r = seen(&ready::PRESETS[0].0.file(&a).unwrap(), &s, &look, &a);
+    put(&prepare(&r, &Choice { parts: vec![Part::Files], ..left_out(100) }, &a).unwrap(), &mut s, &mut look).unwrap();
+    assert_eq!((s.text_percent, s.sidebar_text_percent, s.own_text_size), (125, 110, false));
+    fs::remove_dir_all(d).unwrap();
+}
+
+/// A version from before the text's own tick reads such settings and presets: it does not know the one new name, and all the rest is as
+/// it was.
+#[test]
+fn the_kept_text_size_costs_an_older_version_nothing() {
+    let kept = Settings { text_percent: 125, own_text_size: true, show_hidden: true, ..Default::default() };
+    let mut table = toml::Table::try_from(&kept).unwrap();
+    assert!(!toml::Table::try_from(Settings::default()).unwrap().contains_key("own_text_size"), "written only where it is used");
+    // (to this version a name nobody knows is what `own_text_size` is to that one)
+    let own = table.remove("own_text_size").unwrap();
+    table.insert("own_text_size_of_a_later_version".into(), own);
+    let read = Settings::parse_lenient(&toml::to_string(&table).unwrap()).unwrap();
+    assert_eq!((read.text_percent, read.show_hidden, read.own_text_size), (125, true, false));
+    let file = stranger(json!({ "look": { "text_percent": 125, "own_text_size_of_a_later_version": true } }));
+    let (d, a) = device("text-older");
+    let path = d.join("p.rfpreset");
+    by_hand(&path, file, &[]);
+    let r = seen(&path, &Settings::default(), &LookSettings::default(), &a);
+    assert_eq!(r.plan.changes.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["text_percent"]);
+    assert_eq!(r.plan.left.iter().map(|l| (l.name.as_str(), l.why.clone())).collect::<Vec<_>>(), [("own_text_size_of_a_later_version", Why::Unknown)]);
+    fs::remove_dir_all(d).unwrap();
+}
+
 #[test]
 fn the_ready_made_presets_go_on_and_off() {
     let own = crate::settings::ColumnPrefs { properties: vec!["System.Media.Duration:140".into()], ..Default::default() };
-    let plain = || (Settings { columns: own.clone(), ..Default::default() }, LookSettings::default());
+    let plain = || (Settings { columns: own.clone(), text_percent: 125, sidebar_text_percent: 110, ..Default::default() }, LookSettings::default());
     for (made, _) in ready::PRESETS.iter() {
         let key = made.key;
         let (d, a) = device(&format!("ready-{key}"));
@@ -682,11 +751,14 @@ fn the_ready_made_presets_go_on_and_off() {
         let r = seen(&file, &s, &look, &a);
         assert_eq!((&r.plan.left[..], &r.weaker[..]), (&[][..], &[][..]), "{key}");
         assert_eq!(r.theme, if made.theme.is_empty() { ThemeHere::None } else { ThemeHere::New }, "{key}");
+        let size = match key { "two-panes" => 80, "hacker" => 87, "darkroom" => 93, "tarn" => 106, _ => 100 };
+        assert_eq!(r.text_sizes(&s, false, &a), (size, 0), "{key}");
         let back = save_before("Before".into(), Vec::new(), &s, &look, &a).unwrap();
         let mut ready = prepare(&r, &all(false), &a).unwrap();
         adopt(&r, &mut ready, &a).unwrap();
         put(&ready, &mut s, &mut look).unwrap();
         assert_eq!(s.columns.properties, own.properties, "{key}: the user's own columns");
+        assert_eq!((crate::settings::text_size(&s, theme_size(&s, &a)), s.sidebar_text_percent), (size, 0), "{key}: the size it said");
         // on, it is one of the user's, with nothing left to change
         let mine = files::list(&a.presets).unwrap();
         assert_eq!(mine.len(), 1, "{key}");

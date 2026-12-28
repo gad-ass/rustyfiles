@@ -76,8 +76,11 @@ struct Summary {
     taken: HashSet<Part>,
     open: HashSet<Part>,
     keep_theme: bool,
-    /// What the preset's theme makes of the text size, from and to, when it changes it.
-    theme_text: Option<(u16, u16)>,
+    /// What becomes of the text's size, in words: with the preset's theme, and with the one here kept. In no part's lines or count.
+    text: [Vec<String>; 2],
+    /// The tick of these, and the size the windows' text has now.
+    take_text: bool,
+    text_now: u16,
     focus: FocusHandle,
     /// The keyboard goes to the page at its first draw.
     take_focus: bool,
@@ -251,15 +254,12 @@ fn row_title(name: &str) -> Option<String> {
     crate::settings_view::row_of_id(name).and_then(|r| r.1)
 }
 
-/// What a value is called, where a short word says it: a switch, a percentage, a font's name.
+/// What a value is called, where a short word says it: a switch, a font's name.
 fn value_words(name: &str, value: &Value, s: &Settings) -> Option<String> {
     if let Some(words) = crate::settings_spec::value_words(name, s) {
         return Some(words);
     }
     match value {
-        // (a settings file leaves 100% out, and 0 says "as the window's")
-        _ if name == "text_percent" => Some(format!("{}%", s.text_percent)),
-        Value::Number(n) if name.ends_with("_percent") && n.as_f64() != Some(0.) => Some(format!("{n}%")),
         Value::String(x) if name == "font" && !x.is_empty() => Some(x.clone()),
         _ => None,
     }
@@ -272,14 +272,24 @@ fn page_name(name: &str) -> String {
     sub.map_or_else(String::new, |sub| crate::i18n::t(crate::settings_nav::info(sub).shown_name()).to_string())
 }
 
+/// What becomes of the size of the windows' text and of the sidebar's (`Review::text_sizes`). Nothing where they stay.
+fn text_lines(now: (u16, u16), to: (u16, u16)) -> Vec<String> {
+    let line = |title: &str, now: u16, to: u16| {
+        let size = |n: u16| if n == 0 { t!("Pencereyle aynı").to_string() } else { format!("{n}%") };
+        (now != to).then(|| format!("{title}: {} → {}", size(now), size(to)))
+    };
+    [line(t!("Yazı boyutu"), now.0, to.0), line(t!("Kenar çubuğunda yazı boyutu"), now.1, to.1)].into_iter().flatten().collect()
+}
+
 /// The changes in words, part by part. Off the interface thread: a value's words cost a look at all the settings.
 fn part_lines(r: &Review, s: &Settings, look: &LookSettings) -> Vec<PartLines> {
     let values: Vec<(String, Value)> = r.plan.changes.iter().filter(|c| !super::is_picture(&c.name)).map(|c| (c.name.clone(), c.to.clone())).collect();
     let after = super::with_values(s, look, &values).map_or_else(|_| s.clone(), |x| x.0);
     let mut out = Vec::new();
     for part in Part::ALL {
-        // (the theme has a card of its own above the parts, and what protects less a row of its own)
-        let changes: Vec<_> = r.plan.changes.iter().filter(|c| c.part == part && c.name != THEME && !r.weaker.contains(&c.name.as_str())).collect();
+        // (the theme has a card of its own above the parts, and so have the text's size and what protects less)
+        let own_row = |n: &str| n == THEME || super::TEXT.contains(&n) || r.weaker.contains(&n);
+        let changes: Vec<_> = r.plan.changes.iter().filter(|c| c.part == part && !own_row(&c.name)).collect();
         if changes.is_empty() {
             continue;
         }
@@ -641,17 +651,17 @@ fn look_at(find: impl FnOnce(&Places) -> anyhow::Result<PathBuf> + Send + 'stati
             let r = super::review(&file, &s, &look, places).map_err(|t| anyhow::anyhow!(trouble_words(&t)))?;
             let (parts, left) = (part_lines(&r, &s, &look), left_rows(&r, System::here()));
             let mine = r.saved_here(places);
-            let now = crate::themes::text_percent().unwrap_or(s.text_percent);
-            let theme_text = r.theme_text(places).filter(|to| *to != now).map(|to| (now, to));
-            Ok((r, parts, left, mine, theme_text))
+            let now = (settings::text_size(&s, crate::themes::text_percent()), s.sidebar_text_percent);
+            let text = [false, true].map(|keep_theme| text_lines(now, r.text_sizes(&s, keep_theme, places)));
+            Ok((r, parts, left, mine, text, now.0))
         },
-        |(review, parts, left, weaken, theme_text), cx| {
+        |(review, parts, left, weaken, text, text_now), cx| {
             // (going back takes everything back)
             let taken = Part::ALL.into_iter().filter(|p| review.ours || p.by_default()).collect();
             let open = parts.first().map(|p| p.part).into_iter().collect();
             let focus = cx.focus_handle();
             let weaker = weaker_lines(&review);
-            state(cx).summary = Some(Summary { review: Arc::new(review), weaker, weaken, parts, left, taken, open, keep_theme: false, theme_text, focus, take_focus: true, before: None });
+            state(cx).summary = Some(Summary { review: Arc::new(review), weaker, weaken, parts, left, taken, open, keep_theme: false, text, take_text: true, text_now, focus, take_focus: true, before: None });
             crate::settings_view::page_to_top();
         },
     );
@@ -683,14 +693,20 @@ fn leave_summary(cx: &mut App) {
 fn chosen(sum: &Summary) -> usize {
     let theme = usize::from(sum.taken.contains(&Part::Look) && sum.review.plan.changes.iter().any(|c| c.name == THEME) && !(sum.keep_theme && sum.review.theme == ThemeHere::Differs));
     let weaker = if sum.weaken { sum.weaker.iter().filter(|(p, _)| sum.taken.contains(p)).count() } else { 0 };
-    sum.parts.iter().filter(|p| sum.taken.contains(&p.part)).map(|p| p.count).sum::<usize>() + theme + weaker
+    let text = if sum.take_text { text_change(sum).len() } else { 0 };
+    sum.parts.iter().filter(|p| sum.taken.contains(&p.part)).map(|p| p.count).sum::<usize>() + theme + weaker + text
+}
+
+/// What the chosen parts make of the text's size.
+fn text_change(sum: &Summary) -> &[String] {
+    if sum.taken.contains(&Part::Look) { &sum.text[usize::from(sum.keep_theme)] } else { &[] }
 }
 
 /// Puts the preset of the summary on: first the settings as they are go into a preset of their own, then everything changes at once.
 fn apply(window: &mut Window, cx: &mut App) {
     let Some(sum) = state(cx).summary.as_ref() else { return };
     let r = sum.review.clone();
-    let choice = Choice { parts: Part::ALL.into_iter().filter(|p| sum.taken.contains(p)).collect(), keep_theme: sum.keep_theme, weaken: sum.weaken };
+    let choice = Choice { parts: Part::ALL.into_iter().filter(|p| sum.taken.contains(p)).collect(), keep_theme: sum.keep_theme, weaken: sum.weaken, own_text: (!sum.take_text).then_some(sum.text_now) };
     // (not the name of the one gone back to: the list would show it twice)
     let back = if r.ours { t!("Geri dönmeden önce").to_string() } else { t!("Önce: {x}").replace("{x}", &r.preset.name) };
     let colors = colors_of(&Palette::for_window(window));
@@ -1087,9 +1103,9 @@ pub(crate) fn summary(p: &Palette, cx: &mut App) -> Option<Vec<AnyElement>> {
     let wide = crate::settings_view::content_width(cx) >= 720.;
     let sum = state(cx).summary.as_ref()?;
     let mut changes = v_flex().flex_1().min_w_0().gap_2().child(heading(p, t!("Değişecekler")));
-    changes = changes.children(weaker_card(p, sum)).children(theme_card(p, sum));
+    changes = changes.children(weaker_card(p, sum)).children(theme_card(p, sum)).children(text_card(p, sum));
     if sum.parts.is_empty() {
-        if chosen(sum) == 0 && sum.weaker.is_empty() {
+        if chosen(sum) == 0 && sum.weaker.is_empty() && text_change(sum).is_empty() {
             changes = changes.child(shell(p).px(space::LG).py(space::MD).child(typography::BODY.apply(div()).whitespace_normal().child(t!("Bütün ayarlar zaten bu ön ayardaki gibi."))));
         }
     } else {
@@ -1111,7 +1127,7 @@ pub(crate) fn summary(p: &Palette, cx: &mut App) -> Option<Vec<AnyElement>> {
 
 /// A box with words, which are the box's: a click on them ticks it. Enter is "apply" on this page, also with the keyboard on a box;
 /// Space ticks it.
-fn tick(id: usize, p: &Palette, on: bool, words: &'static str, run: impl Fn(&mut App) + 'static) -> Stateful<Div> {
+fn tick(id: usize, p: &Palette, on: bool, words: impl Into<SharedString>, run: impl Fn(&mut App) + 'static) -> Stateful<Div> {
     let ring = p.text;
     h_flex()
         .id(("preset-tick", id))
@@ -1137,7 +1153,7 @@ fn tick(id: usize, p: &Palette, on: bool, words: &'static str, run: impl Fn(&mut
         })
         .on_click(move |_, _, cx| run(cx))
         .child(crate::disk_usage::check_box(("preset-tick-box", id), on, false, p))
-        .child(typography::BODY.apply(div()).min_w_0().whitespace_normal().when(!on, |d| d.text_color(p.text_secondary)).child(words))
+        .child(typography::BODY.apply(div()).min_w_0().whitespace_normal().when(!on, |d| d.text_color(p.text_secondary)).child(words.into()))
 }
 
 /// What in the parts taken would protect less against losing files or unsaved work: first on the page, and taken only with its own tick.
@@ -1163,6 +1179,13 @@ fn weaker_card(p: &Palette, sum: &Summary) -> Option<AnyElement> {
             .child(v_flex().pl(px(44.)).pr(space::LG).pb(space::MD).gap(space::SM).children(words.into_iter().map(line)))
             .into_any_element(),
     )
+}
+
+/// The size of the text, with a tick of its own: someone who needs larger text can take the rest of the look without it.
+fn text_card(p: &Palette, sum: &Summary) -> Option<AnyElement> {
+    let lines = text_change(sum);
+    let row = || tick(Part::ALL.len() + 1, p, sum.take_text, lines.join(" · "), |cx| change(cx, |s| s.take_text = !s.take_text));
+    (!lines.is_empty()).then(|| shell(p).child(h_flex().w_full().px(space::LG).py(space::SM).items_center().child(row())).into_any_element())
 }
 
 fn amber(p: &Palette) -> Hsla {
@@ -1207,11 +1230,7 @@ fn theme_card(p: &Palette, sum: &Summary) -> Option<AnyElement> {
         )
     });
     let dim = !sum.taken.contains(&Part::Look);
-    let line = match sum.theme_text.filter(|_| !sum.keep_theme) {
-        Some((from, to)) => format!("{line} {}", t!("Metin boyutunu da belirler: {from} → {to}.").replace("{from}", &format!("{from}%")).replace("{to}", &format!("{to}%"))),
-        None => line.into(),
-    };
-    Some(shell(p).when(dim, |d| d.opacity(0.5)).child(row(picture(p, &r.preset.colors, 54.), title, None, line, p, Vec::new())).children(choice).into_any_element())
+    Some(shell(p).when(dim, |d| d.opacity(0.5)).child(row(picture(p, &r.preset.colors, 54.), title, None, line.into(), p, Vec::new())).children(choice).into_any_element())
 }
 
 fn part_row(p: &Palette, part: &PartLines, taken: bool, open: bool) -> AnyElement {
@@ -1300,7 +1319,7 @@ fn left_card(p: &Palette, rows: &[LeftRow]) -> AnyElement {
 mod tests {
     // (by name: `gpui::*` has a `test` of its own)
     use super::super::{Label, Part, Places, System, part_named};
-    use super::{HashSet, LookSettings, Palette, Settings, Value, color, colors_of, left_rows, part_lines, part_name, weaker_words};
+    use super::{HashSet, LookSettings, Palette, Settings, Value, color, colors_of, left_rows, part_lines, part_name, text_lines, weaker_words};
 
     #[test]
     fn only_a_plain_colour_is_drawn() {
@@ -1327,16 +1346,23 @@ mod tests {
         let r = super::super::review(&file, &plain, &look, &places).unwrap();
         let parts = part_lines(&r, &plain, &look);
         // (a page's own test holds the counts: here that nothing is lost between the names and the counts)
-        assert_eq!(parts.iter().map(|p| p.count).sum::<usize>(), r.plan.changes.len());
+        // (one is the text's size, which has a row of its own)
+        assert_eq!(parts.iter().map(|p| p.count).sum::<usize>() + 1, r.plan.changes.len());
+        assert_eq!(text_lines((100, 0), r.text_sizes(&plain, false, &places)).len(), 1);
         for part in &parts {
             assert!(part.lines.len() + part.rest.iter().map(|r| r.1).sum::<usize>() <= part.count);
             assert!(part.rest.iter().all(|r| !r.0.is_empty()), "{part:?}");
         }
-        let line = parts.iter().flat_map(|p| &p.lines).find(|l| l.to.as_deref() == Some("112%")).expect("the text size, in words");
-        assert_eq!(line.from.as_deref(), Some("100%"));
         let left = left_rows(&r, System::Windows);
         assert!(left.len() == 1 && left[0].title.contains("git.exe"), "{left:?}");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_text_size_is_said_only_where_it_changes() {
+        assert!(text_lines((112, 0), (112, 0)).is_empty());
+        let both = text_lines((125, 0), (93, 87));
+        assert!(both.len() == 2 && both[0].ends_with(": 125% → 93%") && both[1].ends_with(" → 87%"), "{both:?}");
     }
 
     #[test]

@@ -371,6 +371,7 @@ open_after_extract
 open_folders_in_new_tab
 open_packaged_alone
 open_rules
+own_text_size
 own_thumbnails
 pages_in_new_tab
 palette_folder_history
