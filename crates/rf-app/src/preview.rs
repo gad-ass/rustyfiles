@@ -979,7 +979,9 @@ impl Preview {
         let real = self.real_of(&path);
         let pdf = self.own_pdf(real.as_ref(), &e, p.hover, cx);
         let handler = pdf.is_none() && !self.is_hidden() && real.is_some() && self.wants_handler(&path, &e, cx);
-        let pdf = pdf.or_else(|| if handler { None } else { self.own_layers(real.as_ref(), &e, p.hover, cx) });
+        let size = window.viewport_size();
+        let room = (f32::from(size.width), f32::from(size.height));
+        let pdf = pdf.or_else(|| if handler { None } else { self.own_layers(real.as_ref(), &e, p.hover, room, cx) });
         let text = self.text.as_ref().filter(|(tp, _)| *tp == path).map(|(_, t)| t.clone());
         // audio / video: our player, as in the pane
         let playable = !handler && self.playable(&path, &e);
@@ -1694,8 +1696,8 @@ impl Preview {
     }
 
     /// An EXR file with more than one layer, with the bar of its layers under it as in DirectLook. None for every other file, and until the
-    /// layers are known: the picture then stands there as any other.
-    fn own_layers(&mut self, real: Option<&PathBuf>, e: &Entry, bg: Hsla, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// layers are known and there is a picture to draw with them: the thumbnail then stands there as for any other.
+    fn own_layers(&mut self, real: Option<&PathBuf>, e: &Entry, bg: Hsla, room: (f32, f32), cx: &mut Context<Self>) -> Option<AnyElement> {
         let real = real.filter(|_| !e.is_dir() && !e.is_cloud_placeholder() && e.ext.eq_ignore_ascii_case("exr"))?;
         if self.exr.as_ref().is_none_or(|(p, ..)| p != real) {
             let path = real.clone();
@@ -1706,6 +1708,7 @@ impl Preview {
                 let Some(layers) = cx.background_spawn(async move { crate::look::viewers::image::open_layers(&asked) }).await else { return };
                 let _ = this.update(cx, |v, cx| {
                     let view = crate::look::viewers::image::pane_view(path, layers, bg, cx);
+                    cx.observe(&view, |_, _, cx| cx.notify()).detach();
                     if let Some((_, shown, _)) = &mut v.exr {
                         *shown = Some(view);
                         cx.notify();
@@ -1715,6 +1718,9 @@ impl Preview {
             self.exr = Some((real.clone(), None, task));
         }
         let view = self.exr.as_ref()?.1.clone()?;
+        if !view.update(cx, |v, _| v.takes_over(room)) {
+            return None;
+        }
         self.hide_host();
         // (it was counted from the thumbnail: wrong for another layer or channel, and standing still under a film)
         self.histogram = None;
@@ -2537,7 +2543,8 @@ impl Preview {
         let picture_default = if handler || pdf.is_some() { rf_core::previewpane::PICTURE_HANDLER_DEFAULT_H } else { rf_core::previewpane::PICTURE_DEFAULT_H };
         let picture_h = rf_core::previewpane::stored_picture_height(cx.global::<crate::settings::Settings>().preview_picture_height, picture_default);
         // (after the height: the layers' bar takes its room from the picture, so nothing below moves when it comes)
-        let pdf = pdf.or_else(|| if handler { None } else { self.own_layers(real.as_ref(), &e, p.hover, cx) });
+        let room = (cx.global::<crate::settings::Settings>().preview_width - 24., picture_h);
+        let pdf = pdf.or_else(|| if handler { None } else { self.own_layers(real.as_ref(), &e, p.hover, room, cx) });
         let visual_box: AnyElement = if video_on {
             // our player draws the video here (its own window, kept over this box)
             let me = cx.entity().downgrade();

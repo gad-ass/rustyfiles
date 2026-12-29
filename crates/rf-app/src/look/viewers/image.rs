@@ -18,7 +18,7 @@ use rf_win::look::frame::{self, Pass};
 use rf_win::thumbs::Bgra;
 
 use super::zoom;
-use crate::look::viewer::{MoreItem, Prepared, Probe, ThemeChoice, Viewer};
+use crate::look::viewer::{Loaded, MoreItem, Prepared, Probe, ThemeChoice, Viewer};
 use crate::look::config::LookSettings;
 use crate::settings::LookImageTheme;
 use crate::sequence::bar::note_text;
@@ -53,6 +53,25 @@ pub struct ImageViewer {
     active: Option<Rc<Cell<bool>>>,
     /// The file turned out to be a frame of a sequence.
     sequence: Rc<Cell<bool>>,
+    loaded: Option<LoadedImage>,
+}
+
+struct LoadedImage {
+    dims: Option<(u32, u32)>,
+    /// The layers of an EXR file, empty for every other picture: how many there are is known before the first picture, so that it does
+    /// not jump when their bar comes.
+    layers: Vec<rf_win::look::exr::Layer>,
+}
+
+fn load_image(f: &Probe) -> LoadedImage {
+    let exr = (f.ext == "exr").then(|| rf_win::look::exr::layers(&f.path).ok()).flatten();
+    let (size, layers) = exr.map_or((None, Vec::new()), |l| (Some(l.size), l.list));
+    let dims = if rf_win::look::decode::is_raw(&f.ext) {
+        None
+    } else {
+        size.or_else(|| rf_win::look::decode::dimensions(&f.path))
+    };
+    LoadedImage { dims, layers }
 }
 
 impl Viewer for ImageViewer {
@@ -66,18 +85,22 @@ impl Viewer for ImageViewer {
         // design files (CorelDRAW, EPS, Krita…): the picture saved inside them
         f.is_file() && (EXTENSIONS.contains(&f.ext.as_str()) || rf_win::design::sniff(&f.ext, &f.head))
     }
+    fn loader(&self) -> Option<fn(&Probe) -> Loaded> {
+        Some(|f| Box::new(load_image(f)))
+    }
+    fn take_loaded(&mut self, loaded: Loaded) {
+        self.loaded = loaded.downcast::<LoadedImage>().ok().map(|l| *l);
+    }
     fn prepare(&mut self, f: &Probe, cx: &mut App) -> Prepared {
         let name = super::file_name(&f.path);
         let raw = rf_win::look::decode::is_raw(&f.ext);
-        // (how many layers there are is known before the first picture, so that it does not jump when their bar comes)
-        let exr = (f.ext == "exr").then(|| rf_win::look::exr::layers(&f.path).ok()).flatten();
-        let (size, list) = exr.map_or((None, Vec::new()), |l| (Some(l.size), l.list));
+        let loaded = self.loaded.take();
+        let path = f.path.clone();
+        self.cleanup();
+        let LoadedImage { dims, layers: list } = loaded.unwrap_or_else(|| load_image(f));
         let only = if let [only] = &list[..] { Some(only.clone()) } else { None };
         let layers = Layers::new(list);
         let has_bar = layers.is_some();
-        let dims = if raw { None } else { size.or_else(|| rf_win::look::decode::dimensions(&f.path)) };
-        let path = f.path.clone();
-        self.cleanup();
         let active = Rc::new(Cell::new(true));
         self.active = Some(active.clone());
         self.sequence = Rc::default();
@@ -206,6 +229,7 @@ impl Viewer for ImageViewer {
             active.set(false);
         }
         self.view = None;
+        self.loaded = None;
     }
 }
 
@@ -1115,6 +1139,10 @@ impl ImageView {
         self.pane.map_or_else(|| area_of(window), |(size, _)| size)
     }
 
+    fn nothing_yet(&self) -> bool {
+        matches!(self.state, State::Loading) && self.thumb.is_none() && self.frames.is_empty()
+    }
+
     /// Where the picture stands: the window without the player's strip and the layers' bar, which are under it and never on it.
     fn area(&self, window: &Window) -> (f32, f32) {
         let (w, h) = self.room(window);
@@ -1161,7 +1189,7 @@ impl Render for ImageView {
         // (a frame of another size than the rest keeps its own proportions inside the film's)
         let fit_picture = if quick.is_some() { ObjectFit::Contain } else { ObjectFit::Fill };
         let image = quick.map(|shot| shot.image.clone()).or(channel).or_else(|| self.frames.get(self.frame).cloned()).or_else(|| self.thumb.clone());
-        let label = self.label_until.filter(|t| Instant::now() < *t).and(layout).map(|(z, ..)| format!("{:.0}%", z * 100.0));
+        let label = self.label_until.filter(|t| Instant::now() < *t).and(layout).map(|(z, ..)| crate::i18n::pct(z * 100.0));
         // (while the file itself has no picture yet, that is said below)
         let moving = self.player.as_ref().is_some_and(|p| p.read(cx).moving());
         let slow = !moving && self.layers.as_ref().is_some_and(Layers::slow) && (self.thumb.is_some() || !self.frames.is_empty());
@@ -1279,6 +1307,9 @@ impl Render for ImageView {
                     .bottom(px(12.))
                     .max_h(px((area.1 - 80.0).max(100.0)))
                     .overflow_y_scroll()
+                    // Keep wheel scrolling and left clicks on the EXIF card from zooming, panning, or resetting the picture behind it.
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .p_3()
                     .gap_0p5()
                     .rounded(px(8.))
@@ -1288,7 +1319,7 @@ impl Render for ImageView {
                     .children(self.exif.iter().map(|(k, v)| h_flex().gap_2().child(div().opacity(0.7).child(k.clone())).child(v.clone()))),
             );
         }
-        let root = root.when(matches!(self.state, State::Loading) && self.thumb.is_none() && self.frames.is_empty(), |d| {
+        let root = root.when(self.nothing_yet(), |d| {
             d.child(div().absolute().inset_0().flex().items_center().justify_center().text_color(fg).opacity(0.6).child(t!("Yükleniyor…")))
         });
         let strip = self.player.clone().filter(|_| self.pane.is_none()).map(|p| crate::sequence::bar::bar(&p, light, area.0, cx));
@@ -1312,7 +1343,11 @@ mod tests {
     use gpui::Modifiers;
     use rf_win::thumbs::Bgra;
 
-    use super::{FileStamp, ImageAction, PendingActions, detail_improves, encode_png, invert_pixels, turn_of_key, turn_pixels, turned_size, turns_left};
+    use super::{FileStamp, ImageAction, ImageViewer, PendingActions, Probe, Viewer, detail_improves, encode_png, invert_pixels, turn_of_key, turn_pixels, turned_size, turns_left};
+
+    fn probe(path: std::path::PathBuf) -> Probe {
+        Probe { ext: Probe::ext_of(&path), path, head: Vec::new(), is_dir: false, exists: true }
+    }
 
     /// The 3×2 picture `1 2 3 / 4 5 6` turned, as its width, its height and the first byte of each pixel.
     fn turned(quarters: u8) -> (u32, u32, Vec<u8>) {
@@ -1447,5 +1482,58 @@ mod tests {
         assert!(initial.is_some() && replacement.is_some());
         assert_ne!(initial, replacement);
         assert!(FileStamp::read(&path).is_none());
+    }
+
+    #[test]
+    fn loader_reads_dimensions_skips_raw_and_cleanup_clears_it() {
+        let mut viewer = ImageViewer::default();
+        let loader = viewer.loader().expect("image viewer has a loader");
+
+        let png_path = std::env::temp_dir().join(format!("rf-image-load-{}.png", std::process::id()));
+        let png = encode_png(Bgra { width: 32, height: 16, data: vec![0; 32 * 16 * 4] }, false).expect("encode png");
+        fs::write(&png_path, &png).expect("write temp png");
+        viewer.take_loaded(loader(&probe(png_path.clone())));
+        let _ = fs::remove_file(&png_path);
+        #[cfg(windows)]
+        assert_eq!(viewer.loaded.as_ref().and_then(|l| l.dims), Some((32, 16)));
+        #[cfg(not(windows))]
+        assert!(viewer.loaded.is_some());
+
+        #[cfg(windows)]
+        {
+            let svg_path = std::env::temp_dir().join(format!("rf-image-load-{}.svg", std::process::id()));
+            fs::write(&svg_path, b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"120\" height=\"80\"></svg>").expect("write temp svg");
+            viewer.take_loaded(loader(&probe(svg_path.clone())));
+            let _ = fs::remove_file(&svg_path);
+            assert_eq!(viewer.loaded.as_ref().and_then(|l| l.dims), Some((120, 80)));
+        }
+
+        let raw_path = std::env::temp_dir().join(format!("rf-image-load-{}.arw", std::process::id()));
+        fs::write(&raw_path, &png).expect("write temp raw");
+        viewer.take_loaded(loader(&probe(raw_path.clone())));
+        let _ = fs::remove_file(&raw_path);
+        assert_eq!(viewer.loaded.as_ref().and_then(|l| l.dims), None);
+
+        viewer.cleanup();
+        assert!(viewer.loaded.is_none());
+    }
+
+    #[test]
+    fn loader_returns_none_for_missing_and_invalid_images() {
+        let mut viewer = ImageViewer::default();
+        let loader = viewer.loader().expect("image viewer has a loader");
+
+        let missing = std::env::temp_dir().join(format!("rf-image-missing-{}.png", std::process::id()));
+        viewer.take_loaded(loader(&probe(missing)));
+        assert_eq!(viewer.loaded.as_ref().and_then(|l| l.dims), None);
+
+        let bad = std::env::temp_dir().join(format!("rf-image-bad-{}.png", std::process::id()));
+        fs::write(&bad, b"not an image").expect("write temp bad image");
+        viewer.take_loaded(loader(&probe(bad.clone())));
+        let _ = fs::remove_file(&bad);
+        assert_eq!(viewer.loaded.as_ref().and_then(|l| l.dims), None);
+
+        viewer.cleanup();
+        assert!(viewer.loaded.is_none());
     }
 }

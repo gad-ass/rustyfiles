@@ -2455,6 +2455,8 @@ pub struct FolderView {
     /// `filter.query` was typed into the filter strip, not the search box: the two share it, and a tab brought back to the front
     /// gives it back to the one that wrote it (it went to the search box, whose closing then emptied the filter).
     pub(crate) query_by_filter: bool,
+    /// The search box's text as it was typed (`filter.query` has "kind:video" as the list of that kind's extensions).
+    typed_query: String,
     /// What the filter strip is set to for this tab (`filter.picks` is what the list makes of it).
     pub(crate) choices: crate::workspace::filter_strip::Choices,
     /// What `filter.picks` was made from; `None` when it is to be made again, as after a change of the tags.
@@ -3072,6 +3074,7 @@ impl FolderView {
             pending_rename: false,
             picking: false,
             query_by_filter: false,
+            typed_query: String::new(),
             choices: Default::default(),
             picks_made_for: None,
             home_press: None,
@@ -3381,15 +3384,6 @@ impl FolderView {
         }
         self.arm_nav_anim(anim_kind);
         self.history.navigate(to);
-        self.filter.query.clear();
-        self.load(cx);
-    }
-
-    /// Replaces the current history entry with `to` instead of pushing a new step (used when returning a pane from a
-    /// temporary Home detour after a drive stays, issue 5738).
-    pub fn replace_location(&mut self, to: Location, cx: &mut Context<Self>) {
-        self.remember_scroll();
-        self.history.replace_current(to);
         self.filter.query.clear();
         self.load(cx);
     }
@@ -4781,6 +4775,37 @@ impl FolderView {
     /// for a place that is never watched, and for a folder that shows an error of its own instead of its items.
     pub(crate) fn not_watched(&self) -> Option<&NotWatched> {
         self.watch_trouble.as_ref().filter(|n| self.error.is_none() && !self.is_search() && self.location().path() == Some(n.folder.as_path()))
+    }
+
+    /// The pane's drive was asked for (an eject, or a lock that may come to nothing): everything here that holds the drive stops
+    /// and the pane stays where it is (issue 5738: it went Home for 20 s for a drive that never left). See [`Self::resume_on_drive`].
+    pub(crate) fn let_go_of_drive(&mut self) {
+        self._watch = None;
+        self._watch_task = None;
+        self.watch_trying = false;
+        // (a later retry of the watcher sees another generation and gives up)
+        self.watch_gen += 1;
+        self.watch_trouble = None;
+        for (b, _) in self.size_batches.drain(..) {
+            b.cancel();
+        }
+        self.size_queue.clear();
+        // (the sizes not finished are measured again when the list asks)
+        self.folder_sizes.retain(|_, s| matches!(s, DirSize::Done(_)));
+        if self.loading {
+            self.cancel.store(true, Ordering::Relaxed);
+            self._load_task = None;
+        }
+    }
+
+    /// The drive stayed: the folder is watched again, and read again for what changed meanwhile.
+    pub(crate) fn resume_on_drive(&mut self, cx: &mut Context<Self>) {
+        if self.loading {
+            self.load(cx);
+        } else {
+            self.watch_schedule = Default::default();
+            self.try_watch(true, cx);
+        }
     }
 
     fn start_watch(&mut self, cx: &mut Context<Self>) {
@@ -7078,7 +7103,9 @@ impl FolderView {
     pub fn set_query(&mut self, q: String, cx: &mut Context<Self>) {
         self.query_by_filter = false;
         // ("kind:video" is the list of that kind's extensions, here as in the search of the subfolders)
-        let q = crate::search_kinds::expand(&q);
+        let typed = q;
+        let q = crate::search_kinds::expand(&typed);
+        self.typed_query = typed;
         if self.filter.query != q {
             self.filter.query = q;
             self.rebuild_visible();
@@ -7089,6 +7116,14 @@ impl FolderView {
     /// The place a search with this `root` was started from, for leaving it.
     pub(crate) fn places_searched(&self, root: PathBuf, cx: &App) -> Location {
         self.places.read(cx).searched(root)
+    }
+
+    /// What the search box searches or searched here, as it was typed (not the text of the filter strip).
+    pub(crate) fn search_text(&self) -> Option<&str> {
+        match self.location() {
+            Location::Search { query, .. } => Some(query),
+            _ => (!self.query_by_filter && !self.filter.query.is_empty()).then_some(&self.typed_query),
+        }
     }
 
     /// The search box while it is typed in: the results under `root` take the folder's place, and each further change takes the
@@ -7564,6 +7599,29 @@ impl FolderView {
             GridStyle::List => px(if crate::settings::compact_items() { LIST_ROW_COMPACT } else { LIST_ROW }),
         }
     }
+    /// What a turn of the wheel moves the Grid's larger tiles beyond the list's own step ([`tile_wheel_line`]). The list has taken
+    /// that step already, and what is added here ends where the list does. With smooth scrolling a notch comes as slices of its
+    /// lines, so it adds up to the same way. A touchpad, a wheel set to one screen at a time and the wheel held to move the list say
+    /// pixels, and move as they did.
+    fn scroll_tiles_further(&mut self, ev: &ScrollEvent, window: &Window, cx: &mut Context<Self>) {
+        let ScrollDelta::Lines(lines) = ev.delta else { return };
+        if lines.y == 0. || self.view_mode != ViewMode::Grid || self.grid_style != GridStyle::Tiles || self.grid_size < WHEEL_ROW_FROM {
+            return;
+        }
+        let base = self.scroll.0.borrow().base_handle.clone();
+        let view = base.bounds();
+        if !view.contains(&ev.position) {
+            return;
+        }
+        let text = f32::from(window.line_height());
+        let line = tile_wheel_line(text, f32::from(self.grid_row_h()), f32::from(view.size.height), rf_win::appvolume::wheel_lines());
+        let from = base.offset();
+        let to = (from.y + px(lines.y * (line - text))).clamp(-base.max_offset().y, px(0.));
+        if to != from.y {
+            base.set_offset(point(from.x, to));
+            cx.notify();
+        }
+    }
     fn grid_thumb_px(&self) -> u32 {
         match self.grid_style {
             GridStyle::Tiles => GRID_SIZES[self.grid_size as usize].2,
@@ -7826,25 +7884,43 @@ impl FolderView {
             .min_h_0()
             .overflow_x_scroll()
             .track_scroll(&base)
-            // the wheel's turn up and down moves the columns sideways, as in Explorer's List
-            .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
-                let d = ev.delta.pixel_delta(window.line_height());
-                if d.x.abs() > px(0.5) || d.y.abs() < px(0.5) {
-                    return;
-                }
-                // (the wheel held and moved is a hand on the list: down is not sideways)
-                if rf_ui::wheel_pan::sending() {
-                    return;
-                }
-                let base = this.scroll.0.borrow().base_handle.clone();
-                let most = base.max_offset().x;
-                let mut o = base.offset();
-                o.x = (o.x + d.y).clamp(-most, px(0.));
-                base.set_offset(o);
-                cx.stop_propagation();
-                cx.notify();
-            }))
-            .child(div().relative().h_full().w(px(total)).children(stripes).children(columns))
+            .child(
+                div()
+                    .id("list-strip")
+                    .relative()
+                    .h_full()
+                    .w(px(total))
+                    // the wheel's turn up and down moves the columns sideways, as in Explorer's List
+                    // (heard here, before the scrolling element around it: that one takes such a turn for a sideways one as well, and
+                    // with both of them every notch counted twice)
+                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
+                        let d = ev.delta.pixel_delta(window.line_height());
+                        if d.x.abs() > px(0.5) || d.y == px(0.) {
+                            return;
+                        }
+                        // (the wheel held and moved is a hand on the list: down is not sideways)
+                        if rf_ui::wheel_pan::sending() {
+                            return;
+                        }
+                        let base = this.scroll.0.borrow().base_handle.clone();
+                        let most = base.max_offset().x;
+                        let mut o = base.offset();
+                        let way = match ev.delta {
+                            ScrollDelta::Lines(lines) => {
+                                let (view, line) = (f32::from(base.bounds().size.width), f32::from(window.line_height()));
+                                px(lines.y * list_wheel_line(line, column_pitch(&this.list_cols), view, rf_win::appvolume::wheel_lines()))
+                            }
+                            // (a touchpad; a wheel set to one screen at a time)
+                            ScrollDelta::Pixels(_) => d.y,
+                        };
+                        o.x = (o.x + way).clamp(-most, px(0.));
+                        base.set_offset(o);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }))
+                    .children(stripes)
+                    .children(columns),
+            )
             .into_any_element()
     }
 
@@ -8316,12 +8392,18 @@ impl FolderView {
             None => (visual, drawn_px, pic),
         };
         let visual = faded(visual, dim, drawn_px);
-        // a video's thumbnail looked like a picture's: a small play mark in its corner (issue 452)
+        // a video's thumbnail looked like a picture's: a small play mark in its corner (issue 452). A GIF can have it too, by a
+        // switch of its own.
+        let gif = !e.is_dir() && &*e.ext == "gif";
         let (badge, corner) = {
             let s = cx.global::<crate::settings::Settings>();
-            (s.video_badge, s.video_badge_corner)
+            if cat == icons::Category::Video {
+                (s.video_badge, s.video_badge_corner)
+            } else {
+                (gif && s.gif_badge, s.gif_badge_corner)
+            }
         };
-        let visual = if is_thumb && cat == icons::Category::Video && style != GridStyle::List && badge {
+        let visual = if is_thumb && style != GridStyle::List && badge {
             // the corner's mark: small, in the bottom-left corner of the picture itself (the picture is centred in the square box)
             let (mark, at) = if corner {
                 let mark = (visual_px * 0.16).max(px(14.));
@@ -8709,7 +8791,7 @@ impl FolderView {
             .overflow_hidden()
             .rounded(px(4.))
             .child(div().size_full().when(dim, |d| d.opacity(0.6)).child(visual))
-            .when(cat == Category::Video, |d| {
+            .when(cat == Category::Video || (&*self.entries[ei as usize].ext == "gif" && !self.entries[ei as usize].is_dir() && cx.global::<crate::settings::Settings>().gif_badge), |d| {
                 d.child(
                     div()
                         .absolute()
@@ -10691,9 +10773,23 @@ impl FolderView {
         self.reselect_renamed = true;
     }
 
+    /// The items shown in this folder, for a search on another thread: the listing, and the places in it that are visible.
+    pub(crate) fn shown_entries(&self) -> (Arc<Vec<Entry>>, Vec<u32>) {
+        (self.entries.clone(), self.visible.clone())
+    }
+
     /// Selects `name` and scrolls to it: now when the folder is listed, or once it is.
     pub(crate) fn select_now(&mut self, name: String, cx: &mut Context<Self>) {
         self.set_reselect(name);
+        if !self.loading {
+            self.apply_reselect(cx);
+        }
+        cx.notify();
+    }
+
+    /// [`Self::select_now`] for several: the ones that are listed.
+    pub(crate) fn select_names_now(&mut self, names: Vec<String>, cx: &mut Context<Self>) {
+        self.reselect_many = Some((names, Instant::now()));
         if !self.loading {
             self.apply_reselect(cx);
         }
@@ -11806,7 +11902,8 @@ impl FolderView {
                 .right(px(right))
                 .bottom_0()
                 .h(px(BAR_H))
-                .occlude()
+                // (the wheel still scrolls the list with the pointer on the bar, issue 7480)
+                .block_mouse_except_scroll()
                 .child(probe)
                 .on_mouse_down(
                     MouseButton::Left,
@@ -13385,9 +13482,10 @@ impl FolderView {
                         .size_full()
                     })
                     // (the tiles move under a still pointer: the hovered tile is found again by the next move, `grid_hover`)
-                    .on_scroll(cx.listener(|this, _: &ScrollEvent, _, cx| {
+                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
                         crate::flip_tiles::stop(cx);
                         crate::sound_tiles::stop(cx);
+                        this.scroll_tiles_further(ev, window, cx);
                         if this.grid_hover.take().is_some() {
                             cx.notify();
                         }
@@ -13486,7 +13584,7 @@ impl FolderView {
                                     cx.notify();
                                 }))
                             })
-                            .child(r.render(p, point(px(half), px(half)))),
+                            .child(r.render(p, point(px(half), px(half)), &cx.global::<rf_ui::Theme>().font_family, window)),
                         ))
                         .with_priority(2)
                     }))
@@ -14038,7 +14136,7 @@ impl FolderView {
                                             } else {
                                                 String::new()
                                             }))
-                                            .when(!cloud_mount && !d.no_media && d.total > 0, |r| r.child(div().flex_shrink_0().child(format!("{}%", (frac * 100.).round() as u32)))),
+                                            .when(!cloud_mount && !d.no_media && d.total > 0, |r| r.child(div().flex_shrink_0().child(crate::i18n::pct((frac * 100.).round())))),
                                     ),
                             )
                             // where the space goes, as its own tab (the card itself opens the drive)
@@ -14265,7 +14363,8 @@ impl FolderView {
                             .id(("recent-chk", i))
                             .size(px(16.))
                             .flex_shrink_0()
-                            .occlude()
+                            // (the wheel still scrolls the page with the pointer on the box, issue 7480)
+                            .block_mouse_except_scroll()
                             .flex()
                             .items_center()
                             .justify_center()
@@ -15237,6 +15336,25 @@ mod tile_tests {
         assert_eq!(tile_row_h(150., 1, 19.), 175., "and a third line of 19 px");
     }
 
+    /// A notch over large tiles is one row of them, half of the view at most, and never less than the text's lines.
+    #[test]
+    fn a_notch_moves_large_tiles_by_a_row() {
+        use super::{GRID_SIZES, WHEEL_ROW_FROM, tile_wheel_line};
+        let notch = |row, view, lines: u32| (tile_wheel_line(26., row, view, lines) * lines as f32).round();
+        assert_eq!(notch(150., 600., 3), 150.);
+        assert_eq!(notch(276., 600., 3), 276.);
+        assert_eq!(notch(848., 600., 3), 300., "half of the view");
+        assert_eq!(notch(276., 100., 3), 78., "a very low list: as before");
+        assert_eq!(notch(150., 600., 6), 300., "Windows set to twice the lines: two rows");
+        assert_eq!(notch(150., 600., 1), 50.);
+        assert_eq!(notch(276., 600., 20), 520., "many lines a notch: what they came to before");
+        assert_eq!(notch(276., 600., 0), 0., "a wheel that is switched off");
+        assert!(GRID_SIZES[WHEEL_ROW_FROM as usize].2 == 128);
+        // smooth scrolling gives the notch in slices: the same way in the end
+        let line = tile_wheel_line(26., 276., 600., 3);
+        assert!(([1.2f32, 0.9, 0.5, 0.3, 0.1].iter().map(|l| l * line).sum::<f32>() - 276.).abs() < 0.01);
+    }
+
     #[test]
     fn a_tile_has_room_for_two_whole_lines_of_its_name_at_every_size() {
         use super::{GRID_SIZES, TILE_NAME_LINE, tile_name_room};
@@ -15950,6 +16068,22 @@ impl ColumnsStart {
     }
 }
 
+/// How far apart the columns of the List filled column by column start, on average: each is as wide as its own names. (One measure
+/// for the whole list, so that a notch goes the same way at once and in the slices of smooth scrolling.)
+fn column_pitch(cols: &[(f32, f32)]) -> f32 {
+    match (cols.first(), cols.last()) {
+        (Some(first), Some(last)) => (last.0 + last.1 + f32::from(GRID_GAP) - first.0) / cols.len() as f32,
+        _ => 0.,
+    }
+}
+
+/// How far one of the wheel's lines moves that List sideways, in a view `view` px wide: three lines, a notch out of the box, are one
+/// column (`pitch`), as in Explorer's List. A notch of `notch` lines moves at most half of the view, and never less than its lines
+/// of text do (`text`).
+fn list_wheel_line(text: f32, pitch: f32, view: f32, notch: u32) -> f32 {
+    (pitch / 3.).min(view / 2. / notch.max(1) as f32).max(text)
+}
+
 /// Locks a Columns-view list to vertical scrolling so sideways wheel / touchpad input scrolls
 /// only the outer Columns strip and does not also scroll the column under the pointer (issue 4914).
 fn restrict_column_scroll(mut list: UniformList) -> UniformList {
@@ -16287,6 +16421,17 @@ const LIST_WIDTHS: [f32; 4] = [180., 240., 320., 420.];
 /// Grid sizes (Ctrl+= / Ctrl+-): tile width, row height, thumbnail pixels. A row is high enough for the picture and two whole lines
 /// of the name (see `tile_name_room`).
 pub(crate) const GRID_SIZES: [(f32, f32, u32); 8] = [(76., 102., 64), (92., 114., 80), (124., 150., 128), (172., 204., 192), (236., 276., 272), (412., 456., 512), (604., 648., 768), (796., 848., 1024)];
+/// The first of [`GRID_SIZES`] (128 px pictures) whose rows a notch of the wheel goes by, see [`tile_wheel_line`].
+const WHEEL_ROW_FROM: u8 = 2;
+
+/// How far one of the wheel's lines moves tiles in rows of `row` px, in a list `view` px high. Windows gives a notch as lines (3 out
+/// of the box), and the list takes a line of text for each (`text`): 78 px a notch, whatever the tiles' size, so one row of large
+/// tiles took four notches and more. Here three lines are a row, but a notch of `notch` lines moves at most half of the view, so
+/// that the eye can follow, and never less than the text's lines do.
+fn tile_wheel_line(text: f32, row: f32, view: f32, notch: u32) -> f32 {
+    (row / 3.).min(view / 2. / notch.max(1) as f32).max(text)
+}
+
 /// The height of one line of a tile's name. It is set on the label instead of left to the toolkit's default (1.618 of the text size,
 /// 19.4 px): two such lines were higher than the room under the picture, and the second one was cut in half at the tile's edge
 /// with "Compact items" on (a Discord report).
@@ -16581,36 +16726,61 @@ pub(crate) fn open_in_background_sorted(path: PathBuf, key: SortKey, ascending: 
     }
     // (the window clicked in owns the open, so Windows can show its download window for an online-only file: issue 4867)
     let owner = rf_win::shell::own_foreground_window();
+    let (send, receive) = futures::channel::oneshot::channel();
+    // (a thread of its own, not the background pool: a download or the shell's own question can hold it for minutes)
     std::thread::spawn(move || {
-        rf_win::shell::set_open_owner(owner);
-        // FTP: download to a temp copy, then open that
-        let own = !rf_win::ftp::is_remote(&path);
-        let path = if !own {
-            let name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
-            // (an SFTP server's name may be one Windows reads as a device, CON, or cuts short, `a.`: such a file is not opened)
-            if rf_win::sftp::is_sftp(&path) && !rf_win::sftp::local_name_ok(&name.to_string_lossy()) {
-                log::warn!("sftp open {path:?}: the name cannot be a file's name on Windows");
-                return;
+        let failed = (move || {
+            rf_win::shell::set_open_owner(owner);
+            // FTP: download to a temp copy, then open that
+            let own = !rf_win::ftp::is_remote(&path);
+            let path = if !own {
+                let name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+                // (an SFTP server's name may be one Windows reads as a device, CON, or cuts short, `a.`: such a file is not opened)
+                if rf_win::sftp::is_sftp(&path) && !rf_win::sftp::local_name_ok(&name.to_string_lossy()) {
+                    log::warn!("sftp open {path:?}: the name cannot be a file's name on Windows");
+                    return None;
+                }
+                let dir = remote_open_dir(&path);
+                let _ = std::fs::create_dir_all(&dir);
+                let local = dir.join(name);
+                if let Err(e) = rf_win::remote::download(&path.to_string_lossy(), &local) {
+                    log::warn!("ftp download {path:?}: {e}");
+                    return None;
+                }
+                local
+            } else {
+                path
+            };
+            // (with the user's own program for the file's type when there is one: Settings > File types)
+            match rf_win::openrules::open_in_order(&path, key, ascending) {
+                // (the user's own file, not a copy fetched to be shown: it is one of the recent files now)
+                Ok(_) if own && path.is_file() => {
+                    rf_win::shell::note_recent(&path);
+                    None
+                }
+                Ok(_) => None,
+                Err(e) => {
+                    log::warn!("open {path:?}: {e}");
+                    if rf_win::shell::cancelled(&e) {
+                        return None;
+                    }
+                    let title = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
+                    Some((title, format!("{e:#}")))
+                }
             }
-            let dir = remote_open_dir(&path);
-            let _ = std::fs::create_dir_all(&dir);
-            let local = dir.join(name);
-            if let Err(e) = rf_win::remote::download(&path.to_string_lossy(), &local) {
-                log::warn!("ftp download {path:?}: {e}");
-                return;
-            }
-            local
-        } else {
-            path
-        };
-        // (with the user's own program for the file's type when there is one: Settings > File types)
-        match rf_win::openrules::open_in_order(&path, key, ascending) {
-            // (the user's own file, not a copy fetched to be shown: it is one of the recent files now)
-            Ok(_) if own && path.is_file() => rf_win::shell::note_recent(&path),
-            Ok(_) => {}
-            Err(e) => log::warn!("open {path:?}: {e}"),
+        })();
+        if let Some(failed) = failed {
+            let _ = send.send(failed);
         }
     });
+    cx.spawn(async move |cx| {
+        if let Ok((title, msg)) = receive.await {
+            let _ = cx.update(|cx| {
+                crate::status_center::start(cx, title, move |_| Err(anyhow::anyhow!(msg)));
+            });
+        }
+    })
+    .detach();
 }
 
 impl Render for FolderView {
@@ -20225,6 +20395,19 @@ mod column_scroll_tests {
             range.map(|_| div()).collect::<Vec<_>>()
         }));
         assert_eq!(list.style().restrict_scroll_to_axis, Some(true));
+    }
+
+    /// A notch over the List filled column by column is one column, half of the view at most, and never less than its lines of text.
+    #[test]
+    fn a_notch_moves_the_list_by_a_column() {
+        use super::{column_pitch, list_wheel_line};
+        let notch = |pitch, view, lines: u32| (list_wheel_line(26., pitch, view, lines) * lines as f32).round();
+        assert_eq!(notch(180., 900., 3), 180.);
+        assert_eq!(notch(600., 900., 3), 450., "half of the view");
+        assert_eq!(notch(60., 900., 3), 78., "narrow columns: three lines of text");
+        assert_eq!(notch(180., 900., 6), 360., "Windows set to twice the lines: two columns");
+        assert_eq!(column_pitch(&[(6., 100.), (110., 200.), (314., 144.)]), 152., "columns of 100, 200 and 144 px, 4 px apart");
+        assert_eq!(column_pitch(&[]), 0.);
     }
 }
 
