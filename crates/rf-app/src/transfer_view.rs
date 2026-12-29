@@ -364,12 +364,6 @@ fn waiting_text() -> &'static str {
     t!("Seçiminizi bekliyor")
 }
 
-/// The colour of a question the work waits for: the accent is also the colour of a copy that runs, so the question passed for
-/// one more line of status (issue 4288). The orange of the warning that a comparison of two folders shows.
-fn asking_color() -> Hsla {
-    gpui::rgb(0xFF9F0A).into()
-}
-
 fn question_text(v: &OpView) -> String {
     if v.folder_conflict {
         return crate::conflict_dialog::folder_note().to_owned();
@@ -464,10 +458,11 @@ pub(crate) fn strip(ops: &Entity<Ops>, p: &Palette, avail: f32, window: AnyWindo
         };
         // the copy stands still until this is answered: a tinted bar, not a status line like the others (issue 95: the question
         // went unseen and the copy "would not begin"), and a warning's colour, sign and weight (issue 4288: it still did)
-        let ask = asking_color();
+        // (not the accent: that is also the colour of a copy that runs, so the question passed for one more line of status, issue 4288)
+        let ask = p.warning();
         return Some(
             frame
-                .bg(ask.opacity(0.22))
+                .bg(p.warning_fill(0.22))
                 .border_1()
                 .border_color(ask.opacity(0.8))
                 .rounded(theme::RADIUS_SM)
@@ -627,7 +622,6 @@ fn card(ops: &Entity<Ops>, p: &Palette, v: &OpView, chosen: crate::settings::Con
         let vid = v.id;
         icon_button(("card-cancel", id), p, L::X, t!("İptal"), move |_, cx| ops.update(cx, |o, cx| o.cancel_op(vid, cx)))
     };
-    let green: Hsla = gpui::rgb(0x30D158).into();
     match v.stage {
         Stage::Result(Outcome::Failed) => {
             let details = {
@@ -658,7 +652,7 @@ fn card(ops: &Entity<Ops>, p: &Palette, v: &OpView, chosen: crate::settings::Con
             // a button the operation brought itself (the folder organizer's "Geri al")
             let own = v.action.clone().map(|(label, run)| text_button(("card-act", id), p, label, false, move |_, cx| run(cx)));
             shell
-                .child(title(L::CircleCheck, green, v.title.clone()))
+                .child(title(L::CircleCheck, p.success(), v.title.clone()))
                 .child(div().text_xs().text_color(p.text_secondary).child(match v.took_ms {
                     Some(ms) => crate::status_center::completed_in(ms),
                     None => t!("Tamamlandı").to_string(),
@@ -669,8 +663,8 @@ fn card(ops: &Entity<Ops>, p: &Palette, v: &OpView, chosen: crate::settings::Con
             .child(h_flex().gap_2().items_center().child(div().flex_1().min_w_0().child(title(L::CircleSlash, p.text_secondary, v.title.clone()))).child(dismiss))
             .child(div().text_xs().text_color(p.text_secondary).child(t!("İptal edildi"))),
         Stage::Asking => shell
-            .border_color(asking_color().opacity(0.8))
-            .child(h_flex().gap_2().items_center().child(div().flex_1().min_w_0().child(title(L::TriangleAlert, asking_color(), v.title.clone()))).child(cancel))
+            .border_color(p.warning().opacity(0.8))
+            .child(h_flex().gap_2().items_center().child(div().flex_1().min_w_0().child(title(L::TriangleAlert, p.warning(), v.title.clone()))).child(cancel))
             .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child(waiting_text()))
             .child(div().text_xs().text_color(p.text_secondary).child(question_text(v)))
             .child(h_flex().gap_2().flex_wrap().children(answer_buttons(ops, p, v, chosen))),

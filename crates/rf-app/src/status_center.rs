@@ -3160,7 +3160,7 @@ fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette, cx: &App) -> AnyEleme
     };
     let icon_color = match &op.phase {
         OpPhase::Running => p.accent,
-        OpPhase::Done => gpui::rgb(0x30D158).into(),
+        OpPhase::Done => p.success(),
         _ => color,
     };
     h_flex()
