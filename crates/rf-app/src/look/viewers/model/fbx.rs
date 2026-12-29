@@ -5,6 +5,7 @@
 use super::mesh::{Alpha, Corner, MAX, Material, Mesh, PARTS, PLAIN, Point, TooLarge, u32_at};
 use super::{folder::Folder, place::{Place, Vec3}, room::Room, texture::Source};
 use anyhow::{Result, Context, anyhow, bail, ensure};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::Read;
 use std::{ops::Range, path::Path};
@@ -42,14 +43,17 @@ struct Doc<'a> {
     wide: Option<bool>,
     /// The preview was closed: nobody waits for the rest.
     closed: &'a AtomicBool,
+    /// How much of its `TransparentColor` counts in a material that does not say so. Blender leaves out what is the same for all: its
+    /// solid materials have a white one, and that none of it counts stands only in the definitions.
+    clear: Cell<f64>,
 }
 
 impl<'a> Doc<'a> {
     fn open(file: &'a [u8], closed: &'a AtomicBool) -> Result<(Self, Range<usize>)> {
-        if !file.starts_with(b"Kaydara FBX Binary") { return Ok((Self { file, wide: None, closed }, 0..file.len())); }
+        if !file.starts_with(b"Kaydara FBX Binary") { return Ok((Self { file, wide: None, closed, clear: Cell::new(1.) }, 0..file.len())); }
         // (byte 22 is set in the big-endian files of old PowerPC and SGI programs)
         ensure!(file.get(22) == Some(&0), "byte order");
-        Ok((Self { file, wide: Some(u32_at(file, 23)? >= 7500), closed }, 27..file.len()))
+        Ok((Self { file, wide: Some(u32_at(file, 23)? >= 7500), closed, clear: Cell::new(1.) }, 27..file.len()))
     }
 
     /// The nodes of one level, up to its end.
@@ -493,7 +497,7 @@ fn picture(doc: &Doc, folder: &Folder, texture: &Node, video: Option<&Node>, roo
 
 fn material(doc: &Doc, object: &Node) -> Result<Material> {
     let (mut color, mut factor) = (None, 1.);
-    let (mut opacity, mut clear, mut share) = (None, 0., 1.);
+    let (mut opacity, mut clear, mut share) = (None, 0., doc.clear.get());
     doc.properties(object, |name, values| match (name, values) {
         (b"DiffuseColor" | b"Maya|baseColor" | b"Maya|base_color" | b"3dsMax|Parameters|base_color" | b"3dsMax|Parameters|basecolor", [r,g,b,..]) =>
             if let (Some(r),Some(g),Some(b)) = (r.real(),g.real(),b.real()) { color = Some([r,g,b]); },
@@ -555,6 +559,10 @@ pub fn read(path: &Path, bytes: &[u8], mesh: &mut Mesh) -> Result<()> {
                     let Some(list) = doc.child(&kind,"PropertyTemplate")?.filter(|n| n.body.len() < 16<<10) else { continue };
                     usual.clear();
                     doc.properties(&list, |name, values| usual.push((name, values.to_vec())))?;
+                }
+                if kind.name == b"ObjectType" && doc.fields(&kind,1)?.first().is_some_and(|f| f.is("Material"))
+                    && let Some(list) = doc.child(&kind,"PropertyTemplate")? {
+                    doc.properties(&list, |name, values| if let (b"TransparencyFactor", [f,..]) = (name, values) { doc.clear.set(f.real().unwrap_or(1.)); })?;
                 }
             },
             b"Objects" => for object in doc.nodes(section.body.clone()) {
