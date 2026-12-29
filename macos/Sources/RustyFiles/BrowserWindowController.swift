@@ -13,6 +13,7 @@ final class BrowserTab {
             error = nil
             performance = ""
             cachedInfo = nil
+            fromWatch = false
         }
     }
 
@@ -695,6 +696,9 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
             t.right = r
             rightActive = true
             root.needsLayout = true
+            // shown now, not at the next layout: a search shown again takes the keyboard at once, and AppKit gives the
+            // keyboard of a hidden list to the other pane, which then was the active one
+            rightList.card.isHidden = false
             load(r)
             updateChrome()
             refreshTabs()
@@ -793,12 +797,15 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
     /// `t` changed: shown again where it is shown (and the chrome, when it has the keyboard).
     private func refreshPane(_ t: BrowserTab) {
         guard let l = listFor(t) else { return }
+        let hadKeyboard = l.isFocused
         show(t, in: l)
         if t === tab {
             watch()
             updateChrome()
             // a search started while typing in the box must not take the cursor away from it
-            if !(AppSettings.searchWhileTyping && navBar.omnibar.mode == .filter) { l.focus() }
+            // (nor may a change made on disk: a download would take it every second. The list that had it keeps it,
+            // also when Adaptive went from rows to tiles)
+            if !(AppSettings.searchWhileTyping && navBar.omnibar.mode == .filter), !t.fromWatch || hadKeyboard { l.focus() }
         } else {
             // the other pane went elsewhere: its watch follows it
             watch()
@@ -1877,11 +1884,14 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
     @objc func makeAlias(_ sender: Any?) { list.makeAliasSelected() }
     @objc func ejectCurrentVolume(_ sender: Any?) { if let vol = ejectableVolume() { eject(vol) } }
 
-    private func ejectableVolume() -> URL? {
-        guard let url = list.url, url.isFileURL,
-            let v = try? url.resourceValues(forKeys: [.volumeURLKey, .volumeIsEjectableKey, .volumeIsRemovableKey]),
-            (v.volumeIsEjectable == true || v.volumeIsRemovable == true),
-            let vol = v.allValues[.volumeURLKey] as? URL, vol.path != "/"
+    /// The volume ⌘E ejects: the one selected (in /Volumes), else the one the folder shown is on; what the
+    /// sidebar has an eject button for, so network drives too.
+    func ejectableVolume() -> URL? {
+        let selected = list.selectedURLs
+        let isVolume = selected.count == 1 && (try? selected[0].resourceValues(forKeys: [.isVolumeKey]))?.isVolume == true
+        guard let url = isVolume ? selected[0] : list.url, url.isFileURL,
+            let vol = (try? url.resourceValues(forKeys: [.volumeURLKey]))?.allValues[.volumeURLKey] as? URL, vol.path != "/",
+            SidebarView.isEjectable(vol)
         else { return nil }
         return vol
     }
