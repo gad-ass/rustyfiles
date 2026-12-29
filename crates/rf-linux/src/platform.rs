@@ -1939,6 +1939,8 @@ pub mod fileops {
         pub on_progress: Box<dyn Fn(u32, u32, Option<String>) + Send + Sync>,
         pub cancel: Arc<AtomicBool>,
         pub results: Mutex<Vec<(PathBuf, PathBuf)>>,
+        /// What a move has only copied (the Windows engine tells it; empty here).
+        pub copies: Mutex<std::collections::HashSet<PathBuf>>,
         pub paused: Arc<AtomicBool>,
         pub limit: AtomicU64,
         pub verify: AtomicU8,
@@ -1979,6 +1981,7 @@ pub mod fileops {
                 on_progress,
                 cancel,
                 results: Mutex::new(Vec::new()),
+                copies: Default::default(),
                 paused: Arc::new(AtomicBool::new(false)),
                 limit: AtomicU64::new(0),
                 verify: AtomicU8::new(0),
@@ -2100,6 +2103,11 @@ pub mod fileops {
     }
     pub fn new_folder_in_shell(_parsing: &str, _name: &str) -> anyhow::Result<bool> {
         anyhow::bail!("shell folders are not implemented on Linux yet")
+    }
+    pub fn new_file(dir: &Path, name: &str) -> anyhow::Result<PathBuf> {
+        let p = dir.join(name);
+        std::fs::File::create_new(&p)?;
+        Ok(p)
     }
     pub fn new_text_file(dir: &Path, name: &str) -> anyhow::Result<PathBuf> {
         // (the dot stays with the extension)
@@ -3984,6 +3992,14 @@ pub mod handover {
         dir.join(format!("{app}-{}.sock", unsafe { libc::getuid() }))
     }
 
+    /// Held from the last look for a first instance until this one has its socket. The kernel lets go of it when the process ends, however
+    /// it ends; the file stays. `None` (it cannot be made): the launch goes on without it.
+    fn start_lock(app: &str) -> Option<std::fs::File> {
+        let f = std::fs::File::options().create(true).truncate(false).write(true).open(socket_path(app).with_extension("lock")).ok()?;
+        f.lock().ok()?;
+        Some(f)
+    }
+
     pub struct Ack(Option<UnixStream>);
     impl Ack {
         fn answer(&mut self, word: &str) -> bool {
@@ -4069,6 +4085,13 @@ pub mod handover {
             tries += 1;
             answer = request(app, message, lim);
         }
+        // Nobody there: this one becomes the first, one launch at a time. Two launches from a cold disk wait for the same blocks and get
+        // here together; both found nobody and both stayed. The one that waited for the lock looks again and finds the other. (After
+        // the tries above: launches that waited for a leaving one get here together too.)
+        let _starting = answer.is_err().then(|| start_lock(app));
+        if answer.is_err() {
+            answer = request(app, message, lim);
+        }
         match answer {
             Ok(Some(true)) => {
                 trace(&format!("second: handed over (after {tries} retries)"));
@@ -4120,18 +4143,69 @@ pub mod handover {
         fn a_replaced_program_is_noticed() {
             let dir = std::env::temp_dir().join(format!("rf-test-replaced-{}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
-            let exe = dir.join("sleep");
-            std::fs::copy("/bin/sleep", &exe).unwrap();
-            let mut child = std::process::Command::new(&exe).arg("30").spawn().unwrap();
-            let seen = || std::fs::read_link(format!("/proc/{}/exe", child.id())).unwrap();
-            assert!(!replaced(&seen()), "the same file is still there");
-            std::fs::remove_file(&exe).unwrap();
-            assert!(!replaced(&seen()), "uninstalled: nothing newer to leave to");
+            // (what /proc/self/exe says before and after the file is replaced)
+            let (exe, gone) = (dir.join("rustyfiles"), dir.join("rustyfiles (deleted)"));
+            assert!(!replaced(&gone), "uninstalled: nothing newer to leave to");
             std::fs::write(&exe, "new").unwrap();
-            assert!(replaced(&seen()));
-            let _ = child.kill();
-            let _ = child.wait();
+            assert!(!replaced(&exe), "the same file is still there");
+            assert!(replaced(&gone));
             let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn a_socket_left_by_a_crash_is_taken_over() {
+            let app = format!("rf-test-stale-{}", std::process::id());
+            let lim = Limits { connect: Duration::from_secs(1), stall: Duration::from_secs(1), exit_wait: Duration::from_secs(1) };
+            // a socket file nobody listens on
+            drop(UnixListener::bind(socket_path(&app)).unwrap());
+            assert!(matches!(acquire_in(&app, "", &lim), Role::Primary(_)));
+            assert!(take_listener(&app).is_some());
+            let _ = std::fs::remove_file(socket_path(&app));
+        }
+
+        #[test]
+        fn launches_at_the_same_moment_leave_one_first_instance() {
+            let app = format!("rf-test-together-{}", std::process::id());
+            let lim = Limits { connect: Duration::from_secs(1), stall: Duration::from_millis(100), exit_wait: Duration::from_secs(1) };
+            for _ in 0..5 {
+                let gate = std::sync::Barrier::new(4);
+                let firsts = std::thread::scope(|s| {
+                    let all: Vec<_> = (0..4).map(|_| s.spawn(|| {
+                        gate.wait();
+                        matches!(acquire_in(&app, "/tmp/some folder", &lim), Role::Primary(_))
+                    })).collect();
+                    all.into_iter().map(|t| t.join().unwrap()).filter(|first| *first).count()
+                });
+                assert_eq!(firsts, 1);
+                assert!(take_listener(&app).is_some());
+            }
+            let _ = std::fs::remove_file(socket_path(&app));
+            let _ = std::fs::remove_file(socket_path(&app).with_extension("lock"));
+        }
+
+        #[test]
+        fn launches_that_wait_for_a_leaving_one_leave_one_first_instance() {
+            let app = format!("rf-test-leaving-{}", std::process::id());
+            let lim = Limits { connect: Duration::from_secs(1), stall: Duration::from_millis(100), exit_wait: Duration::from_secs(1) };
+            // it says "no" to all of them, then it is gone
+            let leaving = listen(&app).unwrap();
+            let gate = std::sync::Barrier::new(4);
+            let firsts = std::thread::scope(|s| {
+                let all: Vec<_> = (0..4).map(|_| s.spawn(|| {
+                    gate.wait();
+                    matches!(acquire_in(&app, "/tmp/some folder", &lim), Role::Primary(_))
+                })).collect();
+                let asked: Vec<_> = (0..4).map(|_| leaving.accept().unwrap().0).collect();
+                drop(leaving);
+                for mut launch in asked {
+                    let _ = launch.write_all(b"no\n");
+                }
+                all.into_iter().map(|t| t.join().unwrap()).filter(|first| *first).count()
+            });
+            assert_eq!(firsts, 1);
+            assert!(take_listener(&app).is_some());
+            let _ = std::fs::remove_file(socket_path(&app));
+            let _ = std::fs::remove_file(socket_path(&app).with_extension("lock"));
         }
 
         #[test]
@@ -4148,17 +4222,6 @@ pub mod handover {
                 ack.done();
             });
             assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "/tmp/some folder");
-            let _ = std::fs::remove_file(socket_path(&app));
-        }
-
-        #[test]
-        fn a_socket_left_by_a_crash_is_taken_over() {
-            let app = format!("rf-test-stale-{}", std::process::id());
-            let lim = Limits { connect: Duration::from_secs(1), stall: Duration::from_secs(1), exit_wait: Duration::from_secs(1) };
-            // a socket file nobody listens on
-            drop(UnixListener::bind(socket_path(&app)).unwrap());
-            assert!(matches!(acquire_in(&app, "", &lim), Role::Primary(_)));
-            assert!(take_listener(&app).is_some());
             let _ = std::fs::remove_file(socket_path(&app));
         }
     }
@@ -4565,6 +4628,7 @@ pub mod look {
         }
         pub fn open_explorer_folders() -> Vec<PathBuf> { Vec::new() }
         pub fn foreground_target() -> (TargetKind, isize) { (TargetKind::None, 0) }
+        pub fn folder_of(_kind: TargetKind, _hwnd: isize) -> Option<PathBuf> { None }
         pub fn is_typing(_hwnd: isize) -> bool { false }
         pub fn selected_path(_kind: TargetKind, _hwnd: isize) -> Option<PathBuf> { None }
         pub fn explorer_place(_hwnd: isize) -> Option<crate::explorer_catch::Caught> { None }
@@ -4891,10 +4955,22 @@ pub mod openrules {
         let program = rf_core::openrules::default_program(rules, &ext)?;
         (!is_dir(path)).then(|| program.to_string())
     }
+    /// Whether a double click runs `path` directly: an AppImage or an ELF program. Other executable files
+    /// (scripts with +x, or files on FAT/NTFS mounts that give every file +x) keep the desktop's handler.
+    fn starts_directly(path: &Path) -> bool {
+        let appimage = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("AppImage"));
+        crate::runcmd::is_program_file(path) && (appimage || rf_core::elf::is_elf(path))
+    }
     /// Opens a file as a double click does: with the user's program for its type when there is one, else with the desktop's
-    /// default. A program that cannot be started does not leave the file unopened: the default is used and the answer says so.
+    /// default. An AppImage or ELF program is started directly; if it cannot be started, the desktop's default is used instead.
     pub fn open(path: &Path) -> anyhow::Result<Opened> {
         let Some(program) = default_for(path, &rules(), |p| p.is_dir()) else {
+            if starts_directly(path) {
+                match crate::shell::spawn_detached(path, std::iter::empty::<&std::ffi::OsStr>(), path.parent()) {
+                    Ok(()) => return Ok(Opened::Default),
+                    Err(e) => log::warn!("open {path:?} directly: {e:#}. The desktop's default is used instead"),
+                }
+            }
             crate::shell::open(path)?;
             return Ok(Opened::Default);
         };
@@ -4953,6 +5029,47 @@ pub mod openrules {
         fn a_program_that_is_not_there_is_reported() {
             // a program that does not exist is reported, not silently ignored (the caller then falls back to the default)
             assert!(open_in("/nonexistent/rustyfiles-test-program", Path::new("/tmp/a.md")).is_err());
+        }
+
+        #[test]
+        fn an_appimage_and_executable_file_opens_by_running_it() {
+            use std::os::unix::fs::PermissionsExt as _;
+            let base = std::env::temp_dir().join(format!("rf-openrules-run-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            std::fs::create_dir_all(&base).unwrap();
+            let mark = base.join("ran");
+            let script = base.join("hello.AppImage");
+            std::fs::write(&script, format!("#!/bin/sh\necho ok > '{}'\n", mark.display())).unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(open(&script).unwrap(), Opened::Default);
+            for _ in 0..100 {
+                if std::fs::read_to_string(&mark).is_ok_and(|c| c == "ok\n") {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            assert_eq!(std::fs::read_to_string(&mark).unwrap(), "ok\n");
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        #[test]
+        fn only_appimages_and_elf_programs_start_directly() {
+            use std::os::unix::fs::PermissionsExt as _;
+            let base = std::env::temp_dir().join(format!("rf-openrules-kind-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            std::fs::create_dir_all(&base).unwrap();
+            let write = |name: &str, bytes: &[u8], mode: u32| {
+                let path = base.join(name);
+                std::fs::write(&path, bytes).unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+                path
+            };
+            assert!(!starts_directly(&write("script.sh", b"#!/bin/sh\ntrue\n", 0o755)), "a script with +x stays with the desktop");
+            assert!(!starts_directly(&write("photo.jpg", b"not an image", 0o755)), "FAT/NTFS mounts give every file +x");
+            assert!(starts_directly(&write("tool", b"\x7fELF\x02\x01\x01", 0o755)), "an ELF program runs directly");
+            assert!(starts_directly(&write("app.AppImage", b"not ELF", 0o755)), "an AppImage runs directly");
+            assert!(!starts_directly(&write("library", b"\x7fELF\x02\x01\x01", 0o644)), "no execute bit, not a program");
+            let _ = std::fs::remove_dir_all(&base);
         }
     }
 }
@@ -5857,6 +5974,7 @@ pub mod shell {
     pub fn mark_ui_thread() {}
     pub fn own_foreground_window() -> isize { 0 }
     pub fn set_open_owner(_hwnd: isize) {}
+    pub fn cancelled(_: &anyhow::Error) -> bool { false }
     pub fn suppress_critical_error_dialogs() {}
     pub fn notify_updated(_dir: &Path) {}
     /// A file opened from here goes to the desktop's recent items (Home's Recent reads them).
