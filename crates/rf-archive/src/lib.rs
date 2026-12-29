@@ -699,7 +699,7 @@ fn own_name(stem: &str) -> Option<String> {
 fn windows_safe(comp: &str) -> String {
     let base = comp.split('.').next().unwrap_or("").trim_end_matches(' ').to_ascii_uppercase();
     let reserved = matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
-        || ((base.starts_with("COM") || base.starts_with("LPT")) && base.len() == 4 && matches!(base.as_bytes()[3], b'1'..=b'9'))
+        || ((base.starts_with("COM") || base.starts_with("LPT")) && base.len() == 4 && matches!(base.as_bytes()[3], b'0'..=b'9'))
         || ((base.starts_with("COM") || base.starts_with("LPT")) && ["¹", "²", "³"].iter().any(|s| base[3..] == **s));
     if !reserved {
         return comp.to_string();
@@ -3348,6 +3348,8 @@ mod tests {
     fn device_names_keep_their_data() {
         assert_eq!(windows_safe("NUL"), "NUL_");
         assert_eq!(windows_safe("con.txt"), "con_.txt");
+        assert_eq!(windows_safe("COM0"), "COM0_");
+        assert_eq!(windows_safe("lpt0.txt"), "lpt0_.txt");
         assert_eq!(windows_safe("COM1.tar.gz"), "COM1_.tar.gz");
         assert_eq!(windows_safe("Console.txt"), "Console.txt");
         assert_eq!(windows_safe("COM10"), "COM10");
@@ -5036,6 +5038,46 @@ mod tests {
             }
             let _ = fs::remove_dir_all(&out);
         }
+    }
+
+    /// Files with the same content, stored once by WinRAR, all come out, also when only a copy is asked for (issue 5153).
+    #[test]
+    fn rar_identical_files_stored_once() {
+        use rar::fixture::{Item, volume};
+        let out = tmp("rar-copies");
+        let arch = out.join("same.rar");
+        let copies = [
+            Item::File("d/first.txt", b"same text"),
+            Item::Copy("d/second.txt", "d/first.txt", 9),
+            Item::Copy("third.txt", "d/second.txt", 9),
+            Item::File("other.txt", b"other"),
+            // a name that is no member before it: not looked for on the disk
+            Item::Copy("outside.txt", "C:/Windows/win.ini", 9),
+        ];
+        fs::write(&arch, volume(&copies, 0, false)).unwrap();
+        let all = out.join("all");
+        let mut last = (0, 0);
+        let es = extract(&arch, &all, &mut |p| last = (p.done_bytes, p.total_bytes), &|| false).unwrap();
+        assert_eq!((es.files, es.bytes, last), (4, 32, (32, 32)));
+        for (name, text) in [("d/first.txt", "same text"), ("d/second.txt", "same text"), ("third.txt", "same text"), ("other.txt", "other")] {
+            assert_eq!(fs::read_to_string(all.join(name)).unwrap(), text, "{name}");
+        }
+        assert!(!all.join("outside.txt").exists());
+
+        // only copies: the member with the content is not written under its own name
+        let some = out.join("some");
+        let opts = Options { only: vec!["d/second.txt".into(), "third.txt".into()], ..Default::default() };
+        let es = extract_with(&arch, &some, &opts, &mut |_| {}, &|| false).unwrap();
+        assert_eq!(es.files, 2);
+        assert_eq!(fs::read(some.join("d/second.txt")).unwrap(), b"same text");
+        assert_eq!(fs::read(some.join("third.txt")).unwrap(), b"same text");
+        assert!(!some.join("d/first.txt").exists());
+
+        // again over the first: nothing is overwritten
+        let es = extract(&arch, &all, &mut |_| {}, &|| false).unwrap();
+        assert_eq!((es.files, es.renamed), (4, 4));
+        assert_eq!(fs::read(all.join("third (2).txt")).unwrap(), b"same text");
+        let _ = fs::remove_dir_all(&out);
     }
 
     /// Members split across volumes (and an encrypted set) through rarchive, from a middle volume.
