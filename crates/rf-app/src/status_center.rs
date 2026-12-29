@@ -2787,7 +2787,7 @@ pub(crate) fn named(paths: &[std::path::PathBuf]) -> String {
 }
 
 /// `name` in at most `most` characters: its beginning, an ellipsis, its end.
-fn short_name(name: &str, most: usize) -> String {
+pub(crate) fn short_name(name: &str, most: usize) -> String {
     let chars: Vec<char> = name.chars().collect();
     if chars.len() <= most {
         return name.to_string();

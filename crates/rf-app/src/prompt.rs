@@ -232,26 +232,28 @@ pub fn pick_rich(
     window: &mut Window,
     cx: &mut App,
 ) -> futures::channel::oneshot::Receiver<usize> {
-    pick_rich_inner(title, message, rich, labels, None, window, cx)
+    pick_rich_inner(title, None, message, rich, labels, None, window, cx)
 }
 
-/// [`pick_rich`] with an explicit default button (the one Enter presses and "Snap To" points at), for a question whose
-/// destructive button must not be the default: `pick_rich` makes the first `Danger` button the default.
-pub fn pick_rich_with_default(
+/// [`pick_rich`] in the plain layout with a small symbol in the title's line, and with an explicit default button (the one Enter
+/// presses and "Snap To" points at), for a question whose destructive button must not be the default: `pick_rich` makes the first
+/// `Danger` button the default.
+pub fn pick_with_default(
+    symbol: IconName,
     title: impl Into<SharedString>,
     message: String,
-    rich: Option<Rich>,
     labels: Vec<(SharedString, Kind)>,
     default_ix: usize,
     window: &mut Window,
     cx: &mut App,
 ) -> futures::channel::oneshot::Receiver<usize> {
-    pick_rich_inner(title, message, rich, labels, Some(default_ix), window, cx)
+    pick_rich_inner(title, Some(symbol), message, None, labels, Some(default_ix), window, cx)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn pick_rich_inner(
     title: impl Into<SharedString>,
+    symbol: Option<IconName>,
     message: String,
     rich: Option<Rich>,
     labels: Vec<(SharedString, Kind)>,
@@ -274,7 +276,7 @@ fn pick_rich_inner(
             })
         })
         .collect();
-    show_inner(title, None, Some(message), None, false, false, Vec::new(), Vec::new(), buttons, rich, None, None, default, window, cx);
+    show_inner(title, symbol, Some(message), None, false, false, Vec::new(), Vec::new(), buttons, rich, None, None, default, window, cx);
     rx
 }
 
@@ -952,7 +954,10 @@ impl Render for DialogView {
                             .px_6()
                             .pb_6()
                             .gap_3()
-                            .children(self.message.clone().map(|m| div().text_sm().text_color(p.text_secondary).child(m)))
+                            .children(self.message.clone().map(|m| match self.symbol {
+                                Some(_) => paragraphs(&m, &p),
+                                None => div().text_sm().text_color(p.text_secondary).child(m),
+                            }))
                             .children(self.input.as_ref().map(|i| text_box(i, self.masked, None, if self.error.is_some() { p.danger } else { p.accent }, &p)))
                             .children(self.textarea.as_ref().map(|t| {
                                 let border = if self.error.is_some() { p.danger } else { p.accent };
@@ -1045,6 +1050,11 @@ fn title_line(symbol: Option<IconName>, title: &SharedString, p: &Palette) -> im
         .child(div().flex_1().min_w_0().text_lg().font_weight(FontWeight::SEMIBOLD).child(title.clone()))
 }
 
+/// A message under a title with a symbol: its paragraphs a small gap apart, not a whole empty line.
+fn paragraphs(message: &str, p: &Palette) -> Div {
+    v_flex().gap_2().text_sm().text_color(p.text_secondary).children(message.split("\n\n").map(|part| div().child(part.to_owned())))
+}
+
 /// The top of a [`Rich`] dialog: the symbol, small, in the title's line; under it, all from the same edge, the item, the message and
 /// the list. The gaps are 12 between these and 8 or 4 inside them. (The symbol stood in a 64 px tile beside the whole text: higher
 /// than the title, on the middle of nothing, and with an empty column under it.)
@@ -1070,10 +1080,7 @@ fn rich_body(title: &SharedString, message: Option<SharedString>, r: &Rich, p: &
                         .children(place.map(|pl| div().text_xs().text_color(p.text_secondary).text_ellipsis().overflow_hidden().whitespace_nowrap().child(pl))),
                 ),
         )
-        // (its paragraphs a small gap apart, not a whole empty line)
-        .children(message.map(|m| {
-            v_flex().gap_2().text_sm().text_color(p.text_secondary).children(m.split("\n\n").map(|part| div().child(part.to_owned())))
-        }))
+        .children(message.map(|m| paragraphs(&m, p)))
         .children(r.list.clone().map(|(heading, rows)| {
             v_flex()
                 .gap_1()
