@@ -1825,25 +1825,21 @@ fn offer_resume_but(tried: Vec<std::path::PathBuf>, cx: &mut App) {
 
 fn ask_resume(job: rf_win::fastcopy::Interrupted, tried: Vec<std::path::PathBuf>, window: &mut gpui::Window, cx: &mut App) {
     use crate::prompt::{Button, Kind};
-    let title = match job.kind {
-        Transfer::Copy => t!("Yarıda kalan bir kopyalama var"),
-        Transfer::Move => t!("Yarıda kalan bir taşıma var"),
+    let (symbol, title) = match job.kind {
+        Transfer::Copy => (L::Copy, t!("Yarıda kalan bir kopyalama var")),
+        Transfer::Move => (L::FolderInput, t!("Yarıda kalan bir taşıma var")),
     };
     let what = format!("{} → {}", named(&job.sources), short(&job.dest));
-    let msg = format!(
-        "{what}\n{} / {} {}\n\n{}",
-        job.done.min(job.files),
-        job.files,
-        t!("dosya tamamlandı"),
-        t!("Kaldığı yerden devam edilsin mi? Tamamlanan dosyalar kaynaklarıyla yeniden karşılaştırılır, yarım kalanlar baştan kopyalanır.")
-    );
+    let done = format!("{} / {} {}", job.done.min(job.files), job.files, t!("dosya tamamlandı"));
+    let msg = t!("Kaldığı yerden devam edilsin mi? Tamamlanan dosyalar kaynaklarıyla yeniden karşılaştırılır, yarım kalanlar baştan kopyalanır.").to_string();
     let (j1, j2) = (job.clone(), job.clone());
     let (mut t1, t2) = (tried.clone(), tried);
     t1.push(job.journal.clone());
-    crate::prompt::show(
+    crate::prompt::show_about(
+        symbol,
+        (L::Folder, what.into(), done.into()),
         title,
         Some(msg),
-        None,
         vec![
             Button::new(t!("Devam et"), Kind::Primary, move |_, _, cx| {
                 resume_job(cx, j1.clone());

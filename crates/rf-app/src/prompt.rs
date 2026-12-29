@@ -77,8 +77,7 @@ pub type MakeBody = Box<dyn FnOnce(Rc<dyn Fn(&mut Window, &mut App)>, &mut Windo
 
 pub struct DialogView {
     title: SharedString,
-    /// The small symbol in the title's line of a plain dialog (a [`Rich`] one has its own).
-    symbol: Option<IconName>,
+    mark: Option<Mark>,
     message: Option<SharedString>,
     error: Option<SharedString>,
     input: Option<Entity<InputState>>,
@@ -126,6 +125,19 @@ pub struct Rich {
     pub list: Option<(SharedString, Vec<(IconName, SharedString, SharedString)>)>,
 }
 
+/// What a plain dialog has beside its texts (a [`Rich`] one has its own): the small symbol in the title's line, and the line of what it
+/// is about (see [`show_about`]).
+struct Mark {
+    symbol: IconName,
+    item: Option<(IconName, SharedString, SharedString)>,
+}
+
+impl From<IconName> for Mark {
+    fn from(symbol: IconName) -> Self {
+        Self { symbol, item: None }
+    }
+}
+
 /// The dialog on show: the window it belongs to, the dialog, the focus to give back, and its own window when it has one.
 struct Host(Option<(AnyWindowHandle, Entity<DialogView>, Option<FocusHandle>, Option<AnyWindowHandle>)>);
 impl Global for Host {}
@@ -144,7 +156,22 @@ pub fn show(
 
 /// [`show`] with a small symbol in the title's line, for a question that should be told from the others at a glance (a delete).
 pub fn show_with_symbol(symbol: IconName, title: impl Into<SharedString>, message: Option<String>, buttons: Vec<Button>, window: &mut Window, cx: &mut App) {
-    show_inner(title, Some(symbol), message, None, false, false, Vec::new(), Vec::new(), buttons, None, None, None, None, window, cx)
+    show_inner(title, Some(symbol.into()), message, None, false, false, Vec::new(), Vec::new(), buttons, None, None, None, None, window, cx)
+}
+
+/// [`show_with_symbol`] about one thing, named in a line of its own over the message: its icon, what it is, and a small text after it.
+#[allow(clippy::too_many_arguments)]
+pub fn show_about(
+    symbol: IconName,
+    item: (IconName, SharedString, SharedString),
+    title: impl Into<SharedString>,
+    message: Option<String>,
+    buttons: Vec<Button>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let mark = Mark { symbol, item: Some(item) };
+    show_inner(title, Some(mark), message, None, false, false, Vec::new(), Vec::new(), buttons, None, None, None, None, window, cx)
 }
 
 /// `show` plus option rows under the text box.
@@ -276,7 +303,7 @@ fn pick_rich_inner(
             })
         })
         .collect();
-    show_inner(title, symbol, Some(message), None, false, false, Vec::new(), Vec::new(), buttons, rich, None, None, default, window, cx);
+    show_inner(title, symbol.map(Mark::from), Some(message), None, false, false, Vec::new(), Vec::new(), buttons, rich, None, None, default, window, cx);
     rx
 }
 
@@ -288,7 +315,7 @@ pub fn show_secret(title: impl Into<SharedString>, message: Option<String>, plac
 #[allow(clippy::too_many_arguments)]
 fn show_inner(
     title: impl Into<SharedString>,
-    symbol: Option<IconName>,
+    mark: Option<Mark>,
     message: Option<String>,
     input: Option<(String, String)>,
     masked: bool,
@@ -305,7 +332,7 @@ fn show_inner(
 ) {
     crate::hover_tip::dismiss(cx);
     let restore = window.focused(cx);
-    let parts = Parts { title: title.into(), symbol, message, input, masked, multiline, choices, checks, buttons, rich, side, body, default };
+    let parts = Parts { title: title.into(), mark, message, input, masked, multiline, choices, checks, buttons, rich, side, body, default };
     // on HyperGlass the dialog is a window of its own on the same glass: a dialog drawn inside the window can
     // only be a plain card over it. The same when the window could not hold a card above other programs' windows:
     // the desktop's cover window is below every one of them, so a delete asked there would sink under whatever
@@ -367,7 +394,7 @@ pub(crate) fn origin_in_sight(width: f32, height: f32, window: &Window, cx: &App
 /// What a dialog is made of (see [`show_inner`]).
 struct Parts {
     title: SharedString,
-    symbol: Option<IconName>,
+    mark: Option<Mark>,
     message: Option<String>,
     input: Option<(String, String)>,
     masked: bool,
@@ -487,7 +514,7 @@ const PLAIN_W: f32 = 440.;
 const RICH_W: f32 = 520.;
 
 fn make_view(parts: Parts, owner: Option<AnyWindowHandle>, window: &mut Window, cx: &mut App) -> Entity<DialogView> {
-    let Parts { title, symbol, message, input, masked, multiline, choices, checks, buttons, rich, side, body, default } = parts;
+    let Parts { title, mark, message, input, masked, multiline, choices, checks, buttons, rich, side, body, default } = parts;
     cx.new(|cx| {
         let me: WeakEntity<DialogView> = cx.weak_entity();
         let body = body.map(|make| {
@@ -542,7 +569,7 @@ fn make_view(parts: Parts, owner: Option<AnyWindowHandle>, window: &mut Window, 
         let snap_ix = main.or(if buttons.is_empty() { None } else { Some(0) });
         DialogView {
             title: title.into(),
-            symbol,
+            mark,
             message: message.map(Into::into),
             error: None,
             input,
@@ -945,7 +972,7 @@ impl Render for DialogView {
                     }))
                     .when(self.rich.is_none(), |d| d.child(
                         div().flex_shrink_0().px_6().pt_6().map(|d| if title_only { d.pb_6() } else { d.pb_3() })
-                            .child(title_line(self.symbol, &self.title, &p)),
+                            .child(title_line(self.mark.as_ref().map(|m| m.symbol), &self.title, &p)),
                     ))
                     .when(self.rich.is_none() && !title_only, |d| d.child(
                         v_flex()
@@ -954,7 +981,16 @@ impl Render for DialogView {
                             .px_6()
                             .pb_6()
                             .gap_3()
-                            .children(self.message.clone().map(|m| match self.symbol {
+                            .children(self.mark.as_ref().and_then(|m| m.item.clone()).map(|(icon, name, note)| {
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(Icon::new(icon).size(icon::MD).text_color(p.accent))
+                                    // (a long name takes a second line: it tells one question from another)
+                                    .child(div().min_w_0().text_sm().font_weight(FontWeight::SEMIBOLD).child(name))
+                                    .child(div().flex_shrink_0().whitespace_nowrap().text_xs().text_color(p.text_secondary).child(note))
+                            }))
+                            .children(self.message.clone().map(|m| match self.mark {
                                 Some(_) => paragraphs(&m, &p),
                                 None => div().text_sm().text_color(p.text_secondary).child(m),
                             }))
