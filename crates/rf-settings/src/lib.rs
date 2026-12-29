@@ -1274,6 +1274,19 @@ pub enum NarrowPreviewMode {
     Normal,
 }
 
+/// Which Office files the preview pane shows as rustyfiles' own reading of them (`preview_office_reader`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OfficeReader {
+    /// Only files downloaded from the internet, which Office's preview refuses.
+    #[default]
+    Downloaded,
+    /// Those and every Excel workbook (a sheet reads well as a table, and Excel's preview is the slowest to start).
+    Sheets,
+    /// Every Word, Excel and PowerPoint file.
+    All,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum DialogPlacement {
@@ -2118,7 +2131,8 @@ pub struct Settings {
     /// click keeps doing what it did, as in Explorer, until someone turns this on.
     pub ctrl_double_new_tab: bool,
     /// In dual pane, Ctrl+double-click on a folder opens it in the other pane, and this one stays where it is. With one pane
-    /// `ctrl_double_new_tab` decides, as before. Off by default.
+    /// `ctrl_double_new_tab` decides, as before. In the sidebar and its folder tree one Ctrl+click does it, which opens a new tab
+    /// otherwise. Off by default.
     pub ctrl_double_other_pane: bool,
     pub double_click_up: bool,
     /// Middle-clicking empty space (or a Details row outside its name when `details_name_only` is on) goes up to the parent folder (#4349). Off by default.
@@ -2161,6 +2175,10 @@ pub struct Settings {
     /// PDF program (issue 5047: Adobe's takes a while for every file). Off: that handler may have a search and a toolbar of its own.
     /// On by default on Linux, which has no such handler: a PDF would never be shown there otherwise.
     pub preview_pdf_own: bool,
+    /// Which Word, Excel and PowerPoint files the preview pane shows as the text rustyfiles reads from them, instead of through
+    /// Office's own preview (which starts Word or Excel in the background, and takes seconds). A file downloaded from the internet
+    /// is always read here, as Office refuses to show it.
+    pub preview_office_reader: OfficeReader,
     /// Folder sizes also on network drives and shares (a discussion of 2026-11-30: off keeps the network quiet while local folders
     /// are measured). Only counts while `calculate_folder_sizes` is on.
     pub folder_sizes_on_network: bool,
@@ -2532,6 +2550,8 @@ pub struct Settings {
     /// With auto-hide on: the dock's band stays reserved while it is hidden (off), so reaching for the buttons along the bottom of a
     /// maximised window does not bring the dock up. Only with `dock_reserve`.
     pub dock_autohide_keep_room: bool,
+    /// Screens whose Dock stays shown while `dock_autohide` is on: device names, "main" for the primary one.
+    pub dock_autohide_shown_on: Vec<String>,
     /// With auto-hide on: the dock hides only while a window lies where it stands, and comes back up when that window is minimised,
     /// closed or moved away (off: it hides whenever the pointer leaves it). A user on Discord, 2026-11-20.
     pub dock_autohide_windows: bool,
@@ -3409,6 +3429,7 @@ impl Default for Settings {
             preview_compare: false,
             preview_prefetch_jpeg: false,
             preview_pdf_own: cfg!(target_os = "linux"),
+            preview_office_reader: OfficeReader::Downloaded,
             folder_sizes_on_network: true,
             folder_sizes_everything: false,
             duplicates_min_mb: 1,
@@ -3548,6 +3569,7 @@ impl Default for Settings {
             dock_other_size: 100,
             dock_autohide: false,
             dock_autohide_keep_room: false,
+            dock_autohide_shown_on: Vec::new(),
             dock_autohide_windows: false,
             dock_autohide_search: false,
             dock_autohide_delay: 9,

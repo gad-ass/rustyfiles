@@ -1540,6 +1540,26 @@ impl Render for ColumnGhost {
     }
 }
 
+/// The keys the shown preview knows, as it told (`ToApp::Keys`): empty unless "Preview keys work from the list" is on.
+pub static QUICK_LOOK_KEYS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Whether a plain key typed in the list is the preview's. Inside a name being typed it is a letter of that name.
+fn is_previews_key(key: &str, keys: &[String], typing: bool) -> bool {
+    !typing && keys.iter().any(|k| k == key)
+}
+
+#[cfg(test)]
+mod preview_key_tests {
+    #[test]
+    fn a_key_the_preview_knows_is_a_letter_inside_a_name() {
+        let film = ["k", "p", "j", "l", "q"].map(String::from);
+        assert!(super::is_previews_key("l", &film, false));
+        assert!(!super::is_previews_key("l", &film, true), "\"al\" is being typed");
+        assert!(!super::is_previews_key("a", &film, false), "not one of its keys: looks for a name");
+        assert!(!super::is_previews_key("l", &[], false), "a picture, or the switch is off");
+    }
+}
+
 /// Quick Look is showing (Esc closes it instead of clearing the selection).
 pub static QUICK_LOOK_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -7586,6 +7606,29 @@ impl FolderView {
             GridStyle::List => px(if crate::settings::compact_items() { LIST_ROW_COMPACT } else { LIST_ROW }),
         }
     }
+    /// What a turn of the wheel moves the Grid's larger tiles beyond the list's own step ([`tile_wheel_line`]). The list has taken
+    /// that step already, and what is added here ends where the list does. With smooth scrolling a notch comes as slices of its
+    /// lines, so it adds up to the same way. A touchpad, a wheel set to one screen at a time and the wheel held to move the list say
+    /// pixels, and move as they did.
+    fn scroll_tiles_further(&mut self, ev: &ScrollEvent, window: &Window, cx: &mut Context<Self>) {
+        let ScrollDelta::Lines(lines) = ev.delta else { return };
+        if lines.y == 0. || self.view_mode != ViewMode::Grid || self.grid_style != GridStyle::Tiles || self.grid_size < WHEEL_ROW_FROM {
+            return;
+        }
+        let base = self.scroll.0.borrow().base_handle.clone();
+        let view = base.bounds();
+        if !view.contains(&ev.position) {
+            return;
+        }
+        let text = f32::from(window.line_height());
+        let line = tile_wheel_line(text, f32::from(self.grid_row_h()), f32::from(view.size.height), rf_win::appvolume::wheel_lines());
+        let from = base.offset();
+        let to = (from.y + px(lines.y * (line - text))).clamp(-base.max_offset().y, px(0.));
+        if to != from.y {
+            base.set_offset(point(from.x, to));
+            cx.notify();
+        }
+    }
     fn grid_thumb_px(&self) -> u32 {
         match self.grid_style {
             GridStyle::Tiles => GRID_SIZES[self.grid_size as usize].2,
@@ -7848,25 +7891,43 @@ impl FolderView {
             .min_h_0()
             .overflow_x_scroll()
             .track_scroll(&base)
-            // the wheel's turn up and down moves the columns sideways, as in Explorer's List
-            .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
-                let d = ev.delta.pixel_delta(window.line_height());
-                if d.x.abs() > px(0.5) || d.y.abs() < px(0.5) {
-                    return;
-                }
-                // (the wheel held and moved is a hand on the list: down is not sideways)
-                if rf_ui::wheel_pan::sending() {
-                    return;
-                }
-                let base = this.scroll.0.borrow().base_handle.clone();
-                let most = base.max_offset().x;
-                let mut o = base.offset();
-                o.x = (o.x + d.y).clamp(-most, px(0.));
-                base.set_offset(o);
-                cx.stop_propagation();
-                cx.notify();
-            }))
-            .child(div().relative().h_full().w(px(total)).children(stripes).children(columns))
+            .child(
+                div()
+                    .id("list-strip")
+                    .relative()
+                    .h_full()
+                    .w(px(total))
+                    // the wheel's turn up and down moves the columns sideways, as in Explorer's List
+                    // (heard here, before the scrolling element around it: that one takes such a turn for a sideways one as well, and
+                    // with both of them every notch counted twice)
+                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
+                        let d = ev.delta.pixel_delta(window.line_height());
+                        if d.x.abs() > px(0.5) || d.y == px(0.) {
+                            return;
+                        }
+                        // (the wheel held and moved is a hand on the list: down is not sideways)
+                        if rf_ui::wheel_pan::sending() {
+                            return;
+                        }
+                        let base = this.scroll.0.borrow().base_handle.clone();
+                        let most = base.max_offset().x;
+                        let mut o = base.offset();
+                        let way = match ev.delta {
+                            ScrollDelta::Lines(lines) => {
+                                let (view, line) = (f32::from(base.bounds().size.width), f32::from(window.line_height()));
+                                px(lines.y * list_wheel_line(line, column_pitch(&this.list_cols), view, rf_win::appvolume::wheel_lines()))
+                            }
+                            // (a touchpad; a wheel set to one screen at a time)
+                            ScrollDelta::Pixels(_) => d.y,
+                        };
+                        o.x = (o.x + way).clamp(-most, px(0.));
+                        base.set_offset(o);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }))
+                    .children(stripes)
+                    .children(columns),
+            )
             .into_any_element()
     }
 
@@ -9894,6 +9955,19 @@ impl FolderView {
         if ev.keystroke.key == "space" {
             self.space_key_at = Some(now);
         }
+        // A key of the preview on the screen (a video's K, J, L): it goes there and the keyboard stays here
+        if !m.shift && !altgr && QUICK_LOOK_OPEN.load(Ordering::Relaxed) {
+            let typing = !self.typeahead.0.is_empty() && now.duration_since(self.typeahead.1) <= TYPEAHEAD_PAUSE;
+            let theirs = is_previews_key(&ev.keystroke.key, &QUICK_LOOK_KEYS.lock().unwrap_or_else(|e| e.into_inner()), typing);
+            if theirs {
+                // (held down, a key is one press)
+                if !ev.is_held {
+                    crate::look::ipc::send_key(&ev.keystroke.key);
+                }
+                cx.stop_propagation();
+                return;
+            }
+        }
         // Settings → "tc_keys", Total Commander's keys: Space marks or unmarks the item under the cursor (it stays), * marks all or
         // none, F3 is the preview (Space's, upstream). The list has the keyboard here, so a text box never gets these; a name being
         // typed ahead keeps its Space.
@@ -11875,7 +11949,8 @@ impl FolderView {
                 .right(px(right))
                 .bottom_0()
                 .h(px(BAR_H))
-                .occlude()
+                // (the wheel still scrolls the list with the pointer on the bar, issue 7480)
+                .block_mouse_except_scroll()
                 .child(probe)
                 .on_mouse_down(
                     MouseButton::Left,
@@ -13454,9 +13529,10 @@ impl FolderView {
                         .size_full()
                     })
                     // (the tiles move under a still pointer: the hovered tile is found again by the next move, `grid_hover`)
-                    .on_scroll(cx.listener(|this, _: &ScrollEvent, _, cx| {
+                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
                         crate::flip_tiles::stop(cx);
                         crate::sound_tiles::stop(cx);
+                        this.scroll_tiles_further(ev, window, cx);
                         if this.grid_hover.take().is_some() {
                             cx.notify();
                         }
@@ -13555,7 +13631,7 @@ impl FolderView {
                                     cx.notify();
                                 }))
                             })
-                            .child(r.render(p, point(px(half), px(half)))),
+                            .child(r.render(p, point(px(half), px(half)), &cx.global::<rf_ui::Theme>().font_family, window)),
                         ))
                         .with_priority(2)
                     }))
@@ -14334,7 +14410,8 @@ impl FolderView {
                             .id(("recent-chk", i))
                             .size(px(16.))
                             .flex_shrink_0()
-                            .occlude()
+                            // (the wheel still scrolls the page with the pointer on the box, issue 7480)
+                            .block_mouse_except_scroll()
                             .flex()
                             .items_center()
                             .justify_center()
@@ -15306,6 +15383,25 @@ mod tile_tests {
         assert_eq!(tile_row_h(150., 1, 19.), 175., "and a third line of 19 px");
     }
 
+    /// A notch over large tiles is one row of them, half of the view at most, and never less than the text's lines.
+    #[test]
+    fn a_notch_moves_large_tiles_by_a_row() {
+        use super::{GRID_SIZES, WHEEL_ROW_FROM, tile_wheel_line};
+        let notch = |row, view, lines: u32| (tile_wheel_line(26., row, view, lines) * lines as f32).round();
+        assert_eq!(notch(150., 600., 3), 150.);
+        assert_eq!(notch(276., 600., 3), 276.);
+        assert_eq!(notch(848., 600., 3), 300., "half of the view");
+        assert_eq!(notch(276., 100., 3), 78., "a very low list: as before");
+        assert_eq!(notch(150., 600., 6), 300., "Windows set to twice the lines: two rows");
+        assert_eq!(notch(150., 600., 1), 50.);
+        assert_eq!(notch(276., 600., 20), 520., "many lines a notch: what they came to before");
+        assert_eq!(notch(276., 600., 0), 0., "a wheel that is switched off");
+        assert!(GRID_SIZES[WHEEL_ROW_FROM as usize].2 == 128);
+        // smooth scrolling gives the notch in slices: the same way in the end
+        let line = tile_wheel_line(26., 276., 600., 3);
+        assert!(([1.2f32, 0.9, 0.5, 0.3, 0.1].iter().map(|l| l * line).sum::<f32>() - 276.).abs() < 0.01);
+    }
+
     #[test]
     fn a_tile_has_room_for_two_whole_lines_of_its_name_at_every_size() {
         use super::{GRID_SIZES, TILE_NAME_LINE, tile_name_room};
@@ -16019,6 +16115,22 @@ impl ColumnsStart {
     }
 }
 
+/// How far apart the columns of the List filled column by column start, on average: each is as wide as its own names. (One measure
+/// for the whole list, so that a notch goes the same way at once and in the slices of smooth scrolling.)
+fn column_pitch(cols: &[(f32, f32)]) -> f32 {
+    match (cols.first(), cols.last()) {
+        (Some(first), Some(last)) => (last.0 + last.1 + f32::from(GRID_GAP) - first.0) / cols.len() as f32,
+        _ => 0.,
+    }
+}
+
+/// How far one of the wheel's lines moves that List sideways, in a view `view` px wide: three lines, a notch out of the box, are one
+/// column (`pitch`), as in Explorer's List. A notch of `notch` lines moves at most half of the view, and never less than its lines
+/// of text do (`text`).
+fn list_wheel_line(text: f32, pitch: f32, view: f32, notch: u32) -> f32 {
+    (pitch / 3.).min(view / 2. / notch.max(1) as f32).max(text)
+}
+
 /// Locks a Columns-view list to vertical scrolling so sideways wheel / touchpad input scrolls
 /// only the outer Columns strip and does not also scroll the column under the pointer (issue 4914).
 fn restrict_column_scroll(mut list: UniformList) -> UniformList {
@@ -16356,6 +16468,17 @@ const LIST_WIDTHS: [f32; 4] = [180., 240., 320., 420.];
 /// Grid sizes (Ctrl+= / Ctrl+-): tile width, row height, thumbnail pixels. A row is high enough for the picture and two whole lines
 /// of the name (see `tile_name_room`).
 pub(crate) const GRID_SIZES: [(f32, f32, u32); 8] = [(76., 102., 64), (92., 114., 80), (124., 150., 128), (172., 204., 192), (236., 276., 272), (412., 456., 512), (604., 648., 768), (796., 848., 1024)];
+/// The first of [`GRID_SIZES`] (128 px pictures) whose rows a notch of the wheel goes by, see [`tile_wheel_line`].
+const WHEEL_ROW_FROM: u8 = 2;
+
+/// How far one of the wheel's lines moves tiles in rows of `row` px, in a list `view` px high. Windows gives a notch as lines (3 out
+/// of the box), and the list takes a line of text for each (`text`): 78 px a notch, whatever the tiles' size, so one row of large
+/// tiles took four notches and more. Here three lines are a row, but a notch of `notch` lines moves at most half of the view, so
+/// that the eye can follow, and never less than the text's lines do.
+fn tile_wheel_line(text: f32, row: f32, view: f32, notch: u32) -> f32 {
+    (row / 3.).min(view / 2. / notch.max(1) as f32).max(text)
+}
+
 /// The height of one line of a tile's name. It is set on the label instead of left to the toolkit's default (1.618 of the text size,
 /// 19.4 px): two such lines were higher than the room under the picture, and the second one was cut in half at the tile's edge
 /// with "Compact items" on (a Discord report).
@@ -20294,6 +20417,19 @@ mod column_scroll_tests {
             range.map(|_| div()).collect::<Vec<_>>()
         }));
         assert_eq!(list.style().restrict_scroll_to_axis, Some(true));
+    }
+
+    /// A notch over the List filled column by column is one column, half of the view at most, and never less than its lines of text.
+    #[test]
+    fn a_notch_moves_the_list_by_a_column() {
+        use super::{column_pitch, list_wheel_line};
+        let notch = |pitch, view, lines: u32| (list_wheel_line(26., pitch, view, lines) * lines as f32).round();
+        assert_eq!(notch(180., 900., 3), 180.);
+        assert_eq!(notch(600., 900., 3), 450., "half of the view");
+        assert_eq!(notch(60., 900., 3), 78., "narrow columns: three lines of text");
+        assert_eq!(notch(180., 900., 6), 360., "Windows set to twice the lines: two columns");
+        assert_eq!(column_pitch(&[(6., 100.), (110., 200.), (314., 144.)]), 152., "columns of 100, 200 and 144 px, 4 px apart");
+        assert_eq!(column_pitch(&[]), 0.);
     }
 }
 

@@ -38,6 +38,7 @@ pub mod bench {
         ExplorerPlusPlus,
         DoubleCommander,
         Sigma,
+        WinRust,
     }
     impl AppKind {
         pub fn name(self) -> &'static str {
@@ -50,6 +51,7 @@ pub mod bench {
                 AppKind::ExplorerPlusPlus => "Explorer++",
                 AppKind::DoubleCommander => "Double Commander",
                 AppKind::Sigma => "Sigma",
+                AppKind::WinRust => "WinRust",
             }
         }
         pub fn titles_its_folder(self) -> bool { true }
@@ -731,6 +733,7 @@ pub mod glass {
     pub fn attach(_hwnd: isize, _dark: bool) -> bool { false }
     pub fn detach(_hwnd: isize) {}
     pub fn set_opening(_hwnd: isize, _on: bool) {}
+    pub fn warm() {}
     pub fn set_dark(_hwnd: isize, _dark: bool) {}
     pub fn set_look(_look: LookParams) {}
     pub fn set_freezable(_hwnd: isize, _on: bool) {}
@@ -1004,6 +1007,7 @@ pub mod preview_host {
         Unregistered { ext: String, clsid: String },
     }
     pub fn handler_for(_path: &Path) -> Option<u32> { None }
+    pub fn from_the_internet(_path: &Path) -> bool { false }
     pub fn lookup_handler(_path: &Path) -> HandlerLookup { HandlerLookup::None }
     pub fn is_playable(_path: &Path) -> bool { false }
     pub fn mf_decodes(_codec: &str) -> bool { false }
