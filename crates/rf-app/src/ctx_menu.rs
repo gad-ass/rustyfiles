@@ -149,39 +149,6 @@ const _: () = assert!(RENEW_AFTER.as_secs() < PREPARED_FOR.as_secs());
 /// How often that is done for one rest (five minutes): a pointer left on a file does not keep the shell's extensions busy for hours.
 const RENEWALS: u8 = 12;
 
-/// The kinds of menu whose "Show more options" had something the last time it was filled (see [`more_kind`]).
-static MORE_SEEN: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashSet<String>>> =
-    std::sync::LazyLock::new(Default::default);
-
-/// What a menu is for, as far as "Show more options" goes: the folder's background, or items by extension (the shell's commands
-/// depend on the type; a folder and a file without an extension are one kind, as the disk is not asked on the interface thread).
-fn more_kind(background: bool, items: &[PathBuf]) -> String {
-    if background {
-        return "<background>".into();
-    }
-    match items {
-        [one] => one.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_else(|| "<none>".into()),
-        _ => "<several>".into(),
-    }
-}
-
-/// Keeps what the shell answered for `kind`, for the next menu of that kind.
-fn remember_more(kind: String, has_items: bool) {
-    let mut seen = MORE_SEEN.lock();
-    if has_items {
-        seen.insert(kind);
-    } else {
-        seen.remove(&kind);
-    }
-}
-
-/// Whether "Show more options" waits outside the menu until its items come. Not where this kind had items the last time: the
-/// row then popped in after the menu was already on the screen, whenever the shell took longer than `SHELL_WAIT` (issue 5948).
-/// With the shell's items listed in the menu itself (`inline`) there is no row to show early.
-fn hold_more(inline: bool, kind: &str) -> bool {
-    inline || !MORE_SEEN.lock().contains(kind)
-}
-
 /// What the shell's worker gives for a menu: the classic menu (session, items), Windows 11's packaged commands.
 type MenuFirst = (Result<(u64, Vec<ShellItem>), String>, Vec<Packaged>);
 /// The submenus the worker left for later, filled right after: (`ShellItem::deferred`, items).
@@ -336,18 +303,21 @@ impl FolderView {
             _ => start_menu_job(target, pkg_items, background),
         };
         let pos = window.mouse_position();
-        // "Show more options" is held back until the shell's items have come, so that it does not show for a moment and go where
-        // there are none (issue 368), and is added (or, with the shell's items in the menu itself, replaced by them) when something
-        // comes after all. It is taken out before the menu's window is made: taken out after, the window opened with its height and
-        // then shrank (issues 4146, 4058: it was held back only where it had come back empty the last time for the same kind of
-        // item, so the first menu of each kind opened with it and changed size). Where this kind of item had some the last time,
-        // the row is there from the start (issue 5948).
-        let more_key = more_kind(background, &items);
-        let inline_more = !cx.global::<crate::settings::Settings>().menu.shell_submenu;
-        let menu_view = if hold_more(inline_more, &more_key) {
+        // With Windows' own rows under "Show more options" the menu opens at once: our rows are all there without them, those of the
+        // file's type (Install, Mount, Extract) too. The row is there from the start and stays, so nothing moves when they come
+        // (issues 368, 5948: it showed for a moment and went, or came late).
+        // Listed in the menu itself they change its height, so there the row is held back and the menu waits for them a moment
+        // (issues 1998, 4146, 4058). So it is where no rows can come: inside an archive, on an FTP or SFTP server,
+        // and on Linux.
+        let inline_more = cx.global::<crate::settings::Settings>().menu.effective_inline_more();
+        // (told by the names: a disk that sleeps or a share that is gone must not hold the menu. A folder named like an archive waits as
+        // well, no harm)
+        let by_name = crate::archive_view::is_browsable_path_by_name;
+        let in_archive = if background { by_name(&dir) } else { items.iter().any(|p| p.parent().is_some_and(by_name)) };
+        let menu_view = if inline_more || in_archive || rf_win::ftp::is_remote(&dir) || !cfg!(windows) {
             fluent_menu::show_context_holding(menu, pos, "more", window, cx)
         } else {
-            fluent_menu::show_context(menu, pos, window, cx)
+            fluent_menu::show_context_at_once(menu, pos, act(&me, move |v, w, cx| v.show_native_menu(background, w, cx)), window, cx)
         };
         if !background {
             self.prepare_again_after(&menu_view, items.clone(), cx);
@@ -476,10 +446,7 @@ impl FolderView {
                     packaged.retain(|p| !rf_win::pkgverbs::is_windows_terminal_family(&p.family));
                 }
                 let more = with_packaged(packaged, more, &cx.global::<crate::settings::Settings>().menu, &names);
-                if let Pending::Ready(v) = &more {
-                    remember_more(more_key, !v.is_empty());
-                }
-                let inline = !cx.global::<crate::settings::Settings>().menu.shell_submenu;
+                let inline = cx.global::<crate::settings::Settings>().menu.effective_inline_more();
                 if let Some(m) = menu_weak.upgrade() {
                     m.update(cx, |m, cx| {
                         m.set_pending("more", more, cx);
@@ -649,7 +616,8 @@ impl FolderView {
         let single_archive = items.len() == 1
             && !single_dir
             && cx.global::<crate::settings::Settings>().browse_archives
-            && ((items[0].exists() && crate::archive_view::is_browsable(&items[0]))
+            // (the name first: the disk was asked about every file right-clicked, and a sleeping share held the window for that)
+            && ((crate::archive_view::may_be_archive_name(&items[0]) && items[0].exists() && crate::archive_view::is_browsable(&items[0]))
                 || (in_archive && crate::archive_view::is_browsable_by_name(&items[0])));
         let has_files = !self.selected_is_single_dir() || items.len() > 1;
         let target_dir = if single_dir { items[0].clone() } else { dir.to_path_buf() };
@@ -749,7 +717,10 @@ impl FolderView {
                 })));
             }
         }
-        if has_files {
+        // (Settings › "Programs without Open with": for programs alone with Shift only, or with "Always show every command", as `full`
+        // below: issue 3017)
+        let (leave_out, all) = (cx.global::<crate::settings::Settings>().menu_programs_no_open_with, cx.global::<crate::settings::Settings>().menu_show_all);
+        if has_files && (!leave_out || all || shift_down() || open_with_fits(items, |p| !rf_win::openrules::programs_for(p).is_empty())) {
             let icon = icon(L::LayoutGrid);
             v.push(Item::Sub { hint: None,
                 mnemonic: None,
@@ -941,7 +912,7 @@ impl FolderView {
                         }
                     });
                 }));
-            } else if rf_win::fileactions::is_runnable(&p) && !in_archive {
+            } else if !in_archive && (rf_win::fileactions::is_runnable(&p) || rf_win::fileactions::is_program_shortcut(&p)) {
                 let run = move |_: &mut Window, _: &mut App| {
                     let p = p.clone();
                     rf_win::sta::run(move |owner| {
@@ -1957,6 +1928,29 @@ fn text_convert_targets(items: &[PathBuf]) -> Vec<rf_convert::TextFormat> {
     rf_convert::text_targets(exts.iter().map(String::as_str))
 }
 
+/// Whether "Open with" is in the first menu of `items` with Settings › "Programs without Open with": not when they are all programs
+/// (.exe, .com). A program is run, seldom opened with another one, and a wrong "Always" there is hard to undo (issue 3017). `own` says
+/// the user chose programs for a file's type (Settings > File types: a disassembler for .exe): that list is in this row, so the row
+/// stays. On Linux .exe files are opened with a program of course (Wine).
+fn open_with_fits(items: &[PathBuf], own: impl Fn(&std::path::Path) -> bool) -> bool {
+    cfg!(not(windows)) || items.iter().any(|p| !matches!(rf_convert::ext_of(p).as_str(), "exe" | "com") || own(p))
+}
+
+#[cfg(all(test, windows))]
+mod open_with_tests {
+    use super::open_with_fits;
+    use std::path::PathBuf;
+
+    #[test]
+    fn programs_alone_have_no_open_with() {
+        let fits = |names: &[&str], own: bool| open_with_fits(&names.iter().map(PathBuf::from).collect::<Vec<_>>(), |_| own);
+        assert!(!fits(&["setup.exe"], false) && !fits(&["A.EXE", "old.com"], false));
+        assert!(fits(&["notes.txt"], false) && fits(&["screen.scr"], false) && fits(&["run.bat"], false));
+        assert!(fits(&["setup.exe", "notes.txt"], false), "a mixed selection keeps it");
+        assert!(fits(&["setup.exe"], true), "the user's own programs for .exe are in it");
+    }
+}
+
 /// The audio formats the selection `items` can be converted to (`rf_convert::audio_targets`); empty when one of them is no audio
 /// file the converter reads.
 fn audio_convert_targets(items: &[PathBuf]) -> Vec<rf_convert::AudioFormat> {
@@ -2633,22 +2627,30 @@ fn create_shortcuts(items: Vec<PathBuf>, cx: &mut App) {
         let end = crate::ops::SHORTCUT_END;
         let mut made = Vec::new();
         let mut failed = None;
+        let mut refused: Vec<(PathBuf, PathBuf)> = Vec::new();
         for target in items {
             let (Some(parent), Some(name)) = (target.parent(), target.file_name()) else { continue };
             let base = crate::ops::short_shortcut_name(&target).unwrap_or_else(|| format!("{} - {}", name.to_string_lossy(), t!("Kısayol")));
             let mut link = parent.join(format!("{base}{end}"));
             let mut n = 2;
-            while link.exists() {
+            while link.exists() || refused.iter().any(|(l, _)| *l == link) {
                 link = parent.join(format!("{base} ({n}){end}"));
                 n += 1;
             }
             match rf_win::shortcut::create(&link, &target) {
                 Ok(()) => made.push(link),
+                Err(e) if rf_win::shortcut::is_access_denied(&e) => refused.push((link, target)),
                 Err(e) => {
                     log::warn!("shortcut {link:?}: {e:#}");
                     failed.get_or_insert(e);
                 }
             }
+        }
+        // (a folder that only an administrator may write in: Windows asks, as for a copy into it, issue 7547)
+        if !refused.is_empty() {
+            let (more, e) = rf_win::shortcut::create_asking(&refused);
+            made.extend(more);
+            failed = failed.or(e);
         }
         // (Ctrl+Z takes them away, and does not undo the operation before them: see `paste_shortcuts`)
         if !made.is_empty() {
@@ -2731,7 +2733,7 @@ fn packaged_items(cmds: Vec<Packaged>) -> Vec<Item> {
 /// (`hidden_commands`); the commands of both are noted for that list ([`seen_commands`]).
 fn with_packaged(packaged: Vec<Packaged>, rest: Pending, prefs: &crate::settings::MenuPrefs, names: &[String]) -> Pending {
     use crate::settings::ProgramCommands;
-    let prefer_classic = prefs.prefer_classic_commands;
+    let prefer_classic = prefs.effective_prefer_classic();
     let ready = matches!(rest, Pending::Ready(_));
     let mut items = packaged_items(packaged);
     let mut classic: Vec<Item> = match &rest {
@@ -2740,7 +2742,7 @@ fn with_packaged(packaged: Vec<Packaged>, rest: Pending, prefs: &crate::settings
     };
     note_seen(&items, CommandOrigin::NewMenu, names);
     note_seen(&classic, CommandOrigin::Classic, names);
-    match prefs.program_commands {
+    match prefs.effective_program_commands() {
         ProgramCommands::Both => {}
         ProgramCommands::NewMenu => classic.clear(),
         ProgramCommands::Classic => items.clear(),
@@ -2791,7 +2793,9 @@ pub(crate) fn hides(saved: &str, key: &str) -> bool {
 fn is_hidden_command(it: &Item, prefs: &crate::settings::MenuPrefs, names: &[String]) -> bool {
     item_title(it).is_some_and(|t| {
         let key = command_key(&t, names).0;
-        prefs.hidden_commands.iter().any(|h| hides(h, &key))
+        // (or by its whole name: a folder called "library" is not what "Include in library" names, and it showed the command again)
+        let whole = plain_title(&t);
+        prefs.hidden_commands.iter().any(|h| hides(h, &key) || hides(h, &whole))
     })
 }
 
@@ -2901,22 +2905,41 @@ pub(crate) fn command_key(title: &str, names: &[String]) -> (String, String) {
     const MARK: char = '\u{1}';
     let mut t = title.replace('&', "");
     for n in names {
-        if t.contains(n.as_str()) {
-            t = t.replace(n.as_str(), &MARK.to_string());
+        if let Some(cut) = without_name(&t, n, MARK) {
+            t = cut;
             continue;
         }
         // a start of the name, of 6 characters or more, cut short with an ellipsis
         let cuts: Vec<usize> = n.char_indices().map(|(i, _)| i).filter(|&i| n[..i].chars().count() >= 6).collect();
         for &end in cuts.iter().rev() {
             let start = &n[..end];
-            if let Some(found) = ["...", "…"].iter().map(|e| format!("{start}{e}")).find(|cut| t.contains(cut.as_str())) {
-                t = t.replace(&found, &MARK.to_string());
+            if let Some(cut) = ["...", "…"].iter().find_map(|e| without_name(&t, &format!("{start}{e}"), MARK)) {
+                t = cut;
                 break;
             }
         }
     }
     let shown = t.replace(MARK, "…");
     (plain_title(&shown), shown)
+}
+
+/// `title` with `mark` in place of `name`, `None` where it does not have it. A name inside a longer word is not the item's: on a
+/// folder "version", "Restore previous versions" became "Restore previous …s", another command than the one hidden, and was back.
+fn without_name(title: &str, name: &str, mark: char) -> Option<String> {
+    // (only scripts that put spaces between words: a Chinese or Korean title writes its own letters right beside the name)
+    let in_word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() && c < '\u{0E00}');
+    let (first, last) = (in_word(name.chars().next()), in_word(name.chars().next_back()));
+    let (mut out, mut from) = (String::new(), 0);
+    for (at, _) in title.match_indices(name) {
+        let end = at + name.len();
+        if (first && in_word(title[..at].chars().next_back())) || (last && in_word(title[end..].chars().next())) {
+            continue;
+        }
+        out.push_str(&title[from..at]);
+        out.push(mark);
+        from = end;
+    }
+    (from > 0).then(|| out + &title[from..])
 }
 
 /// The programs' commands seen in menus since rustyfiles started (Settings › Menu lists them to be hidden): (plain name, name as
@@ -3161,6 +3184,31 @@ mod program_commands_tests {
         assert_eq!(command_key("Extraer en strata-engine-0.1.58-win...\\", &long).1, "Extraer en …\\");
         // a command without the item's name is left as it is
         assert_eq!(command_key("&Hashes", &song), ("hashes".to_string(), "Hashes".to_string()));
+    }
+
+    #[test]
+    fn a_hidden_command_stays_hidden_whatever_the_folder_is_called() {
+        use super::{command_key, variable_names};
+        use std::path::{Path, PathBuf};
+        let folder = |name: &str| variable_names(&[Path::new("C:/Demo").join(name)], Path::new("C:/Demo"));
+        let left = |title: &str, saved: &str, name: &str| {
+            let prefs = MenuPrefs { hidden_commands: vec![saved.to_string()], ..Default::default() };
+            let row = vec![Item::action(title.to_string(), MenuIcon::None, |_, _| {})];
+            titles(&Pending::Ready(Rc::new(without_hidden_commands(row, &prefs, &folder(name))))).len()
+        };
+        // the name is a piece of a word of the command
+        assert_eq!(left("Restore previous &versions", "restore previous versions", "version"), 0);
+        assert_eq!(command_key("Restore previous versions", &folder("version")).1, "Restore previous versions");
+        // the name is a whole word of it
+        assert_eq!(left("Include in library", "include in library", "library"), 0);
+        // a command that does name its item, hidden on one item, stays hidden on the others
+        let saved = command_key("Compress to \"version.zip\"", &folder("version")).0;
+        assert_eq!(left("Compress to \"version.zip\"", &saved, "version"), 0);
+        assert_eq!(left("Compress to \"reports.zip\"", &saved, "reports"), 0);
+        assert_eq!(left("Compress to \"reports.7z\"", &saved, "reports"), 1);
+        // a language that writes no space beside the name
+        let song = variable_names(&[PathBuf::from("C:/Demo/song.txt")], Path::new("C:/Demo"));
+        assert_eq!(command_key("压缩到song.zip", &song).1, "压缩到….zip");
     }
 }
 
@@ -3980,23 +4028,6 @@ mod move_to_tests {
         assert_eq!(got.first().map(String::as_str), Some("dir 0"));
         assert_eq!(got.last(), Some(&format!("dir {}", MOVE_TO_MAX - 1)));
     }
-}
-
-#[cfg(test)]
-mod more_history_tests {
-    #[test]
-    fn the_row_shows_at_once_where_its_kind_had_items() {
-        use super::{hold_more, more_kind, remember_more};
-        let kind = more_kind(false, &["C:\\a\\b.Issue5948".into()]);
-        assert_eq!(kind, "issue5948");
-        assert!(hold_more(false, &kind), "nothing known yet");
-        remember_more(kind.clone(), true);
-        assert!(!hold_more(false, &kind));
-        assert!(hold_more(true, &kind), "the items are listed in the menu itself: no row");
-        remember_more(kind.clone(), false);
-        assert!(hold_more(false, &kind), "nothing the last time");
-    }
-
 }
 
 #[cfg(test)]
