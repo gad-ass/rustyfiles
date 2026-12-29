@@ -20,7 +20,8 @@
   <a href="README.pl.md">Polski</a> ·
   <a href="README.uk.md">Українська</a> ·
   <a href="README.id.md">Bahasa Indonesia</a> ·
-  <a href="README.vi.md">Tiếng Việt</a>
+  <a href="README.vi.md">Tiếng Việt</a> ·
+  <a href="README.uz.md">Oʻzbekcha</a>
 </p>
 
 <p align="center"><sub>Dit is een vertaling; de Engelse <a href="../../README.md">README</a> is leidend.</sub></p>
