@@ -387,7 +387,8 @@ bool IsPlain(float2 pos)
     return min(deep.x, deep.y) > max(PLAIN_DEPTH * B, uShape.z);
 }
 
-float4 GlassBody(float4 pos)
+// The whole look at a pixel: its colour and, in alpha, how much of the pixel the glass covers; `sh` is the shadow beside it.
+float4 GlassBody(float4 pos, out float sh)
 {
     const float s = uShape.w;
     float2 pw = pos.xy - uWin.xy * 0.5 - uSub.xy;   // device px from the centre
@@ -513,7 +514,7 @@ float4 GlassBody(float4 pos)
     // is uD.y (the opacity AT the outline) up to the outline and falls to nothing over uD.w px outside it, along a smoothstep, so it has no
     // visible edge at either end. It is only ever drawn outside the glass: (1 - shapeCov) takes it off the covered pixels, so the glass is
     // as clear as without it. Dissolved seam edges (`uRimEdge == 0`) and clipped regions (`clipCov == 0`) also suppress the shadow cleanly.
-    float sh = 0.0;
+    sh = 0.0;
     // (a real branch: left to itself the compiler flattens it and every pixel of an ordinary window pays for the shadow's maths)
     [branch] if (uD.y > 0.0)
     {
@@ -658,26 +659,33 @@ float4 GlassBody(float4 pos)
         c = lerp(c, float3(0, 0, 0), shade);
         col = c;
     }
-
-    float op = saturate(uEffect.x);
-    float a = (cov + sh) * op;                      // the shadow is black: premultiplied colour = glass * coverage
-    if (uExt.x > 0.5 && (any(isnan(col)) || any(isinf(col)) || isnan(a))) return float4(1, 0, 1, 1);
-    return float4(col * (cov * op), a);
+    return float4(col, cov);
 }
 
 float4 PSGlass(float4 pos : SV_Position) : SV_Target
 {
-    float4 o;
+    float3 col;
+    float cov = 1.0, sh = 0.0;
     [branch] if (IsPlain(pos.xy))
     {
         float2 v = -(pos.xy - uWin.xy * 0.5 - uSub.xy) * (1.0 - 1.0 / uA.w);    // the zoom term alone
         float3 c = TapFrost(pos.xy + uExt.z + uPass.xy + v, SigmaToLod(uB.y * uShape.w));
-        o = float4(ApplyGradeTint(c, uB.z, uB.w, uC.x, uTint), 1.0) * saturate(uEffect.x);
+        col = ApplyGradeTint(c, uB.z, uB.w, uC.x, uTint);
     }
     else
     {
-        o = GlassBody(pos);
+        float4 body = GlassBody(pos, sh);
+        if (uExt.y == 1.0) return body;             // (the raw offsets of the debug output)
+        col = body.rgb;
+        cov = body.a;
     }
+
+    // From here on it is one way for both: whatever is laid over the finished glass has to reach the middle as well, or the middle stands
+    // out as a rectangle.
+    float op = saturate(uEffect.x);
+    float a = (cov + sh) * op;                      // the shadow is black: premultiplied colour = glass * coverage
+    if (uExt.x > 0.5 && (any(isnan(col)) || any(isinf(col)) || isnan(a))) return float4(1, 0, 1, 1);
+    float4 o = float4(col * (cov * op), a);
     // the lenses, in slot order; with none (count 0) the picture is exactly the window's own
     // A real loop, not unrolled: ApplyLens is large and eight copies of it would make the shader slow to compile for no gain (the count
     // is a constant of the draw, so every pixel takes the same path). With none the loop does not run at all.
