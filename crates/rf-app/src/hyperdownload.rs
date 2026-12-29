@@ -326,7 +326,8 @@ impl Rpc {
         let mut p = vec![json!(format!("token:{}", self.token))];
         p.extend(params);
         let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": p });
-        let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(10))).http_status_as_error(false).build().into();
+        // (never through a proxy: with HTTP_PROXY or ALL_PROXY set, a call to this PC went to the proxy and the add-on "did not start")
+        let agent: ureq::Agent = ureq::Agent::config_builder().proxy(None).timeout_global(Some(Duration::from_secs(10))).http_status_as_error(false).build().into();
         let resp = agent
             .post(&format!("http://127.0.0.1:{}/jsonrpc", self.port))
             .header("Content-Type", "application/json")
@@ -347,8 +348,21 @@ fn read_rpc(dir: &Path) -> Option<Rpc> {
 }
 
 fn answers(r: &Rpc) -> bool {
-    r.call("aria2.getVersion", vec![]).is_ok()
+    is_there(&r.call("aria2.getVersion", vec![]))
 }
+
+/// One too busy to answer in time is there too: taken for a dead one, its `rpc.json` was removed and nobody found it any more.
+fn is_there(answer: &Result<Value, String>) -> bool {
+    answer.as_ref().map_or_else(|e| e.starts_with("timeout"), |_| true)
+}
+
+/// Whether the add-on's answer says that it knows no download of that id (any more).
+fn is_forgotten(error: &str) -> bool {
+    error.eq_ignore_ascii_case("no such download")
+}
+
+/// How long an add-on that does not answer is asked before it is looked for anew.
+const GONE_AFTER: Duration = Duration::from_secs(5);
 
 /// The running add-on, if it is running (it is not started: a page that only looks must not start it). Blocking: off the UI thread.
 pub fn running() -> Option<Rpc> {
@@ -405,13 +419,28 @@ pub fn connect() -> Result<Rpc, Unavailable> {
     cmd.env_remove("RUSTYFILES_CONFIG_DIR");
     cmd.spawn().map_err(|e| Unavailable::NoAnswer(format!("{}: {e}", exe.display())))?;
     let until = Instant::now() + Duration::from_secs(15);
+    let mut refused = None;
     while Instant::now() < until {
         std::thread::sleep(Duration::from_millis(150));
-        if let Some(r) = read_rpc(&dir).filter(answers) {
-            return Ok(r);
+        if let Some(r) = read_rpc(&dir) {
+            let answer = r.call("aria2.getVersion", vec![]);
+            if is_there(&answer) {
+                return Ok(r);
+            }
+            refused = answer.err();
         }
     }
-    Err(Unavailable::NoAnswer("hyperdownload did not start".into()))
+    Err(Unavailable::NoAnswer(not_reached(refused.as_deref())))
+}
+
+/// What is said after the wait. The add-on writes `rpc.json` once it listens, so with a `refused` answer it did start and something on
+/// this PC stands between (a program that changes connections did, Discord 2026-12-28): "did not start" alone sent people looking for
+/// the wrong thing. Pure.
+fn not_reached(refused: Option<&str>) -> String {
+    match refused {
+        Some(e) => format!("hyperdownload started, but rustyfiles cannot reach it on 127.0.0.1 ({e}). A VPN, a proxy or a DPI bypass program may be in the way."),
+        None => "hyperdownload did not start".into(),
+    }
 }
 
 /// Downloads in progress by their unfinished file (`<file>.hdpart`): the share done, for that file's icon in its folder.
@@ -481,12 +510,12 @@ pub fn seen(v: &Value) -> Seen {
 pub fn label_of(url: &str) -> String {
     if url.starts_with("magnet:") {
         if let Some(dn) = url.split(['?', '&']).find_map(|kv| kv.strip_prefix("dn=")) {
-            return dn.replace('+', " ");
+            return crate::bookmarks::percent_decode(&dn.replace('+', " "));
         }
         return "magnet".into();
     }
     let no_query = url.split(['?', '#']).next().unwrap_or(url);
-    no_query.rsplit('/').find(|s| !s.is_empty()).unwrap_or(url).to_string()
+    crate::bookmarks::percent_decode(no_query.rsplit('/').find(|s| !s.is_empty()).unwrap_or(url))
 }
 
 /// Whether a text is a link HyperDownload takes (http, https, magnet).
@@ -630,7 +659,7 @@ pub fn download_source(source: Source, dir: PathBuf, cx: &mut gpui::App) {
         title,
         move |t: Arc<rf_win::fileops::Tracker>| {
             let card = card_of_thread;
-            let rpc = match connect() {
+            let mut rpc = match connect() {
                 Ok(r) => r,
                 Err(Unavailable::NotInstalled) => anyhow::bail!("{}", crate::t!("hyperdownload kurulu değil: Ayarlar › Eklentiler'den kurabilirsiniz")),
                 Err(Unavailable::NoAnswer(e)) => anyhow::bail!("{e}"),
@@ -652,6 +681,8 @@ pub fn download_source(source: Source, dir: PathBuf, cx: &mut gpui::App) {
             let mut told_start = false;
             let mut watch_path: Option<(PathBuf, String, usize)> = None;
             let mut mark = PartMark(None);
+            // since when the add-on has not answered
+            let mut silent: Option<Instant> = None;
             loop {
                 std::thread::sleep(Duration::from_millis(300));
                 if t.cancel.load(std::sync::atomic::Ordering::Relaxed) {
@@ -661,10 +692,30 @@ pub fn download_source(source: Source, dir: PathBuf, cx: &mut gpui::App) {
                 }
                 let want_pause = t.paused.load(std::sync::atomic::Ordering::Relaxed);
                 if want_pause != paused {
-                    let _ = rpc.call(if want_pause { "aria2.pause" } else { "aria2.unpause" }, vec![json!(gid)]);
-                    paused = want_pause;
+                    // (asked again the next time round when it did not get through)
+                    if rpc.call(if want_pause { "aria2.pause" } else { "aria2.unpause" }, vec![json!(gid)]).is_ok() {
+                        paused = want_pause;
+                    }
                 }
-                let Ok(v) = rpc.call("aria2.tellStatus", vec![json!(gid)]) else { continue };
+                let v = match rpc.call("aria2.tellStatus", vec![json!(gid)]) {
+                    Ok(v) => v,
+                    // taken off its list elsewhere (its own window, another rustyfiles): the card went on "downloading" for ever
+                    // (issue 7580)
+                    Err(e) if is_forgotten(&e) => return Ok(false),
+                    Err(_) => {
+                        // It ended, or was started again with another port and secret: the card asked the old one for ever.
+                        let since = *silent.get_or_insert_with(Instant::now);
+                        if since.elapsed() >= GONE_AFTER {
+                            match running() {
+                                Some(r) => rpc = r,
+                                None => anyhow::bail!("{}", crate::t!("hyperdownload kapandı")),
+                            }
+                            silent = None;
+                        }
+                        continue;
+                    }
+                };
+                silent = None;
                 let s = seen(&v);
                 t.bytes.set(s.done, s.total.max(s.done));
                 // the card shows this same speed as the Downloads page (issue 5687)
@@ -867,6 +918,27 @@ mod tests {
     }
 
     #[test]
+    fn an_add_on_that_started_but_cannot_be_reached_says_so() {
+        assert_eq!(not_reached(None), "hyperdownload did not start");
+        let text = not_reached(Some("io: Connection refused"));
+        assert!(text.contains("started, but") && text.contains("io: Connection refused"), "{text}");
+    }
+
+    #[test]
+    fn a_busy_add_on_is_not_taken_for_a_dead_one() {
+        assert!(super::is_there(&Ok(serde_json::json!({ "version": "1.37.0" }))));
+        assert!(super::is_there(&Err(ureq::Error::Timeout(ureq::Timeout::Global).to_string())));
+        assert!(!super::is_there(&Err(ureq::Error::ConnectionFailed.to_string())));
+    }
+
+    #[test]
+    fn a_download_the_add_on_forgot_is_told_from_one_that_cannot_be_asked_about_now() {
+        assert!(super::is_forgotten("no such download"));
+        assert!(!super::is_forgotten(&ureq::Error::Timeout(ureq::Timeout::Global).to_string()));
+        assert!(!super::is_forgotten(&ureq::Error::ConnectionFailed.to_string()));
+    }
+
+    #[test]
     fn base64_is_the_standard_one() {
         assert_eq!(base64(b""), "");
         assert_eq!(base64(b"f"), "Zg==");
@@ -902,6 +974,16 @@ mod tests {
         assert!(!is_link("https://a b"));
         assert_eq!(label_of("https://example.com/files/a.zip?x=1"), "a.zip");
         assert_eq!(label_of("magnet:?xt=urn:btih:abc&dn=Big+Buck+Bunny"), "Big Buck Bunny");
+    }
+
+    /// A link writes a space or a letter outside English as `%xx`: the card said "My%20Report%20%C3%BC.pdf".
+    #[test]
+    fn a_links_name_is_shown_with_its_letters_not_their_codes() {
+        assert_eq!(label_of("https://example.com/files/My%20Report%20%C3%BC.pdf?x=1"), "My Report ü.pdf");
+        assert_eq!(label_of("magnet:?xt=urn:btih:abc&dn=Big%20Buck%20Bunny%202%2B"), "Big Buck Bunny 2+");
+        assert_eq!(label_of("magnet:?xt=urn:btih:abc&dn=%D0%A4%D0%B8%D0%BB%D1%8C%D0%BC"), "Фильм");
+        // a `+` in a file's address is a plus, and a lone `%` is itself
+        assert_eq!(label_of("https://example.com/C++%20notes%20100%.txt"), "C++ notes 100%.txt");
     }
 }
 
