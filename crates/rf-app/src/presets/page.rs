@@ -251,15 +251,12 @@ fn row_title(name: &str) -> Option<String> {
     crate::settings_view::row_of_id(name).and_then(|r| r.1)
 }
 
-/// What a value is called, where a short word says it: a switch, a percentage, a font's name.
+/// What a value is called, where a short word says it: as Settings says it, or a font's name.
 fn value_words(name: &str, value: &Value, s: &Settings) -> Option<String> {
     if let Some(words) = crate::settings_spec::value_words(name, s) {
         return Some(words);
     }
     match value {
-        // (a settings file leaves 100% out, and 0 says "as the window's")
-        _ if name == "text_percent" => Some(format!("{}%", s.text_percent)),
-        Value::Number(n) if name.ends_with("_percent") && n.as_f64() != Some(0.) => Some(format!("{n}%")),
         Value::String(x) if name == "font" && !x.is_empty() => Some(x.clone()),
         _ => None,
     }
@@ -1313,8 +1310,8 @@ mod tests {
             assert!(part.lines.len() + part.rest.iter().map(|r| r.1).sum::<usize>() <= part.count);
             assert!(part.rest.iter().all(|r| !r.0.is_empty()), "{part:?}");
         }
-        let line = parts.iter().flat_map(|p| &p.lines).find(|l| l.to.as_deref() == Some("112%")).expect("the text size, in words");
-        assert_eq!(line.from.as_deref(), Some("100%"));
+        let line = parts.iter().flat_map(|p| &p.lines).find(|l| l.to == Some(crate::i18n::pct(112.))).expect("the text size, in words");
+        assert_eq!(line.from, Some(crate::i18n::pct(100.)));
         let left = left_rows(&r, System::Windows);
         assert!(left.len() == 1 && left[0].title.contains("git.exe"), "{left:?}");
         std::fs::remove_dir_all(dir).unwrap();
