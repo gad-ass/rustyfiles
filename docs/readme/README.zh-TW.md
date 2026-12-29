@@ -20,7 +20,8 @@
   <a href="README.uk.md">Українська</a> ·
   <a href="README.id.md">Bahasa Indonesia</a> ·
   <a href="README.vi.md">Tiếng Việt</a> ·
-  <a href="README.nl.md">Nederlands</a>
+  <a href="README.nl.md">Nederlands</a> ·
+  <a href="README.uz.md">Oʻzbekcha</a>
 </p>
 
 <p align="center"><sub>本文為譯文，以英文版 <a href="../../README.md">README</a> 為準。</sub></p>

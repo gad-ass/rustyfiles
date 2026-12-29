@@ -1464,7 +1464,7 @@ impl Places {
                 let _ = cx.update(|cx| {
                     for letter in gone {
                         log::info!("places: {letter}: is gone; panes on it go Home");
-                        crate::workspace::release_drive(letter, cx);
+                        crate::workspace::drive_gone(letter, cx);
                     }
                 });
             }

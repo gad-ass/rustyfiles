@@ -1229,9 +1229,13 @@ fn search(query: &str, engine: WebSearch, with_bookmarks: bool, index_on: bool, 
     if commands.alone {
         return Found { items: words::before(words, commands.rows), index_building: false, index_off: false };
     }
-    let local = search_local(query, engine, with_bookmarks);
+    let mut local = search_local(query, engine, with_bookmarks);
     let mut files = search_files(query, index_on);
     let answer = crate::calc::answer(query);
+    // the apps stand above the files: one that is only nearly what was typed comes when nothing at all is exactly it
+    if !files.exact && answer.is_none() && local.iter().all(|i| i.section == Section::Web) {
+        local.splice(0..0, near_apps(query, files.near));
+    }
     // the "*" of a multiplication is not a wildcard: what the index matched with it is noise
     if answer.is_some() && query.contains('*') {
         files.items.clear();
@@ -1300,23 +1304,35 @@ fn app_score(id: &str, name: &str, q: &str) -> Option<i32> {
     score_with(name, q, true).max(by_file.max(by_known).map(|s| s - FILE_NAME_MATCH))
 }
 
+/// The apps that match, `listed` before the shortcuts pinned to Start (`pinned`, issue 4730), so that with equal points the app comes
+/// first. A shortcut named as an app is left out: the app stands for it, as it does for a Start menu shortcut.
+fn app_items(listed: &[rf_win::apps::App], pinned: &[rf_win::apps::App], q: &str, lift: &impl Fn(&Target) -> i32) -> Vec<Item> {
+    let found = |app: &rf_win::apps::App| {
+        let t = Target::App { id: app.id.clone(), name: app.name.clone() };
+        let s = app_score(&app.id, &app.name, q)?;
+        Some(Item { score: s + lift(&t), title: app.name.clone(), detail: String::new(), section: Section::Apps, target: t })
+    };
+    let mut items: Vec<Item> = listed.iter().filter_map(found).collect();
+    let an_app_has_it = |name: &str| listed.iter().any(|a| a.name.trim().to_lowercase() == name.trim().to_lowercase());
+    items.extend(pinned.iter().filter_map(found).filter(|i| !an_app_has_it(&i.title)));
+    items
+}
+
 /// The sources that need no file index and answer at once: installed apps, bookmarks (when asked for) and the web search, in that
 /// order. The dock's search shows these on every keystroke and the files when they arrive. `query` must not be blank.
 pub(crate) fn search_local(query: &str, engine: WebSearch, with_bookmarks: bool) -> Vec<Item> {
+    search_local_with(query, engine, with_bookmarks, &[])
+}
+
+/// [`search_local`] with the shortcuts pinned to Start among the apps.
+pub(crate) fn search_local_with(query: &str, engine: WebSearch, with_bookmarks: bool, pinned: &[rf_win::apps::App]) -> Vec<Item> {
     let q = fold(query.trim());
     let (_, lift) = lifts(query);
     let mut items = Vec::new();
     // apps: by their display name, and by the file name of their program (`cmd` finds "Komut İstemi"; see `run_names.rs`). A match on
     // the program's name ranks a little below the same kind of match on the display name.
     let listed = apps();
-    let mut a: Vec<Item> = listed
-        .iter()
-        .filter_map(|app| {
-            let t = Target::App { id: app.id.clone(), name: app.name.clone() };
-            let s = app_score(&app.id, &app.name, &q)?;
-            Some(Item { score: s + lift(&t), title: app.name.clone(), detail: String::new(), section: Section::Apps, target: t })
-        })
-        .collect();
+    let mut a = app_items(&listed, pinned, &q, &lift);
     // a run command, as Windows' search and the Run box have it: the query IS the name of a program (`dxdiag`, `regedit`,
     // `services.msc`). Not offered when an app in the list is that very program (the app's own row stands for it).
     if let Some(exe) = crate::run_names::resolve(query.trim()) {
@@ -1369,6 +1385,10 @@ fn web_item(query: &str, engine: WebSearch) -> Option<Item> {
 /// What the file index found for a query.
 pub(crate) struct FilesFound {
     pub items: Vec<Item>,
+    /// Some of them match as typed; false: none was found, or only names that are nearly it.
+    pub exact: bool,
+    /// How near the nearest of the names that are only nearly it is ([`rf_core::loose::Loose::rank`]).
+    near: Option<i32>,
     /// The file index is still being built: files may be missing.
     pub index_building: bool,
     /// No file index (turned off in Settings): no files at all.
@@ -1385,7 +1405,15 @@ static INCLUDE_HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 // Both the HyperSearch popup and the Dock search for files off the UI thread.
 static FILE_RESULT_LIMIT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(DEFAULT_FILE_RESULT_LIMIT);
 
-pub(crate) fn set_file_search_options(include_hidden: bool, result_limit: usize) {
+/// `Settings::quick_search_typos`.
+static TYPOS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn typos_wanted() -> bool {
+    TYPOS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn set_file_search_options(include_hidden: bool, result_limit: usize, typos: bool) {
+    TYPOS.store(typos, std::sync::atomic::Ordering::Relaxed);
     INCLUDE_HIDDEN.store(include_hidden, std::sync::atomic::Ordering::Relaxed);
     FILE_RESULT_LIMIT.store(result_limit, std::sync::atomic::Ordering::Relaxed);
 }
@@ -1440,21 +1468,74 @@ pub(crate) fn search_files(query: &str, index_on: bool) -> FilesFound {
             add(path.clone(), &mut hits);
         }
     }
-    let mut f: Vec<Item> = hits
-        .into_iter()
-        .map(|(s, p)| {
-            let target = Target::Path { path: p.clone(), dir: false };
-            Item { score: s + lift(&target), title: file_name(&p), detail: p.parent().map(|d| d.display().to_string()).unwrap_or_default(), section: Section::Files, target }
-        })
-        .collect();
+    let row = |(s, p): (i32, PathBuf)| {
+        let target = Target::Path { path: p.clone(), dir: false };
+        Item { score: s + lift(&target), title: file_name(&p), detail: p.parent().map(|d| d.display().to_string()).unwrap_or_default(), section: Section::Files, target }
+    };
+    let mut f: Vec<Item> = hits.into_iter().map(row).collect();
     f.sort_by_key(|i| std::cmp::Reverse(i.score));
     f.truncate(limit);
+    let exact = !f.is_empty();
+    let mut nearest = None;
+    // the rows left: names that are nearly what was typed. WHY only then: they cost a look at every name there is, and with enough
+    // names that hold the text as it was typed nobody misses them.
+    if let Some(near) = near_query(query, typos_wanted()).filter(|_| f.len() < limit) {
+        let hidden = INCLUDE_HIDDEN.load(std::sync::atomic::Ordering::Relaxed);
+        // (a name that matches as typed is in the list already)
+        let rank = |name: &str| near.rank(name).filter(|_| file_score(name, &q).is_none());
+        let mut n: Vec<Item> = rf_win::indexer::status()
+            .into_iter()
+            .filter(|(_, state, _, _)| *state == rf_win::indexer::State::Ready)
+            .filter_map(|(root, _, _, _)| rf_win::indexer::search_every_name(&root, hidden, limit, &rank))
+            .flatten()
+            .filter(|(_, p)| seen.insert(p.clone()))
+            .map(|(s, p)| (s * 4 - p.components().count() as i32 * 4, p))
+            .map(row)
+            .collect();
+        n.sort_by_key(|i| std::cmp::Reverse(i.score));
+        n.truncate(limit - f.len());
+        nearest = n.iter().filter_map(|i| near.rank(&i.title)).max();
+        // (after every name that matches, whatever its own score)
+        f.extend(n);
+    }
     for i in &mut f {
         if let Target::Path { path, dir } = &mut i.target {
             *dir = std::fs::metadata(&*path).is_ok_and(|m| m.is_dir());
         }
     }
-    FilesFound { items: f, index_building, index_off }
+    FilesFound { items: f, exact, near: nearest, index_building, index_off }
+}
+
+/// Whether an app this near to what was typed may stand above the files, the nearest of which is `file`. One that is close always, as an
+/// app does whose name matches; one that only has the letters in their order when no file is nearer: "raport" gave the app "Mixed Reality
+/// Portal" above the folder "Reports". Pure.
+fn app_comes(app: i32, file: Option<i32>) -> bool {
+    app >= rf_core::loose::CLOSE || file.is_none_or(|f| app > f)
+}
+
+/// The apps whose names are nearly `query`, best first; `file`: how near the nearest file is.
+fn near_apps(query: &str, file: Option<i32>) -> Vec<Item> {
+    let Some(near) = near_query(query, typos_wanted()) else { return Vec::new() };
+    let (_, lift) = lifts(query);
+    let mut a: Vec<Item> = apps()
+        .iter()
+        .filter_map(|app| {
+            let t = Target::App { id: app.id.clone(), name: app.name.clone() };
+            Some(Item { score: near.rank(&app.name).filter(|r| app_comes(*r, file))? + lift(&t), title: app.name.clone(), detail: String::new(), section: Section::Apps, target: t })
+        })
+        .collect();
+    a.sort_by_key(|i| std::cmp::Reverse(i.score));
+    a.truncate(MAX_APPS);
+    a
+}
+
+/// `query` as the names that are nearly it are looked for, if they are `wanted` (`Settings::quick_search_typos`). Not for a pattern or
+/// an `ext:` word: those say exactly what is meant.
+fn near_query(query: &str, wanted: bool) -> Option<rf_core::loose::Loose> {
+    if !wanted || query.contains(['*', '?']) || rf_core::namefilter::has_ext_word(query) {
+        return None;
+    }
+    rf_core::loose::Loose::new(query)
 }
 
 /// History can include a file beyond the index's result cap. Only probe matching paths on disk.
@@ -1693,6 +1774,12 @@ pub fn toggle(cx: &mut App) {
         Ok(w) => host(cx).window = Some(w),
         Err(e) => log::warn!("quick search window: {e:#}"),
     }
+}
+
+/// Opens a rustyfiles tab that searches every drive for `query`.
+fn search_everywhere(query: String, cx: &mut App) {
+    let msg = format!("{}{query}", crate::workspace::SEARCH_PREFIX);
+    cx.defer(move |cx| crate::workspace::route_ipc(msg, cx));
 }
 
 struct DragPress {
@@ -2685,6 +2772,8 @@ impl Render for QuickSearch {
         let keys = cx.global::<Settings>().quick_search_keys.clone();
         let preview_keys = cx.global::<Settings>().quick_search_preview_keys.clone();
         let held_key = last_key(&preview_keys).to_string();
+        // (the preview keys are asked first: with Ctrl+F for them, the hint would name a key that does something else)
+        let find_hint = preview_keys != "ctrl-f";
         let preview_hint: SharedString = if preview_keys.is_empty() {
             t!("Shift+Enter: önizle").into()
         } else {
@@ -2771,6 +2860,15 @@ impl Render for QuickSearch {
                         this.follow_preview(cx);
                         cx.stop_propagation();
                         cx.notify();
+                    }
+                    // the words to a rustyfiles window, which searches every drive for them (the key hints name it)
+                    "f" if m.control && !m.shift && !m.alt => {
+                        cx.stop_propagation();
+                        let query = this.input.read(cx).value().trim().to_string();
+                        if !query.is_empty() {
+                            search_everywhere(query, cx);
+                            close_later(cx);
+                        }
                     }
                     "delete" if m.shift && this.items.get(this.selected).is_some_and(|i| i.section == Section::Recent) => {
                         cx.stop_propagation();
@@ -2864,6 +2962,9 @@ impl Render for QuickSearch {
                                 hints.push(t!("Ctrl+Enter: klasörde göster").into());
                                 hints.push(preview_hint.clone());
                             }
+                            if find_hint {
+                                hints.push(format!("Ctrl+F: {}", t!("Her yerde ara")).into());
+                            }
                             hints.push("\u{2191}\u{2193}  \u{21b5}  Esc".into());
                             d.child(bar_look::footer(crate::keymap_editor::pretty(&keys), hints, &p))
                         })
@@ -2881,6 +2982,7 @@ impl Render for QuickSearch {
                                     .when(on_command, |d| d.child(t!("Enter: çalıştır")))
                                     .when(!on_answer && !on_command, |d| d.child(t!("Enter: aç")).child(t!("Ctrl+Enter: klasörde göster")).child(preview_hint.clone()))
                                     .when(on_answer, |d| d.child(format!("Enter: {}", t!("Panoya kopyala"))))
+                                    .when(find_hint && !query.trim().is_empty(), |d| d.child(format!("Ctrl+F: {}", t!("Her yerde ara"))))
                                     .child(t!("Esc: kapat")),
                             )
                         }),
@@ -3103,6 +3205,47 @@ mod tests {
             assert!(!super::preview_can_have(keys), "{keys}");
         }
         assert_eq!(["shift-space", "f3", "ctrl--", "ctrl-shift-p"].map(super::last_key), ["space", "f3", "-", "p"]);
+    }
+
+    /// Issue 4730: the shortcuts pinned to Start are found by their names, each one, and never beside an app of the same name.
+    #[test]
+    fn a_pinned_shortcut_is_found_after_the_apps_and_not_beside_one_of_its_name() {
+        let app = |name: &str, id: &str| rf_win::apps::App { name: name.into(), id: id.into() };
+        let listed = [app("Phone Link", "phone!App"), app("Firefox", "ff"), app("Paint", "paint!App")];
+        let own = |file: &str| format!(r"C:\cfg\start-pins\{file}.lnk");
+        let pinned = [app("Phone tablet", &own("Phone tablet")), app("firefox ", &own("firefox")), app("Phone", &own("Phone")), app("Phone", &own("Phone (2)"))];
+        let ids = |pinned: &[rf_win::apps::App], q: &str| -> Vec<String> {
+            super::app_items(&listed, pinned, q, &|_: &super::Target| 0).into_iter().map(|i| if let super::Target::App { id, .. } = i.target { id } else { String::new() }).collect()
+        };
+        assert_eq!(ids(&pinned, "phone"), ["phone!App".to_string(), own("Phone tablet"), own("Phone"), own("Phone (2)")]);
+        assert_eq!(ids(&pinned, "firefox"), ["ff"]);
+        assert_eq!(ids(&[], "phone"), ["phone!App"], "nothing pinned: the apps alone, as before");
+    }
+
+    #[test]
+    fn nearly_right_names_are_looked_for_only_when_wanted_and_never_for_a_pattern() {
+        use super::{Settings, near_query};
+        assert!(!Settings::default().quick_search_typos && near_query("projrep", false).is_none(), "off by default");
+        for q in ["projrep", "win tool"] {
+            assert!(near_query(q, true).is_some(), "{q}");
+        }
+        for q in ["*.pdf", "proj?ep", "ext:pdf report", "abc"] {
+            assert!(near_query(q, true).is_none(), "{q}");
+        }
+    }
+
+    #[test]
+    fn a_loosely_similar_app_does_not_stand_above_a_nearer_file() {
+        let comes = |q: &str, app: &str, file: Option<&str>| {
+            let near = super::near_query(q, true).unwrap();
+            super::app_comes(near.rank(app).unwrap(), file.map(|f| near.rank(f).unwrap()))
+        };
+        assert!(!comes("raport", "Mixed Reality Portal", Some("Reports")));
+        assert!(!comes("reprot", "Repeater Host", Some("report January.docx")));
+        // an app that is meant stays first, also where a file or folder of its name is as near
+        assert!(comes("notpad", "Notepad", Some("not paid.pdf")) && comes("notpad", "Notepad", Some("Notepad")));
+        assert!(comes("photshop", "Adobe Photoshop 2026", Some("Photoshop")));
+        assert!(comes("raport", "Mixed Reality Portal", None), "nothing else was found");
     }
 
     #[test]

@@ -1080,7 +1080,9 @@ pub fn install(info: &AddonInfo, progress: &dyn Fn(u64, u64), cancelled: &dyn Fn
         return Err(crate::i18n::tx("the list names a version that is no plain version: {detail}", "the list names a version that is no plain version: {detail}").replace("{detail}", &format!("{:?}", info.version)));
     }
     let dir = dir_of(&info.id).ok_or(crate::i18n::tx("no folder for add-ons", "no folder for add-ons"))?;
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    // (each step names its file or folder: a bare "Access is denied (os error 5)" did not say which one refused, issue 7558)
+    let at = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
+    std::fs::create_dir_all(&dir).map_err(|e| at(&dir, e))?;
     let zip = dir.join(".download.zip");
     let total = file.size;
     let got = download(&file.url, &zip, total, &|n| progress(n, total), cancelled);
@@ -1104,7 +1106,7 @@ pub fn install(info: &AddonInfo, progress: &dyn Fn(u64, u64), cancelled: &dyn Fn
     let _ = std::fs::remove_file(&zip);
     if let Err(e) = unpacked {
         let _ = std::fs::remove_dir_all(&staging);
-        return Err(e.to_string());
+        return Err(format!("{}: {e}", staging.display()));
     }
     let (package, exe) = package_layout(&staging, &info.id, &info.version, arch());
     if !program_file(&package, &info.id, &exe) {
@@ -1116,13 +1118,14 @@ pub fn install(info: &AddonInfo, progress: &dyn Fn(u64, u64), cancelled: &dyn Fn
     }
     let target = dir.join(&info.version);
     let _ = std::fs::remove_dir_all(&target);
-    std::fs::rename(&package, &target).map_err(|e| e.to_string())?;
+    std::fs::rename(&package, &target).map_err(|e| at(&target, e))?;
     if package != staging {
         let _ = std::fs::remove_dir_all(&staging);
     }
     let old_name = link_name(&info.id);
     let now = Installed { version: info.version.clone(), exe, name: Some(info.name.clone()) };
-    std::fs::write(dir.join(INSTALLED), serde_json::to_vec_pretty(&now).unwrap_or_default()).map_err(|e| e.to_string())?;
+    let record = dir.join(INSTALLED);
+    std::fs::write(&record, serde_json::to_vec_pretty(&now).unwrap_or_default()).map_err(|e| at(&record, e))?;
     if !keeps_own_folder() {
         point_current(&dir, &now.version);
     }

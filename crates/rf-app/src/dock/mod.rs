@@ -166,6 +166,11 @@ pub fn toggle_start(cx: &mut App) -> bool {
     panel::toggle_start_reported(cx)
 }
 
+/// Whether the Start panel is the open one.
+pub fn start_open(cx: &App) -> bool {
+    panel::start_open(cx)
+}
+
 /// Win+A and Win+N: the right island's control centre or notification panel, as a click on its symbol does, on the monitor that has
 /// the pointer (closed wherever it is when it is the open one). False: no right island to sit above.
 pub fn toggle_control_centre(cx: &mut App) -> bool {
