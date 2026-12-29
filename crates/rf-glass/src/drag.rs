@@ -28,6 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_NCDESTROY, WM_WINDOWPOSCHANGING, WS_THICKFRAME,
 };
 
+use super::capture::AdapterId;
 use super::gpu::{self, Geometry, Glance, Gpu, Look, Region, Renderer, Source};
 use super::{Cmd, GlassState};
 
@@ -217,6 +218,8 @@ impl Drag {
 pub(super) struct Wide {
     pub region: Region,
     pub monitor: isize,
+    /// The graphics card the picture lies on: the device of another card cannot draw from it.
+    pub adapter: AdapterId,
     /// When the monitor was last blurred; `None`: the next draw does it.
     filled: Option<Instant>,
     /// Every place the window takes brings a new picture of the screen that says "changed here", though the window itself is not in it.
@@ -231,12 +234,12 @@ pub(super) struct Wide {
 const REFILL: Duration = Duration::from_millis(33);
 
 impl Wide {
-    pub(super) unsafe fn new(g: &Gpu, monitor: isize, size: (u32, u32), pad: u32) -> windows::core::Result<Wide> {
-        Ok(Wide { region: Region::new(g, size.0, size.1, pad)?, monitor, filled: None, glance: Glance::new(g)?, seen: None, fresh: false })
+    pub(super) unsafe fn new(g: &Gpu, monitor: isize, adapter: AdapterId, size: (u32, u32), pad: u32) -> windows::core::Result<Wide> {
+        Ok(Wide { region: Region::new(g, size.0, size.1, pad)?, monitor, adapter, filled: None, glance: Glance::new(g)?, seen: None, fresh: false })
     }
 
-    pub(super) fn is_for(&self, monitor: isize, size: (u32, u32), pad: u32) -> bool {
-        self.monitor == monitor && self.region.fits(size.0, size.1, pad)
+    pub(super) fn is_for(&self, monitor: isize, adapter: AdapterId, size: (u32, u32), pad: u32) -> bool {
+        (self.monitor, self.adapter) == (monitor, adapter) && self.region.fits(size.0, size.1, pad)
     }
 
     /// Blurs the monitor unless that was done for this drag already.
@@ -336,6 +339,22 @@ mod tests {
             let worst = own.iter().zip(&wide).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
             assert!(worst <= 2, "differs by {worst} of 255 (warp {warp})");
         }
+    }
+
+    /// A screen can be driven by another graphics card from one moment to the next, and a picture on one card cannot be drawn from by
+    /// the device of another one.
+    #[test]
+    fn a_blurred_monitor_serves_only_the_card_it_was_made_on() {
+        if !can_draw() {
+            return;
+        }
+        let (one, other) = (AdapterId { low: 1, high: 0 }, AdapterId { low: 2, high: 0 });
+        with_renderer(true, |r| unsafe {
+            let wide = Wide::new(&r.g, 10, one, (1400, 1000), 32).expect("wide");
+            assert!(wide.is_for(10, one, (1400, 1000), 32));
+            assert!(!wide.is_for(10, other, (1400, 1000), 32), "the same screen on another card");
+            assert!(!wide.is_for(20, one, (1400, 1000), 32), "another screen on the same card");
+        });
     }
 
     #[test]
