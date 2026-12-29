@@ -273,6 +273,8 @@ pub struct MiddleIsland {
     /// The task list as the last refresh saw it, with the window in front: what the island is rebuilt from at once when a drop changes
     /// the order.
     last_groups: Vec<(String, Vec<Task>)>,
+    /// Which of those apps was started by which pin, for pins that start the same program (issue 7732).
+    claims: rf_win::dock::pinargs::Claims,
     /// The Settings › Dock choices the items were last shaped with (see `model::shape`).
     last_shape: Option<(model::HiddenPlaces, bool, String, bool, bool, String)>,
     /// The keys of every running app, on whichever monitor (this island may show only its own monitor's): what the recent apps
@@ -407,6 +409,7 @@ impl MiddleIsland {
             feedback: feedback::Feedback::default(),
             feel_keys: Vec::new(),
             last_groups: Vec::new(),
+            claims: Vec::new(),
             last_shape: None,
             running_everywhere: Vec::new(),
             last_foreground: 0,
@@ -489,15 +492,16 @@ impl MiddleIsland {
             loop {
                 // which apps this monitor's dock shows (every app, unless apps are shown where their windows are: then only the windows
                 // on this monitor count, and the question is asked here, off the UI thread, of each window)
-                let (rule, this_monitor, shared, recent) = this
+                let (rule, this_monitor, shared, recent, pins) = this
                     .update(cx, |me, cx| {
                         let (rule, monitor) = host::apps_rule(me.mon, cx);
-                        (rule, monitor, host::dock_count(cx) > 1, cx.try_global::<Settings>().is_some_and(|s| s.dock_recent_apps))
+                        let pins: Vec<PinnedApp> = me.left_own.iter().chain(&me.pins).cloned().collect();
+                        (rule, monitor, host::dock_count(cx) > 1, cx.try_global::<Settings>().is_some_and(|s| s.dock_recent_apps), pins)
                     })
-                    .unwrap_or((rf_win::dock::monitors::AppsWhere::Everywhere, 0, false, false));
+                    .unwrap_or((rf_win::dock::monitors::AppsWhere::Everywhere, 0, false, false, Vec::new()));
                 // the windows of a packaged app are given their process's package id first, so they meet the app's pin; the listing is the
                 // docks' one (`task_feed.rs`), this island only applies its own monitor's rule to it
-                let (groups, everywhere) = cx
+                let (groups, everywhere, claims) = cx
                     .background_executor()
                     .spawn(async move {
                         let groups = super::task_feed::running_groups(shared);
@@ -509,12 +513,14 @@ impl MiddleIsland {
                         } else {
                             Vec::new()
                         };
-                        (rf_win::dock::monitors::filter_groups(rule, this_monitor, groups, |t: &Task| rf_win::dock::monitors::monitor_of_window(t.hwnd)), everywhere)
+                        let claims = rf_win::dock::pinargs::claims(&pins, &groups);
+                        (rf_win::dock::monitors::filter_groups(rule, this_monitor, groups, |t: &Task| rf_win::dock::monitors::monitor_of_window(t.hwnd)), everywhere, claims)
                     })
                     .await;
                 let foreground = rf_win::dock::foreground_root();
                 let again = this.update(cx, |me, cx| {
                     me.running_everywhere = everywhere;
+                    me.claims = claims;
                     me.apply(groups, foreground, cx);
                     let again = me.dirty;
                     me.dirty = false;
@@ -562,8 +568,8 @@ impl MiddleIsland {
         // is left out before the merge, so a window of its app there is a running app like any other and not the pin. `self.pins`
         // stays the whole list: a drop is told in that list's places (`reorder::pin_places`).
         let (_, elsewhere) = self.screen_pins(cx);
-        let pins = pins_here(&self.pins, &elsewhere);
-        let left_own = pins_here(&self.left_own, &elsewhere);
+        let pins = rf_win::dock::pinargs::with_ids(pins_here(&self.pins, &elsewhere), &self.claims);
+        let left_own = rf_win::dock::pinargs::with_ids(pins_here(&self.left_own, &elsewhere), &self.claims);
         let own_n = if !self.mon.is_home() && pins_main_only { 0 } else { left_own.len() };
         let (mut items, mut left) = if own_n == 0 {
             (model::merge(&pins, groups, foreground), Vec::new())
@@ -1217,7 +1223,7 @@ impl MiddleIsland {
         } else {
             &self.rest_items
         };
-        let prefix = host::leading_width_on(self.mon, cx);
+        let prefix = if thin && host::leading_is_merged(self.mon, cx) { self.compact_apps_start(sq, cx) } else { host::leading_width_on(self.mon, cx) };
         let mut targets = Vec::new();
         if away {
             // no icon to fly to is on screen: an empty rectangle makes Windows drop the flight (see `dock::attention`)
@@ -1236,6 +1242,21 @@ impl MiddleIsland {
         rf_win::shellhost::shellhook::set_min_targets(self.mon.0, targets);
     }
 
+    /// How much narrower the leading row of the one island of Start and the apps is with its icons at `icon`; 0 for separate islands.
+    fn lead_removed(&self, icon: f32, cx: &App) -> f32 {
+        if !host::leading_is_merged(self.mon, cx) {
+            return 0.0;
+        }
+        host::left_island_on(self.mon, cx).map_or(0.0, |row| row.read(cx).leading_compact_removed(icon, cx))
+    }
+
+    /// Where the apps begin in a compact row that shares its island with Start, dock units from the rest glass's left edge.
+    fn compact_apps_start(&self, sq: &rf_win::dock::thin::Squeeze, cx: &App) -> f32 {
+        let lead = self.lead_removed(sq.icon, cx);
+        let apps = sq.removed_width(&self.slots, &self.rest_items);
+        apps_start(host::leading_width_on(self.mon, cx), lead, apps, host::starts_at_the_edge(self.mon, cx))
+    }
+
     /// The centre of item `ix`, device px in screen coordinates: the rest glass's left edge plus the anchor layout's distance from it.
     /// That layout is the rest one, except while a compact thin dock stays thin under the pointer, when it is the compact row the
     /// icon is drawn in (see `anchor_span`).
@@ -1243,9 +1264,15 @@ impl MiddleIsland {
         let compact_thin = !super::thin::window_titles()
             && cx.try_global::<Settings>().is_some_and(super::thin::compact_wanted)
             && super::thin::keep_thin_on_hover(self.mon, cx);
-        let (x, w) = anchor_span(&self.rest_items, &self.slots, ix, compact_thin, super::thin::squeeze(self.mon, cx), self.width())?;
+        let sq = super::thin::squeeze(self.mon, cx);
+        let (x, w) = anchor_span(&self.rest_items, &self.slots, ix, compact_thin, sq, self.width())?;
+        let start = if compact_thin && !sq.is_full() && host::leading_is_merged(self.mon, cx) {
+            self.compact_apps_start(&sq, cx) - sq.removed_width(&self.slots, &self.rest_items) / 2.0
+        } else {
+            host::leading_width_on(self.mon, cx)
+        };
         let glass = host::visible_glass_rect_on(self.mon, Kind::Middle, cx)?;
-        Some(screen_center_x(if host::vertical(cx) { glass.top } else { glass.left }, host::leading_width_on(self.mon, cx) + x, w, host::env_on(self.mon, cx).unit()))
+        Some(screen_center_x(if host::vertical(cx) { glass.top } else { glass.left }, start + x, w, host::env_on(self.mon, cx).unit()))
     }
 
     /// The wheel was turned over item `ix`: a running app's own sound level goes a step up or down for each notch (issue 21: "control
@@ -1253,7 +1280,7 @@ impl MiddleIsland {
     /// Windows' volume mixer shows; the system's level is not touched. An app that has played nothing has no level: the icon says so and
     /// nothing is changed. The audio service is asked on a worker (`rf_win::appvolume`: a few milliseconds). With
     /// `dock_scroll_volume_overall` on, the wheel turns the system's overall volume instead, by the rule the volume symbol of the right
-    /// island follows, and the icon shows the system's new level (issue 3604).
+    /// island follows, and the icon shows the system's new level (issue 3604), unless HyperIsland shows it.
     fn item_scrolled(&mut self, ix: usize, ev: &ScrollEvent, cx: &mut Context<Self>) {
         if self.drag.is_some() {
             return;
@@ -1278,7 +1305,11 @@ impl MiddleIsland {
         let key = a.key.clone();
         let step = super::right::wheel_step(cx.try_global::<Settings>(), target == WheelTarget::Overall);
         if target == WheelTarget::Overall {
-            if let Some((volume, muted)) = super::right::turn_system_volume(notches, step) {
+            let island = cx.try_global::<Settings>().is_some_and(|s| s.dock_hyperisland);
+            // (HyperIsland's capsule already says the system's level, and the square covered the icon to say it again: issue 7632)
+            if let Some((volume, muted)) = super::right::turn_system_volume(notches, step)
+                && !island
+            {
                 self.volume_shown(key, Some(rf_win::appvolume::Level { volume, muted }), cx);
             }
             return;
@@ -1478,8 +1509,8 @@ impl MiddleIsland {
                     return;
                 }
                 let Some(DockItem::App(app)) = me.items.get(ix) else { return };
-                let foreground = rf_win::dock::foreground_root();
-                if let rf_win::dock::ClickAction::Raise(h) = model::click_action(&rf_win::switcher::mru::last_used_first(&app.windows), foreground, rf_win::window::is_minimized(foreground)) {
+                let foreground = rf_win::dock::foreground_among(&app.windows);
+                if let rf_win::dock::ClickAction::Raise(h) = model::click_action(&rf_win::switcher::mru::last_used_first(&app.windows), foreground, rf_win::window::is_minimized(foreground), false) {
                     std::thread::spawn(move || rf_win::dock::launch::activate(h));
                 }
             });
@@ -1589,8 +1620,7 @@ impl MiddleIsland {
     /// A click on an app: what it does is `model::click_action`'s, how the icon answers is `feedback::answer`'s.
     fn click_app(&mut self, ix: usize, mut app: rf_win::dock::DockApp, cx: &mut Context<Self>) {
         self.target_for_click(&mut app, cx);
-        let foreground = rf_win::dock::foreground_root();
-        let action = model::click_action(&rf_win::switcher::mru::last_used_first(&app.windows), foreground, rf_win::window::is_minimized(foreground));
+        let action = super::actions::click_action(&app, cx);
         // (an app that is not running and cannot be started: nothing to do, as before)
         if action == rf_win::dock::ClickAction::Start && app.launch.is_none() {
             return;
@@ -1604,7 +1634,7 @@ impl MiddleIsland {
                 // the start tells how it went from its own thread; a failure shakes the icon
                 let (tx, rx) = futures::channel::oneshot::channel::<Option<String>>();
                 let here = super::open_here::wish_with(self.mon, &app, || self.pin_of(&app), cx);
-                super::actions::click_app_reporting(&app, foreground, here, move |result| {
+                super::actions::click_app_reporting(&app, action, here, move |result| {
                     let _ = tx.send(result);
                 });
                 let failed = key.clone();
@@ -1624,7 +1654,7 @@ impl MiddleIsland {
                 }
             }
             feedback::Answer::StillStarting => {}
-            feedback::Answer::Raise | feedback::Answer::Minimize => super::actions::click_app(&app, foreground),
+            feedback::Answer::Raise | feedback::Answer::Minimize => super::actions::click_app(&app, action),
         }
         cx.notify();
     }
@@ -1901,6 +1931,12 @@ fn anchor_span(rest: &[(f32, f32)], slots: &[Slot], ix: usize, compact_thin: boo
     }
 }
 
+/// Where the apps begin after a leading row of `prefix` at rest, once that row gave back `lead` and the apps' `apps`: the island gets
+/// narrower around its centre, or at its far end only (`at_edge`: `host::starts_at_the_edge`).
+fn apps_start(prefix: f32, lead: f32, apps: f32, at_edge: bool) -> f32 {
+    prefix - lead + if at_edge { 0.0 } else { (lead + apps) / 2.0 }
+}
+
 /// The left and right edge on the screen (device px) of an item that stands `x` from the glass's left edge and is `w` wide at rest.
 fn min_target_span(glass_left: i32, x: f32, w: f32, unit: f32) -> (i32, i32) {
     ((glass_left as f32 + x * unit).round() as i32, (glass_left as f32 + (x + w) * unit).round() as i32)
@@ -1942,7 +1978,7 @@ fn item_icons(item: &DockItem) -> Option<Vec<IconSource>> {
     match item {
         DockItem::App(a) => Some(a.icon_chain()),
         // (the program it starts, and Windows' own while that has no icon to give; issue 6649)
-        DockItem::Place(p @ Place::TaskManager) => Some(crate::settings::task_manager_program().map(IconSource::File).into_iter().chain([p.icon_source()]).collect()),
+        DockItem::Place(p @ Place::TaskManager) => Some(super::actions::task_manager_icon().map(IconSource::File).into_iter().chain([p.icon_source()]).collect()),
         DockItem::Place(p) => Some(vec![p.icon_source()]),
         DockItem::Separator => None,
     }
@@ -2233,8 +2269,9 @@ impl Render for MiddleIsland {
         let frame = if merged { plan::align_leading(frame) } else { frame };
         let app_removed = if compact && !sq.is_full() { sq.removed_width(&self.slots, &frame.spans) } else { 0.0 };
         // Centre the compacted island symmetrically in both Separate islands and One island (RightIsland follows our trailing edge).
+        // The island that begins at the screen's edge keeps that end where it is.
         let compact_shift = if merged && compact && !sq.is_full() {
-            (lead_removed + app_removed) / 2.0
+            apps_start(0.0, 0.0, lead_removed + app_removed, host::starts_at_the_edge(mon, cx))
         } else {
             0.0
         };
@@ -3141,6 +3178,17 @@ mod tests {
     use super::take_idle_pins;
 
     #[test]
+    fn a_thin_island_at_the_screens_edge_keeps_its_left_end() {
+        // Start and search take 260 at rest; thin, they give back 32 and the apps 272
+        assert_eq!(super::apps_start(260.0, 32.0, 272.0, true), 228.0);
+        assert_eq!(super::apps_start(260.0, 32.0, 272.0, false), 380.0, "the island in the middle gets narrower on both sides");
+        // the shift of the glass itself
+        assert_eq!(super::apps_start(0.0, 0.0, 304.0, true), 0.0);
+        assert_eq!(super::apps_start(0.0, 0.0, 304.0, false), 152.0);
+        assert_eq!(super::apps_start(260.0, 0.0, 0.0, true), super::apps_start(260.0, 0.0, 0.0, false), "the full dock is the same");
+    }
+
+    #[test]
     fn the_places_are_on_the_main_docks_only_when_asked() {
         use super::{Settings, hidden_places, model::HiddenPlaces};
         let off = Settings::default();
@@ -3682,12 +3730,12 @@ mod tests {
         let groups = vec![(id.to_string(), vec![task(6, "Open", "rustyfiles.exe"), browser])];
         let items = model::merge(std::slice::from_ref(&pin), groups.clone(), 0);
         let DockItem::App(app) = &items[0] else { panic!() };
-        assert_eq!(model::click_action(&app.windows, 0, false), ClickAction::Start);
+        assert_eq!(model::click_action(&app.windows, 0, false, false), ClickAction::Start);
         let restore = |app, enabled, pin: &PinnedApp| super::explorer_restore(app, enabled, false, || Some(pin.clone()), &groups, |h| h == 7);
         let mut click = app.clone();
         click.windows.extend(restore(app, true, &pin));
-        assert_eq!(model::click_action(&click.windows, 0, false), ClickAction::Raise(7));
-        assert_eq!(model::click_action(&click.windows, 7, true), ClickAction::Raise(7));
+        assert_eq!(model::click_action(&click.windows, 0, false, false), ClickAction::Raise(7));
+        assert_eq!(model::click_action(&click.windows, 7, true, false), ClickAction::Raise(7));
         assert_eq!(model::middle_click_action(), ClickAction::Start);
         assert_eq!(restore(app, false, &pin), None);
         assert_eq!(super::explorer_restore(app, false, true, || Some(pin.clone()), &groups, |h| h == 7), Some(7));
