@@ -3144,21 +3144,29 @@ pub(crate) const SHORTCUT_END: &str = if cfg!(target_os = "linux") { "" } else {
 pub(crate) fn make_shortcuts(paths: &[std::path::PathBuf], dir: &std::path::Path) -> anyhow::Result<()> {
     let mut made = Vec::new();
     let mut failed = None;
+    let mut refused: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
     for p in paths {
         let stem = short_shortcut_name(p).or_else(|| p.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_else(|| t!("Kısayol").into());
         let mut link = dir.join(format!("{stem}{SHORTCUT_END}"));
         let mut n = 2;
-        while link.exists() {
+        while link.exists() || refused.iter().any(|(l, _)| *l == link) {
             link = dir.join(format!("{stem} ({n}){SHORTCUT_END}"));
             n += 1;
         }
         match rf_win::shortcut::create(&link, p) {
             Ok(()) => made.push(link),
+            Err(e) if rf_win::shortcut::is_access_denied(&e) => refused.push((link, p.clone())),
             Err(e) => {
                 log::warn!("shortcut {link:?}: {e:#}");
                 failed.get_or_insert(e);
             }
         }
+    }
+    // (a folder that only an administrator may write in: Windows asks, as for a copy into it, issue 7547)
+    if !refused.is_empty() {
+        let (more, e) = rf_win::shortcut::create_asking(&refused);
+        made.extend(more);
+        failed = failed.or(e);
     }
     // Ctrl+Z takes these shortcuts away. Without a record it undid the operation BEFORE them: after a copy of two
     // pictures and a mistaken "Paste shortcut", Ctrl+Z sent the two pictures to the Recycle Bin and left the shortcut

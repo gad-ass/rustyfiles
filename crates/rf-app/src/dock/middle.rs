@@ -1217,7 +1217,7 @@ impl MiddleIsland {
         } else {
             &self.rest_items
         };
-        let prefix = host::leading_width_on(self.mon, cx);
+        let prefix = if thin && host::leading_is_merged(self.mon, cx) { self.compact_apps_start(sq, cx) } else { host::leading_width_on(self.mon, cx) };
         let mut targets = Vec::new();
         if away {
             // no icon to fly to is on screen: an empty rectangle makes Windows drop the flight (see `dock::attention`)
@@ -1236,6 +1236,21 @@ impl MiddleIsland {
         rf_win::shellhost::shellhook::set_min_targets(self.mon.0, targets);
     }
 
+    /// How much narrower the leading row of the one island of Start and the apps is with its icons at `icon`; 0 for separate islands.
+    fn lead_removed(&self, icon: f32, cx: &App) -> f32 {
+        if !host::leading_is_merged(self.mon, cx) {
+            return 0.0;
+        }
+        host::left_island_on(self.mon, cx).map_or(0.0, |row| row.read(cx).leading_compact_removed(icon, cx))
+    }
+
+    /// Where the apps begin in a compact row that shares its island with Start, dock units from the rest glass's left edge.
+    fn compact_apps_start(&self, sq: &rf_win::dock::thin::Squeeze, cx: &App) -> f32 {
+        let lead = self.lead_removed(sq.icon, cx);
+        let apps = sq.removed_width(&self.slots, &self.rest_items);
+        apps_start(host::leading_width_on(self.mon, cx), lead, apps, host::starts_at_the_edge(self.mon, cx))
+    }
+
     /// The centre of item `ix`, device px in screen coordinates: the rest glass's left edge plus the anchor layout's distance from it.
     /// That layout is the rest one, except while a compact thin dock stays thin under the pointer, when it is the compact row the
     /// icon is drawn in (see `anchor_span`).
@@ -1243,9 +1258,15 @@ impl MiddleIsland {
         let compact_thin = !super::thin::window_titles()
             && cx.try_global::<Settings>().is_some_and(super::thin::compact_wanted)
             && super::thin::keep_thin_on_hover(self.mon, cx);
-        let (x, w) = anchor_span(&self.rest_items, &self.slots, ix, compact_thin, super::thin::squeeze(self.mon, cx), self.width())?;
+        let sq = super::thin::squeeze(self.mon, cx);
+        let (x, w) = anchor_span(&self.rest_items, &self.slots, ix, compact_thin, sq, self.width())?;
+        let start = if compact_thin && !sq.is_full() && host::leading_is_merged(self.mon, cx) {
+            self.compact_apps_start(&sq, cx) - sq.removed_width(&self.slots, &self.rest_items) / 2.0
+        } else {
+            host::leading_width_on(self.mon, cx)
+        };
         let glass = host::visible_glass_rect_on(self.mon, Kind::Middle, cx)?;
-        Some(screen_center_x(if host::vertical(cx) { glass.top } else { glass.left }, host::leading_width_on(self.mon, cx) + x, w, host::env_on(self.mon, cx).unit()))
+        Some(screen_center_x(if host::vertical(cx) { glass.top } else { glass.left }, start + x, w, host::env_on(self.mon, cx).unit()))
     }
 
     /// The wheel was turned over item `ix`: a running app's own sound level goes a step up or down for each notch (issue 21: "control
@@ -1901,6 +1922,12 @@ fn anchor_span(rest: &[(f32, f32)], slots: &[Slot], ix: usize, compact_thin: boo
     }
 }
 
+/// Where the apps begin after a leading row of `prefix` at rest, once that row gave back `lead` and the apps' `apps`: the island gets
+/// narrower around its centre, or at its far end only (`at_edge`: `host::starts_at_the_edge`).
+fn apps_start(prefix: f32, lead: f32, apps: f32, at_edge: bool) -> f32 {
+    prefix - lead + if at_edge { 0.0 } else { (lead + apps) / 2.0 }
+}
+
 /// The left and right edge on the screen (device px) of an item that stands `x` from the glass's left edge and is `w` wide at rest.
 fn min_target_span(glass_left: i32, x: f32, w: f32, unit: f32) -> (i32, i32) {
     ((glass_left as f32 + x * unit).round() as i32, (glass_left as f32 + (x + w) * unit).round() as i32)
@@ -2233,8 +2260,9 @@ impl Render for MiddleIsland {
         let frame = if merged { plan::align_leading(frame) } else { frame };
         let app_removed = if compact && !sq.is_full() { sq.removed_width(&self.slots, &frame.spans) } else { 0.0 };
         // Centre the compacted island symmetrically in both Separate islands and One island (RightIsland follows our trailing edge).
+        // The island that begins at the screen's edge keeps that end where it is.
         let compact_shift = if merged && compact && !sq.is_full() {
-            (lead_removed + app_removed) / 2.0
+            apps_start(0.0, 0.0, lead_removed + app_removed, host::starts_at_the_edge(mon, cx))
         } else {
             0.0
         };
@@ -3139,6 +3167,17 @@ mod tests {
     use super::split_idle_pins;
     use super::split_own_left;
     use super::take_idle_pins;
+
+    #[test]
+    fn a_thin_island_at_the_screens_edge_keeps_its_left_end() {
+        // Start and search take 260 at rest; thin, they give back 32 and the apps 272
+        assert_eq!(super::apps_start(260.0, 32.0, 272.0, true), 228.0);
+        assert_eq!(super::apps_start(260.0, 32.0, 272.0, false), 380.0, "the island in the middle gets narrower on both sides");
+        // the shift of the glass itself
+        assert_eq!(super::apps_start(0.0, 0.0, 304.0, true), 0.0);
+        assert_eq!(super::apps_start(0.0, 0.0, 304.0, false), 152.0);
+        assert_eq!(super::apps_start(260.0, 0.0, 0.0, true), super::apps_start(260.0, 0.0, 0.0, false), "the full dock is the same");
+    }
 
     #[test]
     fn the_places_are_on_the_main_docks_only_when_asked() {
