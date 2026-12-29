@@ -1111,6 +1111,10 @@ impl ImageView {
         self.pane.map_or_else(|| area_of(window), |(size, _)| size)
     }
 
+    fn nothing_yet(&self) -> bool {
+        matches!(self.state, State::Loading) && self.thumb.is_none() && self.frames.is_empty()
+    }
+
     /// Where the picture stands: the window without the player's strip and the layers' bar, which are under it and never on it.
     fn area(&self, window: &Window) -> (f32, f32) {
         let (w, h) = self.room(window);
@@ -1287,7 +1291,7 @@ impl Render for ImageView {
                     .children(self.exif.iter().map(|(k, v)| h_flex().gap_2().child(div().opacity(0.7).child(k.clone())).child(v.clone()))),
             );
         }
-        let root = root.when(matches!(self.state, State::Loading) && self.thumb.is_none() && self.frames.is_empty(), |d| {
+        let root = root.when(self.nothing_yet(), |d| {
             d.child(div().absolute().inset_0().flex().items_center().justify_center().text_color(fg).opacity(0.6).child(t!("Yükleniyor…")))
         });
         let strip = self.player.clone().filter(|_| self.pane.is_none()).map(|p| crate::sequence::bar::bar(&p, light, area.0, cx));

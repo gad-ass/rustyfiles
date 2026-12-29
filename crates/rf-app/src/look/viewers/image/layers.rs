@@ -254,6 +254,15 @@ pub(crate) fn pane_view(path: PathBuf, layers: exr::Layers, bg: Hsla, cx: &mut A
 }
 
 impl ImageView {
+    /// Whether the pane can show this instead of the thumbnail it has: there is a picture by now, or the reason why there is none. Until
+    /// it is drawn once, `room` is the size it takes the pane's box to have.
+    pub(crate) fn takes_over(&mut self, room: (f32, f32)) -> bool {
+        if let Some((size, _)) = &mut self.pane && *size == (0.0, 0.0) {
+            *size = room;
+        }
+        !self.nothing_yet()
+    }
+
     /// Learns how large the pane's box is; the picture is fitted into it by hand, as in the window.
     pub(super) fn measure_pane(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         self.pane?;
