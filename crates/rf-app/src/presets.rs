@@ -78,8 +78,10 @@ const ELSEWHERE: &[(Part, &[&str])] = &[
 ];
 
 /// Settings no preset holds, beside the bookkeeping and what an export leaves out: where windows were left on this device's
-/// monitors, and the fields an older version wrote that `Settings::migrate` reads once (a preset holds what they became).
+/// monitors, the monitors that keep their Dock shown (the same name is another screen, or none, on another device), and the fields
+/// an older version wrote that `Settings::migrate` reads once (a preset holds what they became).
 const NEVER: &[&str] = &[
+    "dock_autohide_shown_on",
     "picker_place", "picker_preview_open", "picker_search_everywhere", "picker_size", "props_size", "sidebar_folded", "quick_search_bar_moved", "window_display",
     "restore_session", "dock_hide_places", "sidebar_bin_in_list", "seasonal_snow_density",
     "look_topmost_settled", "look_volume",

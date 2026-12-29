@@ -569,6 +569,22 @@ fn nothing_private_leaves_in_a_preset() {
     fs::remove_dir_all(d).unwrap();
 }
 
+/// The name of a screen means another one, or none, on another device: a preset holds none, and the list there stays as it is.
+#[test]
+fn a_preset_names_no_screen() {
+    let (d, a) = device("screens");
+    let here = || "SCREEN-OF-HERE".to_string();
+    let s = Settings { dock_autohide: true, dock_autohide_shown_on: vec![here()], window_display: Some((here(), [1., 1.])), picker_place: Some((here(), [1., 1.])), ..Default::default() };
+    let file = save_new(&a.presets, &label("Screens"), &Part::ALL, &s, &LookSettings::default(), &a).unwrap().file;
+    let text = files::read(&file).unwrap().text().unwrap();
+    assert!(!text.contains("SCREEN-OF-HERE"), "{text}");
+    let (mut t, mut l) = (Settings { dock_autohide_shown_on: vec!["main".into()], ..Default::default() }, LookSettings::default());
+    put(&prepare(&seen(&file, &t, &l, &a), &all(false), &a).unwrap(), &mut t, &mut l).unwrap();
+    assert!(t.dock_autohide, "the rest of the Dock's part is taken");
+    assert_eq!(t.dock_autohide_shown_on, ["main"]);
+    fs::remove_dir_all(d).unwrap();
+}
+
 /// Asked here what the other systems would say.
 #[test]
 fn another_system_says_what_it_leaves() {
