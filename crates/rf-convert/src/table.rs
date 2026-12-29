@@ -361,7 +361,7 @@ fn float_cell(f: f64) -> Cell {
 
 /// `1.1 + 2.2` is stored as 3.3000000000000003, and Excel shows its first 15 digits: 3.3. The same here when that drops a tail of
 /// zeros or nines; a number that uses its digits (a third, pi) and a whole one (a long ID) keep them all.
-fn without_noise(f: f64) -> f64 {
+pub fn without_noise(f: f64) -> f64 {
     let short = format!("{f:.14e}").parse().unwrap_or(f);
     if f.fract() != 0.0 && number_text(short).len() + 2 < number_text(f).len() { short } else { f }
 }

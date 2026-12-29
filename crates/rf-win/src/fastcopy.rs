@@ -625,8 +625,8 @@ fn copies_restartably(journal: bool, size: u64, src: &Path, dst: &Path) -> bool 
 /// `restart`: carry on a restartable copy into an existing partial `dst`.
 fn copy_file(src: &Path, dst: &Path, size: u64, run: &Run, restart: bool) -> windows::core::Result<()> {
     // (let go when this returns: a move deletes the source after it). Only a file big enough to take a while is held: the second
-    // handle more than doubled the time of each small file (10,000 files of 4 KB to another NVMe: 2.46 s held, 1.03 s not;
-    // robocopy /MT:16 0.97 s), most likely because CopyFile2 then can't take its oplock on the source, and a file copied in well
+    // handle more than doubled the time of each small file (10,000 files of 4 KB to another NVMe: 2.46 s held, 1.03 s not),
+    // most likely because CopyFile2 then can't take its oplock on the source, and a file copied in well
     // under a millisecond has no time to be deleted halfway (issue 608 was about big files).
     let _held = (size >= HOLD_MIN).then(|| hold_source(src)).flatten();
     let (s, d) = (long_path(src), long_path(dst));

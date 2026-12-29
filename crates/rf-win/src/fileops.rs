@@ -125,6 +125,30 @@ pub fn shell_copy(sources: &[PathBuf], dest_dir: &Path, flags: u32) -> anyhow::R
     shell_copy_by(sources, dest_dir, move || new_op(flags))
 }
 
+/// Copies `sources` into `dest_dir` with the shell's engine and its own windows: a protected folder brings Windows' question for
+/// administrator rights. `false`: the user said no there, which needs no message of ours.
+pub fn copy_asking(sources: &[PathBuf], dest_dir: &Path) -> anyhow::Result<bool> {
+    needs_shell(Op::Copy)?;
+    let (sources, dest_dir) = (sources.to_vec(), dest_dir.to_path_buf());
+    engine(Op::Copy, move |life| {
+        let op = new_op(FOFX_SHOWELEVATIONPROMPT.0)?;
+        let dest = item(&dest_dir)?;
+        for s in &sources {
+            unsafe { op.CopyItem(&item(s)?, &dest, PCWSTR::null(), None)? };
+            life.beat();
+        }
+        match perform_tracked(&op, quiet_tracker(), life) {
+            Err(e) if said_no(&e) => Ok(false),
+            r => r,
+        }
+    })
+}
+
+/// Whether the shell's engine ended because the user answered "Cancel" or "No" (ERROR_CANCELLED, COPYENGINE_E_USER_CANCELLED).
+fn said_no(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<windows::core::Error>().is_some_and(|e| matches!(e.code().0 as u32, 0x8007_04C7 | 0x8027_0000))
+}
+
 fn shell_copy_by(sources: &[PathBuf], dest_dir: &Path, make: impl FnOnce() -> anyhow::Result<IFileOperation> + Send + 'static) -> anyhow::Result<()> {
     needs_shell(Op::Copy)?;
     let (sources, dest_dir) = (sources.to_vec(), dest_dir.to_path_buf());
@@ -768,7 +792,15 @@ pub fn new_folder(dir: &Path, name: &str) -> anyhow::Result<PathBuf> {
 }
 
 pub fn new_text_file(dir: &Path, name: &str) -> anyhow::Result<PathBuf> {
-    let p = unique_name(dir, name, ".txt");
+    make_file(dir, unique_name(dir, name, ".txt"))
+}
+
+/// An empty file called exactly `name`; an error when there is one.
+pub fn new_file(dir: &Path, name: &str) -> anyhow::Result<PathBuf> {
+    make_file(dir, dir.join(name))
+}
+
+fn make_file(dir: &Path, p: PathBuf) -> anyhow::Result<PathBuf> {
     match std::fs::OpenOptions::new().write(true).create_new(true).open(exact(&p)) {
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => new_item_by_shell(&p, false)?,
         Err(e) if crate::protected::refused(dir, &e) => return Err(crate::protected::Blocked.into()),
@@ -1247,13 +1279,22 @@ pub fn delete_tracked(paths: &[PathBuf], permanent: bool, tracker: Arc<Tracker>)
     delete_through_engine(paths, permanent, flags, tracker)
 }
 
+/// Whether `is` comes true at one of the looks, with a wait of so many milliseconds before each.
+fn soon(waits_ms: impl IntoIterator<Item = u64>, mut is: impl FnMut() -> bool) -> bool {
+    waits_ms.into_iter().any(|ms| {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+        is()
+    })
+}
+
 /// Items of a phone or a camera deleted for good. Windows' engine may end such a job with an error of its own although the device has
 /// deleted them (issue 6399: "Catastrophic failure" after a folder that was gone), so after an error the device is asked: when none of
 /// the items is listed any more, the job is done.
 pub fn delete_on_device(paths: &[PathBuf], tracker: Arc<Tracker>) -> anyhow::Result<bool> {
     let done = delete_tracked(paths, true, tracker);
     match &done {
-        Err(e) if crate::shellfolder::all_gone(paths) => {
+        // (looked at more than once: on a phone's first connection Windows went on listing a folder that was gone already, issue 6399)
+        Err(e) if soon([0, 400, 800, 1600], || crate::shellfolder::all_gone(paths)) => {
             log::warn!("delete on a device: the engine ended with {e:#}, but the items are gone");
             Ok(true)
         }
@@ -1328,6 +1369,17 @@ pub(crate) mod probe {
 mod tests {
     use super::*;
     use windows_core::HRESULT;
+
+    #[test]
+    fn a_look_that_comes_true_late_is_waited_for_and_a_false_one_ends() {
+        let mut looks = 0;
+        assert!(soon([0, 1, 1], || {
+            looks += 1;
+            looks == 2
+        }));
+        assert_eq!(looks, 2, "no further look once it is true");
+        assert!(!soon([0, 1], || false));
+    }
 
     /// Windows gives an item that takes a name just left the created date of the one that had it.
     #[test]
