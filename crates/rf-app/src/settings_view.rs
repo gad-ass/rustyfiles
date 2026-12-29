@@ -10887,8 +10887,14 @@ enum PickTarget {
 /// time it closes no window of ours may count as active: asking only the active window lost the import question without a word
 /// (issue 2635). The clicked window is tried first and the others after it.
 fn notice_on(origin: AnyWindowHandle, tone: crate::prompt::Tone, title: &str, message: String, cx: &mut App) {
+    names_on(origin, tone, title, message, Vec::new(), cx);
+}
+
+/// [`notice_on`] with the files or themes it is about in a list.
+fn names_on(origin: AnyWindowHandle, tone: crate::prompt::Tone, title: &str, message: String, names: Vec<String>, cx: &mut App) {
+    let rows: Vec<(String, String)> = names.into_iter().map(|name| (name, String::new())).collect();
     for w in [Some(origin), cx.active_window(), cx.windows().first().copied()].into_iter().flatten() {
-        if w.update(cx, |_, window, cx| crate::prompt::notice(tone, title.to_string(), message.clone(), window, cx)).is_ok() {
+        if w.update(cx, |_, window, cx| crate::prompt::notice_list(tone, title.to_string(), message.clone(), rows.clone(), window, cx)).is_ok() {
             return;
         }
     }
@@ -11000,7 +11006,7 @@ fn pick_into(window: &mut Window, cx: &mut App, title: &str, target: PickTarget)
                     let done = done.await;
                     cx.update(|cx| match done {
                         Ok(left) if left.is_empty() => {}
-                        Ok(left) => notice_on(origin, crate::prompt::Tone::Warning, t!("Ayarları dışa aktar"), format!("{}\n\n• {}", t!("Ayarlar dışa aktarıldı. Bir temanın kullanamadığı şu dosyalar dışarıda kaldı:"), short_list(&left)), cx),
+                        Ok(left) => names_on(origin, crate::prompt::Tone::Warning, t!("Ayarları dışa aktar"), t!("Ayarlar dışa aktarıldı. Bir temanın kullanamadığı şu dosyalar dışarıda kaldı:").into(), left, cx),
                         Err(e) => {
                             log::warn!("export settings: {e:#}");
                             notice_on(origin, crate::prompt::Tone::Error, t!("Ayarları dışa aktar"), format!("{}: {e}", t!("Ayarlar dışa aktarılamadı")), cx);
@@ -11117,7 +11123,7 @@ fn pick_into(window: &mut Window, cx: &mut App, title: &str, target: PickTarget)
                             settings::apply_window_theme(cx);
                         }
                         if !failed.is_empty() {
-                            notice_on(origin, crate::prompt::Tone::Warning, t!("Ayarları içe aktar"), format!("{}\n\n• {}", t!("Ayarlar alındı. Şu temalar alınamadı, ayrıntı günlükte:"), short_list(&failed)), cx);
+                            names_on(origin, crate::prompt::Tone::Warning, t!("Ayarları içe aktar"), t!("Ayarlar alındı. Şu temalar alınamadı, ayrıntı günlükte:").into(), failed, cx);
                         }
                     });
                 })

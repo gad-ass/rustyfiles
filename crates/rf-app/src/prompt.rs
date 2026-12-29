@@ -4,12 +4,14 @@
 //! `show_inner`).
 
 use std::cell::Cell;
+use std::ops::Range;
 use std::rc::Rc;
 
 use rf_ui::input::{InputEvent, InputState};
 use rf_ui::{Icon, IconName, tokens::icon};
 use gpui::*;
 use rf_ui::look::Popup;
+use rf_ui::scrollbar::{Scrollbar, ScrollbarMode};
 use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 
 use crate::theme::{self, Palette};
@@ -158,11 +160,106 @@ struct Mark {
     symbol: IconName,
     tone: Tone,
     item: Option<(IconName, SharedString, SharedString)>,
+    list: Option<Listed>,
+}
+
+/// The files of a [`notice_list`], each with its reason (empty: the message says it for all of them).
+#[derive(Clone)]
+struct Listed {
+    rows: Rc<Vec<(SharedString, SharedString)>>,
+    /// The reasons stand under the names: one of the rows is too long for a single line.
+    tall: bool,
+    scroll: UniformListScrollHandle,
+}
+
+impl Listed {
+    /// The height a list has at most: eight rows and half of the next one, or five with the reason under the name.
+    const MAX_H: f32 = 8.5 * 24.;
+    /// About how many letters of a name and its reason stand side by side.
+    const LINE: usize = 52;
+
+    fn tall(rows: &[(String, String)]) -> bool {
+        rows.iter().any(|(name, why)| !why.is_empty() && name.chars().count() + why.chars().count() > Self::LINE)
+    }
+
+    fn new(rows: Vec<(String, String)>) -> Self {
+        let tall = Self::tall(&rows);
+        Self { rows: Rc::new(rows.into_iter().map(|(name, why)| (name.into(), why.into())).collect()), tall, scroll: UniformListScrollHandle::new() }
+    }
+
+    fn row_h(&self) -> f32 {
+        if self.tall { 40. } else { 24. }
+    }
+
+    fn scrolls(&self) -> bool {
+        self.rows.len() as f32 * self.row_h() > Self::MAX_H
+    }
+
+    /// Scrolls for a key; `false` when it is not one of the list's.
+    fn key(&self, key: &str) -> bool {
+        let page = Self::MAX_H - self.row_h();
+        let by = match key {
+            _ if !self.scrolls() => return false,
+            "up" => -self.row_h(),
+            "down" => self.row_h(),
+            "pageup" => -page,
+            "pagedown" => page,
+            "home" => f32::MIN,
+            "end" => f32::MAX,
+            _ => return false,
+        };
+        let handle = self.scroll.0.borrow().base_handle.clone();
+        let (at, max) = (handle.offset(), f32::from(handle.max_offset().y));
+        handle.set_offset(point(at.x, px((f32::from(at.y) - by).clamp(-max, 0.))));
+        true
+    }
+
+    /// Only the rows in sight are made, so a list of thousands opens as fast as a short one.
+    fn draw(&self, p: &Palette) -> Div {
+        let (rows, tall, row_h, pal, scrolls) = (self.rows.clone(), self.tall, self.row_h(), *p, self.scrolls());
+        let list = uniform_list("dlg-list", rows.len(), move |range: Range<usize>, _, _| range.map(|i| list_row(i, &rows[i], tall, row_h, &pal)).collect::<Vec<_>>());
+        div()
+            .relative()
+            .h(px((self.rows.len() as f32 * row_h).min(Self::MAX_H)))
+            .child(list.size_full().track_scroll(&self.scroll))
+            .when(scrolls, |d| d.child(Scrollbar::list("dlg-list-bar", &self.scroll, ScrollbarMode::Always)))
+    }
+}
+
+fn list_row(i: usize, (name, why): &(SharedString, SharedString), tall: bool, row_h: f32, p: &Palette) -> AnyElement {
+    let ext = name.rsplit_once('.').map(|(_, e)| e.to_lowercase()).unwrap_or_default();
+    let tip = SharedString::from(if why.is_empty() { name.to_string() } else { format!("{name}\n{why}") });
+    let title = div().min_w_0().truncate().text_sm().font_weight(FontWeight::SEMIBOLD).child(name.clone());
+    let reason = (!why.is_empty()).then(|| div().min_w_0().truncate().text_xs().text_color(p.text_secondary).child(why.clone()));
+    h_flex()
+        .id(("dlg-list-row", i))
+        .w_full()
+        .h(px(row_h))
+        // (the scroll bar's place)
+        .pr_4()
+        .gap_2()
+        .items_center()
+        .child(Icon::new(crate::icons::icon_for(crate::icons::category_for_ext(&ext))).size(icon::MD).text_color(p.text_secondary))
+        .child(if tall { v_flex().flex_1().min_w_0().child(title).children(reason) } else { h_flex().flex_1().min_w_0().gap_2().items_center().child(title).children(reason) })
+        .tooltip(move |_, cx| rf_ui::tooltip::text(&tip, cx))
+        .into_any_element()
+}
+
+/// The reason all of `rows` have, taken out of them: it is said once, over the list. Not for a few files with a short reason: there it
+/// stands beside each name, and a line of its own would only make the window taller.
+fn common_reason(rows: &mut [(String, String)]) -> Option<String> {
+    let why = rows.first().map(|(_, why)| why.clone()).filter(|why| !why.is_empty())?;
+    let shorter = rows.len() >= 12 || (rows.len() >= 3 && Listed::tall(rows));
+    if !shorter || rows.iter().any(|(_, other)| *other != why) {
+        return None;
+    }
+    rows.iter_mut().for_each(|(_, why)| why.clear());
+    Some(why)
 }
 
 impl From<IconName> for Mark {
     fn from(symbol: IconName) -> Self {
-        Self { symbol, tone: Tone::Warning, item: None }
+        Self { symbol, tone: Tone::Warning, item: None, list: None }
     }
 }
 
@@ -198,7 +295,7 @@ pub fn show_about(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let mark = Mark { symbol, tone: Tone::Warning, item: Some(item) };
+    let mark = Mark { symbol, tone: Tone::Warning, item: Some(item), list: None };
     show_inner(title, Some(mark), message, None, false, false, Vec::new(), Vec::new(), buttons, None, None, None, None, window, cx)
 }
 
@@ -250,9 +347,27 @@ pub fn is_open(cx: &App) -> bool {
 
 /// A notice with one button, its [`Tone`] by the title. An empty message is left out: the title says it all.
 pub fn notice(tone: Tone, title: impl Into<SharedString>, message: String, window: &mut Window, cx: &mut App) {
-    let mark = Mark { symbol: tone.symbol(), tone, item: None };
+    notice_list(tone, title, message, Vec::new(), window, cx)
+}
+
+/// A [`notice`] about several files: each in a row with its reason, how many they are beside the title. A long list scrolls (arrows, Page
+/// Down, End), a reason they all have is said once over them when that is shorter, and the button at the left or Ctrl+C copies the whole list.
+pub fn notice_list(tone: Tone, title: impl Into<SharedString>, message: String, mut rows: Vec<(String, String)>, window: &mut Window, cx: &mut App) {
+    let copy = (!rows.is_empty()).then(|| {
+        let all: SharedString = rows.iter().map(|(name, why)| if why.is_empty() { name.clone() } else { format!("{name}: {why}") }).collect::<Vec<_>>().join("\r\n").into();
+        SideButton {
+            icon: IconName::Copy,
+            tip: crate::t!("Kopyala").into(),
+            run: Rc::new(move |cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(all.to_string()));
+                true
+            }),
+        }
+    });
+    let message = [message, common_reason(&mut rows).unwrap_or_default()].into_iter().filter(|m| !m.is_empty()).collect::<Vec<_>>().join("\n\n");
+    let mark = Mark { symbol: tone.symbol(), tone, item: None, list: (!rows.is_empty()).then(|| Listed::new(rows)) };
     let ok = vec![Button::new(crate::t!("Tamam"), Kind::Primary, |_, _, _| Ok(()))];
-    show_inner(title, Some(mark), (!message.is_empty()).then_some(message), None, false, false, Vec::new(), Vec::new(), ok, None, None, None, None, window, cx)
+    show_inner(title, Some(mark), (!message.is_empty()).then_some(message), None, false, false, Vec::new(), Vec::new(), ok, None, copy, None, None, window, cx)
 }
 
 /// A yes/no question. The receiver gets `true` for "Evet" and `false` for "Hayır"; Escape, or a dialog put away some other way,
@@ -924,7 +1039,7 @@ impl Render for DialogView {
         // window of its own: a list of thirty errors pushed the title and OK out of sight.
         let limited = !windowed || room.is_some();
         let title_only = self.message.is_none() && self.input.is_none() && self.textarea.is_none() && self.body.is_none()
-            && self.error.is_none() && choice_rows.is_empty() && self.checks.is_empty();
+            && self.error.is_none() && choice_rows.is_empty() && self.checks.is_empty() && self.mark.as_ref().is_none_or(|m| m.list.is_none());
         div()
             .id("dialog-layer")
             .absolute()
@@ -948,6 +1063,19 @@ impl Render for DialogView {
                 let in_box = this.input.as_ref().is_some_and(|i| i.read(cx).focus_handle(cx).is_focused(window))
                     || this.textarea.as_ref().is_some_and(|t| t.read(cx).focus_handle(cx).is_focused(window))
                     || this.body.as_ref().is_some_and(|b| (b.has_keys)(window, cx));
+                if let Some(list) = this.mark.as_ref().and_then(|m| m.list.as_ref()) {
+                    let keys = &ev.keystroke.modifiers;
+                    if keys.secondary(cx) && !keys.shift && !keys.alt && ev.keystroke.key == "c" {
+                        if let Some(copy) = this.side.as_ref().map(|s| s.run.clone()) {
+                            copy(cx);
+                        }
+                        return cx.stop_propagation();
+                    }
+                    if !keys.modified() && list.key(&ev.keystroke.key) {
+                        cx.notify();
+                        return cx.stop_propagation();
+                    }
+                }
                 match crate::rtl::key_along_reading(&ev.keystroke.key, window.is_layout_rtl()) {
                     "escape" => {
                         this.put_away(window, cx);
@@ -1002,7 +1130,11 @@ impl Render for DialogView {
                     }))
                     .when(self.rich.is_none(), |d| d.child(
                         div().flex_shrink_0().px_6().pt_6().map(|d| if title_only { d.pb_6() } else { d.pb_3() })
-                            .child(title_line(self.mark.as_ref().map(|m| (m.symbol, m.tone)), &self.title, &p)),
+                            .child(title_line(self.mark.as_ref().map(|m| (m.symbol, m.tone)), &self.title, &p).children(
+                                self.mark.as_ref().and_then(|m| m.list.as_ref()).map(|l| l.rows.len()).filter(|n| *n > 1).map(|n| {
+                                    div().flex_shrink_0().text_xs().text_color(p.text_secondary).child(crate::i18n::items(n))
+                                }),
+                            )),
                     ))
                     .when(self.rich.is_none() && !title_only, |d| d.child(
                         v_flex()
@@ -1024,6 +1156,7 @@ impl Render for DialogView {
                                 Some(_) => paragraphs(&m, &p),
                                 None => div().text_sm().text_color(p.text_secondary).child(m),
                             }))
+                            .children(self.mark.as_ref().and_then(|m| m.list.as_ref()).map(|l| l.draw(&p)))
                             .children(self.input.as_ref().map(|i| text_box(i, self.masked, None, if self.error.is_some() { p.danger } else { p.accent }, &p)))
                             .children(self.textarea.as_ref().map(|t| {
                                 let border = if self.error.is_some() { p.danger } else { p.accent };
@@ -1108,7 +1241,7 @@ pub(crate) fn text_box(i: &Entity<InputState>, masked: bool, suffix: Option<AnyE
 }
 
 /// The title's line, with its symbol when it has one. The symbol is lower than the text, so the line is no taller for it.
-fn title_line(symbol: Option<(IconName, Tone)>, title: &SharedString, p: &Palette) -> impl IntoElement {
+fn title_line(symbol: Option<(IconName, Tone)>, title: &SharedString, p: &Palette) -> Div {
     h_flex()
         .gap_2()
         .items_center()
@@ -1178,6 +1311,39 @@ fn next_button(from: Option<usize>, step: isize, n: usize) -> usize {
 /// Which button Enter presses: the first `Primary`, else the first `Danger`, else none.
 fn main_button(kinds: &[Kind]) -> Option<usize> {
     kinds.iter().position(|k| *k == Kind::Primary).or_else(|| kinds.iter().position(|k| *k == Kind::Danger))
+}
+
+#[cfg(test)]
+mod list_tests {
+    use super::{Listed, common_reason};
+
+    fn rows(list: &[(&str, &str)]) -> Vec<(String, String)> {
+        list.iter().map(|(name, why)| (name.to_string(), why.to_string())).collect()
+    }
+
+    #[test]
+    fn a_reason_all_files_have_is_said_once() {
+        let long = "The process cannot access the file because it is being used by another process.";
+        for (n, why, once) in [(14, "Access is denied.", true), (3, "Access is denied.", false), (3, long, true), (1, long, false)] {
+            let mut same = rows(&vec![("a.jpg", why); n]);
+            assert_eq!(common_reason(&mut same).as_deref(), once.then_some(why), "{n} files");
+            assert!(same.iter().all(|(_, left)| left.is_empty() == once));
+        }
+        let other = rows(&[("a.jpg", long), ("b.jpg", "In use."), ("c.jpg", long)]);
+        let mut left = other.clone();
+        assert_eq!(common_reason(&mut left), None);
+        assert_eq!(left, other, "different reasons stay with their files");
+        assert_eq!(common_reason(&mut rows(&[("a.jpg", "")])), None);
+        assert_eq!(common_reason(&mut []), None);
+    }
+
+    #[test]
+    fn a_short_list_does_not_scroll_and_a_long_reason_goes_under_the_name() {
+        let list = |n: usize, why: &str| Listed::new(vec![("Harbour 01.jpg".to_string(), why.to_string()); n]);
+        assert!(!list(8, "In use.").scrolls() && list(9, "In use.").scrolls());
+        assert!(!list(3, "In use.").tall && list(3, &"long ".repeat(12)).tall);
+        assert!(!list(3, "In use.").key("down"), "the arrows go to the buttons");
+    }
 }
 
 #[cfg(test)]

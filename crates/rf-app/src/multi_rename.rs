@@ -220,7 +220,7 @@ impl FolderView {
         let Some(dir) = self.parent_of(m.lead).map(|d| d.to_path_buf()) else { return };
         let fix = cx.global::<crate::settings::Settings>().fix_name_characters;
         let mut pairs: Vec<(String, String)> = Vec::new();
-        let mut problems: Vec<String> = Vec::new();
+        let mut problems: Vec<(String, String)> = Vec::new();
         for it in &m.items {
             let e = self.entry(it.ei);
             let old = self.name_on_disk(it.ei);
@@ -234,7 +234,7 @@ impl FolderView {
                 _ => text,
             };
             if let Err(err) = rename::validate(&new) {
-                problems.push(format!("{old} → {new}: {}", crate::i18n::td(&err.to_string())));
+                problems.push((format!("{old} → {new}"), crate::i18n::td(&err.to_string())));
             }
             pairs.push((old, new));
         }
@@ -257,7 +257,7 @@ impl FolderView {
             for ((old, new), n) in pairs.iter_mut().zip(numbered) {
                 *new = n;
                 if let Err(err) = rename::validate(new) {
-                    problems.push(format!("{old} → {new}: {}", crate::i18n::td(&err.to_string())));
+                    problems.push((format!("{old} → {new}"), crate::i18n::td(&err.to_string())));
                 }
             }
         }
@@ -267,22 +267,15 @@ impl FolderView {
                 continue;
             }
             if !seen.insert(lower(new)) {
-                problems.push(format!("{old} → {new}: {}", crate::i18n::td(&RenameError::Duplicate.to_string())));
+                problems.push((format!("{old} → {new}"), crate::i18n::td(&RenameError::Duplicate.to_string())));
             } else if taken(new) {
-                problems.push(format!("{old} → {new}: {}", crate::i18n::td(&RenameError::Exists.to_string())));
+                problems.push((format!("{old} → {new}"), crate::i18n::td(&RenameError::Exists.to_string())));
             }
         }
         pairs.retain(|(o, n)| o != n);
         if !problems.is_empty() {
             problems.dedup();
-            let more = problems.len().saturating_sub(8);
-            let mut msg = problems.into_iter().take(8).collect::<Vec<_>>().join("\n");
-            if more > 0 {
-                msg.push_str(&format!("\n… +{more}"));
-            }
-            msg.push_str("\n\n");
-            msg.push_str(t!("Hiçbir öğe yeniden adlandırılmadı."));
-            crate::prompt::notice(crate::prompt::Tone::Warning, t!("Yeniden adlandır").to_string(), msg, window, cx);
+            crate::prompt::notice_list(crate::prompt::Tone::Warning, t!("Yeniden adlandır"), t!("Hiçbir öğe yeniden adlandırılmadı.").to_string(), problems, window, cx);
             cx.notify();
             return;
         }
@@ -301,7 +294,7 @@ impl FolderView {
             });
             if !errors.is_empty() {
                 let _ = cx.update(|window, cx| {
-                    crate::prompt::notice(crate::prompt::Tone::Error, t!("Yeniden adlandır").to_string(), errors.join("\n"), window, cx);
+                    crate::prompt::notice_list(crate::prompt::Tone::Error, t!("Yeniden adlandır"), String::new(), errors, window, cx);
                 });
             }
         })

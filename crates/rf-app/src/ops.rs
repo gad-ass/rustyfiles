@@ -811,7 +811,7 @@ impl FolderView {
                             cx.background_executor().timer(std::time::Duration::from_millis(100)).await;
                         }
                         Err(e) => {
-                            errors.push(format!("{}: {e:#}", p.file_name().unwrap_or_default().to_string_lossy()));
+                            errors.push((p.file_name().unwrap_or_default().to_string_lossy().into_owned(), format!("{e:#}")));
                             break;
                         }
                     }
@@ -827,8 +827,8 @@ impl FolderView {
                     v.soft_reload(cx);
                 }
                 if !errors.is_empty() {
-                    log::warn!("rotate: {}", errors.join("; "));
-                    crate::prompt::notice(crate::prompt::Tone::Error, t!("Döndürülemedi"), errors.join("\n"), window, cx);
+                    log::warn!("rotate: {}", errors.iter().map(|(name, why)| format!("{name}: {why}")).collect::<Vec<_>>().join("; "));
+                    crate::prompt::notice_list(crate::prompt::Tone::Error, t!("Döndürülemedi"), String::new(), errors, window, cx);
                 }
             });
         })
