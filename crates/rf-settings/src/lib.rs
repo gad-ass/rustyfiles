@@ -2541,6 +2541,8 @@ pub struct Settings {
     /// With auto-hide on: the dock's band stays reserved while it is hidden (off), so reaching for the buttons along the bottom of a
     /// maximised window does not bring the dock up. Only with `dock_reserve`.
     pub dock_autohide_keep_room: bool,
+    /// Screens whose Dock stays shown while `dock_autohide` is on: device names, "main" for the primary one.
+    pub dock_autohide_shown_on: Vec<String>,
     /// With auto-hide on: the dock hides only while a window lies where it stands, and comes back up when that window is minimised,
     /// closed or moved away (off: it hides whenever the pointer leaves it). A user on Discord, 2026-11-20.
     pub dock_autohide_windows: bool,
@@ -3555,6 +3557,7 @@ impl Default for Settings {
             dock_other_size: 100,
             dock_autohide: false,
             dock_autohide_keep_room: false,
+            dock_autohide_shown_on: Vec::new(),
             dock_autohide_windows: false,
             dock_autohide_search: false,
             dock_autohide_delay: 9,
