@@ -1186,7 +1186,7 @@ fn theme_card(p: &Palette, sum: &Summary) -> Option<AnyElement> {
     });
     let dim = !sum.taken.contains(&Part::Look);
     let line = match sum.theme_text.filter(|_| !sum.keep_theme) {
-        Some((from, to)) => format!("{line} {}", t!("Metin boyutunu da belirler: {from} → {to}.").replace("{from}", &format!("{from}%")).replace("{to}", &format!("{to}%"))),
+        Some((from, to)) => format!("{line} {}", t!("Metin boyutunu da belirler: {from} → {to}.").replace("{from}", &crate::i18n::pct(f32::from(from))).replace("{to}", &crate::i18n::pct(f32::from(to)))),
         None => line.into(),
     };
     Some(shell(p).when(dim, |d| d.opacity(0.5)).child(row(picture(p, &r.preset.colors, 54.), title, None, line, p, Vec::new())).children(choice).into_any_element())
