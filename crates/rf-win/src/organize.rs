@@ -334,6 +334,8 @@ pub(crate) fn copy_then_remove(from: &Path, to: &Path) -> std::io::Result<()> {
         remove_own_file(&tmp);
         return Err(e);
     }
+    // (a date that cannot be set holds nothing up)
+    let _ = crate::fastcopy::keep_created_date(from, to);
     if let Err(e) = remove_source(from) {
         remove_own_file(to);
         return Err(e);
@@ -1371,11 +1373,13 @@ mod tests {
     fn a_move_to_another_drive_never_leaves_a_half_or_a_second_copy() {
         // (the copy path is the same whatever the drives: it is called directly here, on one drive)
         let d = Dir::new("xcopy");
-        let a = d.write("a.txt", "icerik");
+        let a = d.old("a.txt", "icerik");
+        let created = std::fs::metadata(&a).unwrap().created().unwrap();
         let target = d.p(r"hedef\a.txt");
         std::fs::create_dir_all(d.p("hedef")).unwrap();
         copy_then_remove(&a, &target).unwrap();
         assert!(!a.exists());
+        assert_eq!(std::fs::metadata(&target).unwrap().created().unwrap(), created, "the created date is the original's");
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "icerik");
         assert_eq!(names(&d.p("hedef")), ["a.txt"], "no temporary file is left");
         // a name that is taken: nothing is overwritten, nothing is left over
