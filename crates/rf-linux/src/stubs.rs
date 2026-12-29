@@ -38,6 +38,7 @@ pub mod bench {
         ExplorerPlusPlus,
         DoubleCommander,
         Sigma,
+        WinRust,
     }
     impl AppKind {
         pub fn name(self) -> &'static str {
@@ -50,6 +51,7 @@ pub mod bench {
                 AppKind::ExplorerPlusPlus => "Explorer++",
                 AppKind::DoubleCommander => "Double Commander",
                 AppKind::Sigma => "Sigma",
+                AppKind::WinRust => "WinRust",
             }
         }
         pub fn titles_its_folder(self) -> bool { true }
@@ -376,6 +378,7 @@ pub mod default_fm {
     pub fn forwarded_recently(_arg: &str) -> bool { false }
     pub fn note_forward(_arg: &str) {}
     pub fn other_folder_handler(_classes: &str) -> Option<OtherHandler> { None }
+    pub fn other_copy(_exe: &str, _classes: &str) -> Option<OtherHandler> { None }
     pub fn take_over_folders(exe: &str, classes: &str) -> anyhow::Result<()> { enable(exe, classes) }
     pub fn is_shell_place(_arg: &str) -> bool { false }
     pub fn open_place_in_explorer(_arg: &str) -> bool { false }
@@ -522,6 +525,8 @@ pub mod dock {
             }
         }
         pub fn set_radius(_r: f32) {}
+        pub fn set_panel_radius(_r: f32) {}
+        pub fn set_field_radius(_r: u8) {}
         pub fn set_edge_gap(_g: f32) {}
         pub fn set_icon_gap(_g: f32) {}
         pub fn margin_bottom() -> f32 { 4.0 }
@@ -731,6 +736,7 @@ pub mod glass {
     pub fn attach(_hwnd: isize, _dark: bool) -> bool { false }
     pub fn detach(_hwnd: isize) {}
     pub fn set_opening(_hwnd: isize, _on: bool) {}
+    pub fn warm() {}
     pub fn set_dark(_hwnd: isize, _dark: bool) {}
     pub fn set_look(_look: LookParams) {}
     pub fn set_freezable(_hwnd: isize, _on: bool) {}
@@ -741,6 +747,7 @@ pub mod glass {
 }
 
 pub mod hotkey {
+    pub const DOUBLE_CTRL: &str = "ctrl ctrl";
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum HotkeyError {
         Invalid,
@@ -1364,6 +1371,7 @@ pub mod shortcut {
     pub fn save(_path: &Path, _d: &Details) -> anyhow::Result<()> { Ok(()) }
     pub fn hotkey_text(_hotkey: u16) -> String { String::new() }
     pub fn is_access_denied(_err: &anyhow::Error) -> bool { false }
+    pub fn create_asking(_refused: &[(PathBuf, PathBuf)]) -> (Vec<PathBuf>, Option<anyhow::Error>) { (Vec::new(), None) }
 }
 
 pub mod signature {

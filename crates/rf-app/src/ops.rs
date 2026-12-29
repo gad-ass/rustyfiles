@@ -1521,6 +1521,27 @@ impl FolderView {
         .detach();
     }
 
+    /// "mkdir name" and "touch name" typed in the search: `name` in this folder, with the folders on the way to it (`2026\May`). The
+    /// first part of it is selected, also when it was there already.
+    pub(crate) fn make_named(&mut self, name: String, folder: bool, cx: &mut Context<Self>) {
+        let Some(dir) = self.current_dir() else { return };
+        let first = Path::new(&name).components().next().map(|c| c.as_os_str().to_string_lossy().into_owned());
+        let task = cx.background_spawn(async move { make_path(&dir, Path::new(&name), folder) });
+        cx.spawn(async move |this, cx| {
+            let (made, done) = task.await;
+            if let Some(path) = made {
+                crate::undo::push(crate::undo::UndoOp::Created { path });
+            }
+            match done {
+                Ok(()) => {
+                    let _ = this.update(cx, |v, cx| v.expect_new_item(first, false, cx));
+                }
+                Err(e) => tell_new_item_failed(e, cx),
+            }
+        })
+        .detach();
+    }
+
     /// "Create folder with selection": a new folder here, the selected items moved into it,
     /// then rename the folder inline.
     pub fn folder_with_selection(&mut self, items: Vec<PathBuf>, cx: &mut Context<Self>) {
@@ -1543,6 +1564,76 @@ impl FolderView {
             }
         })
         .detach();
+    }
+}
+
+/// [`FolderView::make_named`] in a folder no rustyfiles window shows (the desktop, an Explorer window's): whoever shows it lists the new
+/// item by itself.
+pub(crate) fn make_outside(dir: PathBuf, name: String, folder: bool, cx: &mut App) {
+    let task = cx.background_spawn(async move { make_path(&dir, Path::new(&name), folder) });
+    cx.spawn(async move |_| {
+        let (made, done) = task.await;
+        if let Some(path) = made {
+            crate::undo::push(crate::undo::UndoOp::Created { path });
+        }
+        if let Err(e) = done {
+            log::warn!("new item: {e:#}");
+            // (there may be no window of ours to say it in; the box waits for its OK)
+            let text = format!("{}: {}", t!("Yeni öğe oluşturulamadı"), crate::shellless::op_failure_text(&e));
+            std::thread::spawn(move || rf_win::single_instance::notice(t!("Yeni"), &text));
+        }
+    })
+    .detach();
+}
+
+/// Makes what is missing of `name` in `dir`, its last part a folder or an empty file. The topmost item that was made (undoing it takes the
+/// rest along), None when all of it was there; also when a later part could not be made.
+fn make_path(dir: &Path, name: &Path, folder: bool) -> (Option<PathBuf>, anyhow::Result<()>) {
+    let (mut at, mut made) = (dir.to_path_buf(), None);
+    let mut parts = name.components().peekable();
+    while let Some(part) = parts.next() {
+        let next = at.join(part);
+        if !exact(&next).exists() {
+            let part = part.as_os_str().to_string_lossy();
+            match if folder || parts.peek().is_some() { fileops::new_folder(&at, &part) } else { fileops::new_file(&at, &part) } {
+                Ok(new) => made = made.or(Some(new)),
+                Err(e) => return (made, Err(e)),
+            }
+        }
+        at = next;
+    }
+    (made, Ok(()))
+}
+
+#[cfg(test)]
+mod make_path_tests {
+    // (by name: `gpui::*` brings its own `test`)
+    use super::{Path, make_path};
+
+    #[test]
+    fn a_typed_path_is_made_with_its_folders_and_what_is_there_stays() {
+        let dir = std::env::temp_dir().join(format!("rf-make-path-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = Path::new("a").join("b").join("notes.md");
+        let made = |name: &Path, folder| {
+            let (made, done) = make_path(&dir, name, folder);
+            done.unwrap();
+            made
+        };
+        assert_eq!(made(&file, false), Some(dir.join("a")));
+        std::fs::write(dir.join(&file), "mine").unwrap();
+        assert_eq!(made(&file, false), None);
+        assert_eq!(std::fs::read_to_string(dir.join(&file)).unwrap(), "mine");
+        assert_eq!(made(&Path::new("a").join("c"), true), Some(dir.join("a").join("c")));
+        assert!(dir.join("a").join("c").is_dir());
+        assert!(make_path(&dir, &file.join("under a file"), true).1.is_err());
+        // what was made before the part that could not be is told, for the undo
+        #[cfg(windows)]
+        {
+            let (made, done) = make_path(&dir, &Path::new("new").join("a?b"), true);
+            assert_eq!((made, done.is_err()), (Some(dir.join("new")), true));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
 
@@ -3144,21 +3235,29 @@ pub(crate) const SHORTCUT_END: &str = if cfg!(target_os = "linux") { "" } else {
 pub(crate) fn make_shortcuts(paths: &[std::path::PathBuf], dir: &std::path::Path) -> anyhow::Result<()> {
     let mut made = Vec::new();
     let mut failed = None;
+    let mut refused: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
     for p in paths {
         let stem = short_shortcut_name(p).or_else(|| p.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_else(|| t!("Kısayol").into());
         let mut link = dir.join(format!("{stem}{SHORTCUT_END}"));
         let mut n = 2;
-        while link.exists() {
+        while link.exists() || refused.iter().any(|(l, _)| *l == link) {
             link = dir.join(format!("{stem} ({n}){SHORTCUT_END}"));
             n += 1;
         }
         match rf_win::shortcut::create(&link, p) {
             Ok(()) => made.push(link),
+            Err(e) if rf_win::shortcut::is_access_denied(&e) => refused.push((link, p.clone())),
             Err(e) => {
                 log::warn!("shortcut {link:?}: {e:#}");
                 failed.get_or_insert(e);
             }
         }
+    }
+    // (a folder that only an administrator may write in: Windows asks, as for a copy into it, issue 7547)
+    if !refused.is_empty() {
+        let (more, e) = rf_win::shortcut::create_asking(&refused);
+        made.extend(more);
+        failed = failed.or(e);
     }
     // Ctrl+Z takes these shortcuts away. Without a record it undid the operation BEFORE them: after a copy of two
     // pictures and a mistaken "Paste shortcut", Ctrl+Z sent the two pictures to the Recycle Bin and left the shortcut
