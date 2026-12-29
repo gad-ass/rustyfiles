@@ -725,6 +725,10 @@ fn parse_html(html: &str) -> Vec<Node> {
         }
         let self_closing = tag.ends_with('/') && !bare_value;
         let attrs = parse_attrs(&body[name_end..]);
+        // (a page may leave "</head>" out: the first tag that has no place in a head ends it)
+        if stack.last().is_some_and(|e| e.name == "head") && !crate::text::HEAD.contains(&name.as_str()) {
+            close_top(&mut stack, &mut root);
+        }
         // implied ends
         match name.as_str() {
             "li" => {
@@ -2242,6 +2246,21 @@ mod tests {
         assert!(matches!(&d.blocks[4], Block::Code(c) if c == "x  y\n z"));
         assert!(matches!(&d.blocks[5], Block::Table { rows, header: true } if rows.len() == 2));
         assert_eq!(d.blocks.len(), 6, "no script text");
+    }
+
+    #[test]
+    fn a_page_without_the_end_of_its_head_keeps_its_words() {
+        let words = |page: &str| {
+            let d = html(page, None);
+            let text: Vec<String> = d.blocks.iter().map(|b| if let Block::Heading(_, s) | Block::Para(s) = b { spans_text(s) } else { panic!("{b:?}") }).collect();
+            (d.title, text.join("|"))
+        };
+        let all = ("T".to_string(), "Hi|there".to_string());
+        assert_eq!(words("<html><head><meta charset=utf-8><title>T</title><body><h1>Hi</h1><p>there</p></body></html>"), all);
+        assert_eq!(words("<head>\n<title>T</title><style>p{}</style><script>1<2</script><link href=a.css>\n<h1>Hi</h1><p>there"), all);
+        // what does stand in a head does not end it, and neither does what is inside it
+        assert_eq!(words("<head><noscript><p>no</p><p>no</p></noscript><noframes>no</noframes><base href=/><title>T</title></head><h1>Hi</h1><p>there"), all);
+        assert_eq!(words("<head>\n<title>T</title>\n<meta name=a>\n</head><b>Hi</b>|there"), all);
     }
 
     #[test]
