@@ -120,9 +120,9 @@ fn mixer_icon_source(app: &MixerApp) -> Option<IconSource> {
     }
 }
 
-/// Cache key for a volume-mixer application icon at a given physical pixel size.
-fn mixer_icon_key(src: &IconSource, px_size: u32) -> String {
-    format!("{src:?}@{px_size}")
+/// Cache key for a volume-mixer application icon at a given physical pixel size, in the dark theme or the light one.
+fn mixer_icon_key(src: &IconSource, px_size: u32, dark: bool) -> String {
+    format!("{src:?}@{px_size}@{dark}")
 }
 #[cfg(test)]
 const MIXER_SLIDER_W: f32 = cc_model::SLIDER_W;
@@ -714,14 +714,14 @@ impl CcView {
 
     /// Evicts stale-scale and inactive mixer icons above the cache cap and retires them from GPUI's sprite atlas.
     fn prune_mixer_icons(&self, cx: &mut Context<Self>) {
-        let scale = cx.try_global::<Env>().map_or(1.0, |e| e.scale);
+        let (scale, dark) = cx.try_global::<Env>().map_or((1.0, true), |e| (e.scale, e.dark));
         let px_size = (MIXER_ICON * scale.max(1.0)).ceil() as u32;
         let keep: std::collections::HashSet<String> = self
             .mixer
             .iter()
             .flat_map(|dev| &dev.apps)
             .filter_map(mixer_icon_source)
-            .map(|src| mixer_icon_key(&src, px_size))
+            .map(|src| mixer_icon_key(&src, px_size, dark))
             .collect();
         let evicted = self.icons.borrow_mut().prune_returning(MIXER_ICON_LIMIT, |k| keep.contains(k));
         super::tray_strip::retire(evicted, cx);
@@ -2106,9 +2106,9 @@ impl CcView {
         let Some(src) = mixer_icon_source(app) else {
             return Icon::new(L::Volume2).size(px(MIXER_ICON * 0.85)).text_color(look.pal.text().hsla()).into_any_element();
         };
-        let scale = cx.try_global::<Env>().map_or(1.0, |e| e.scale);
+        let (scale, dark) = cx.try_global::<Env>().map_or((1.0, true), |e| (e.scale, e.dark));
         let px_size = (MIXER_ICON * scale.max(1.0)).ceil() as u32;
-        let key = mixer_icon_key(&src, px_size);
+        let key = mixer_icon_key(&src, px_size, dark);
         if let Some(img) = self.icons.borrow().get(&key) {
             return gpui::img(img).size(px(MIXER_ICON)).into_any_element();
         }

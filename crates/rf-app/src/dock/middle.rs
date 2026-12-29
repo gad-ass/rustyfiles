@@ -205,9 +205,11 @@ pub struct MiddleIsland {
     levels: LevelStore,
     /// The dock unit (the display scale times the dock's size) the cached icons were asked for.
     icon_scale: f32,
+    /// Whether Windows was in its dark theme when the cached icons were asked for.
+    icon_dark: bool,
     /// The magnification's peak factor the sizes of the cached icons were worked out for; a stronger setting asks again.
     levels_peak: f32,
-    /// Counts the times the icons were asked for again (a new unit or peak): a load that ends under an older number is dropped.
+    /// Counts the times the icons were asked for again (a new unit, peak or theme): a load that ends under an older number is dropped.
     icon_gen: u32,
     /// Where the pointer last was over the dock (logical px from the REST island's left edge); `None` before it first came. It stays
     /// where it was when the pointer leaves, so the bell shrinks away in place.
@@ -273,6 +275,8 @@ pub struct MiddleIsland {
     /// The task list as the last refresh saw it, with the window in front: what the island is rebuilt from at once when a drop changes
     /// the order.
     last_groups: Vec<(String, Vec<Task>)>,
+    /// Which of those apps was started by which pin, for pins that start the same program (issue 7732).
+    claims: rf_win::dock::pinargs::Claims,
     /// The Settings › Dock choices the items were last shaped with (see `model::shape`).
     last_shape: Option<(model::HiddenPlaces, bool, String, bool, bool, String)>,
     /// The keys of every running app, on whichever monitor (this island may show only its own monitor's): what the recent apps
@@ -376,6 +380,7 @@ impl MiddleIsland {
             levels: LevelStore::default(),
             // (the dock is not in the host's list yet while its islands are made: a secondary dock's unit is asked for at its first load)
             icon_scale: if mon.is_home() { host::env_on(mon, cx).unit() } else { 0.0 },
+            icon_dark: host::env_on(mon, cx).dark,
             levels_peak: 0.0,
             icon_gen: 0,
             pointer_x: None,
@@ -407,6 +412,7 @@ impl MiddleIsland {
             feedback: feedback::Feedback::default(),
             feel_keys: Vec::new(),
             last_groups: Vec::new(),
+            claims: Vec::new(),
             last_shape: None,
             running_everywhere: Vec::new(),
             last_foreground: 0,
@@ -489,15 +495,16 @@ impl MiddleIsland {
             loop {
                 // which apps this monitor's dock shows (every app, unless apps are shown where their windows are: then only the windows
                 // on this monitor count, and the question is asked here, off the UI thread, of each window)
-                let (rule, this_monitor, shared, recent) = this
+                let (rule, this_monitor, shared, recent, pins) = this
                     .update(cx, |me, cx| {
                         let (rule, monitor) = host::apps_rule(me.mon, cx);
-                        (rule, monitor, host::dock_count(cx) > 1, cx.try_global::<Settings>().is_some_and(|s| s.dock_recent_apps))
+                        let pins: Vec<PinnedApp> = me.left_own.iter().chain(&me.pins).cloned().collect();
+                        (rule, monitor, host::dock_count(cx) > 1, cx.try_global::<Settings>().is_some_and(|s| s.dock_recent_apps), pins)
                     })
-                    .unwrap_or((rf_win::dock::monitors::AppsWhere::Everywhere, 0, false, false));
+                    .unwrap_or((rf_win::dock::monitors::AppsWhere::Everywhere, 0, false, false, Vec::new()));
                 // the windows of a packaged app are given their process's package id first, so they meet the app's pin; the listing is the
                 // docks' one (`task_feed.rs`), this island only applies its own monitor's rule to it
-                let (groups, everywhere) = cx
+                let (groups, everywhere, claims) = cx
                     .background_executor()
                     .spawn(async move {
                         let groups = super::task_feed::running_groups(shared);
@@ -509,12 +516,14 @@ impl MiddleIsland {
                         } else {
                             Vec::new()
                         };
-                        (rf_win::dock::monitors::filter_groups(rule, this_monitor, groups, |t: &Task| rf_win::dock::monitors::monitor_of_window(t.hwnd)), everywhere)
+                        let claims = rf_win::dock::pinargs::claims(&pins, &groups);
+                        (rf_win::dock::monitors::filter_groups(rule, this_monitor, groups, |t: &Task| rf_win::dock::monitors::monitor_of_window(t.hwnd)), everywhere, claims)
                     })
                     .await;
                 let foreground = rf_win::dock::foreground_root();
                 let again = this.update(cx, |me, cx| {
                     me.running_everywhere = everywhere;
+                    me.claims = claims;
                     me.apply(groups, foreground, cx);
                     let again = me.dirty;
                     me.dirty = false;
@@ -562,8 +571,8 @@ impl MiddleIsland {
         // is left out before the merge, so a window of its app there is a running app like any other and not the pin. `self.pins`
         // stays the whole list: a drop is told in that list's places (`reorder::pin_places`).
         let (_, elsewhere) = self.screen_pins(cx);
-        let pins = pins_here(&self.pins, &elsewhere);
-        let left_own = pins_here(&self.left_own, &elsewhere);
+        let pins = rf_win::dock::pinargs::with_ids(pins_here(&self.pins, &elsewhere), &self.claims);
+        let left_own = rf_win::dock::pinargs::with_ids(pins_here(&self.left_own, &elsewhere), &self.claims);
         let own_n = if !self.mon.is_home() && pins_main_only { 0 } else { left_own.len() };
         let (mut items, mut left) = if own_n == 0 {
             (model::merge(&pins, groups, foreground), Vec::new())
@@ -690,6 +699,12 @@ impl MiddleIsland {
         cx.notify();
     }
 
+    /// Windows went from its dark theme to the light one or back: Store apps can have another icon there.
+    pub fn theme_changed(&mut self, cx: &mut Context<Self>) {
+        self.load_icons(cx);
+        cx.notify();
+    }
+
     /// The dock came back up or went away (auto-hide or a full-screen program): the minimize targets follow at once, without waiting
     /// for a frame the hidden island may never draw (issue 2759).
     pub fn visibility_changed(&mut self, cx: &mut Context<Self>) {
@@ -714,10 +729,11 @@ impl MiddleIsland {
         let scale = env.unit();
         // the sizes the icons are kept at: the rest size, the peak of the magnification in force, the steps between
         let peak = cx.global::<Settings>().dock_hover().strength().peak();
-        if self.scale_changed(cx) || peak > self.levels_peak + 0.001 {
-            // the bitmaps were made for another unit (the monitor's scale or the dock's size changed) or for a weaker magnification:
-            // ask again for all of them, and keep drawing the old ones until the new arrive
+        if self.scale_changed(cx) || peak > self.levels_peak + 0.001 || env.dark != self.icon_dark {
+            // the bitmaps were made for another unit (the monitor's scale or the dock's size changed), for a weaker magnification or for
+            // the other theme: ask again for all of them, and keep drawing the old ones until the new arrive
             self.icon_scale = scale;
+            self.icon_dark = env.dark;
             self.levels_peak = peak;
             self.icon_gen = self.icon_gen.wrapping_add(1);
             self.icons.mark_stale();
