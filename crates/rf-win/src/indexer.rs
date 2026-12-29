@@ -786,6 +786,20 @@ pub fn search_ranked(pattern: &str, under: &Path, include_hidden: bool, max: usi
     ix.as_ref()?.search_ranked(pattern, Some(under), include_hidden, max, rank)
 }
 
+/// Every different name of the index of `under`, best first by `rank` ([`Index::search_every_name`]).
+pub fn search_every_name(under: &Path, include_hidden: bool, max: usize, rank: &(dyn Fn(&str) -> Option<i32> + Sync)) -> Option<Vec<(i32, PathBuf)>> {
+    let slot = {
+        let g = service().lock();
+        let s = g.as_ref()?;
+        s.slots.get(most_specific_root(s.slots.iter().map(|s| s.root.as_path()), under)?)?.clone()
+    };
+    if slot.state.load(Ordering::Relaxed) != State::Ready as u8 {
+        return None;
+    }
+    let ix = index_of(&slot)?;
+    ix.as_ref()?.search_every_name(Some(under), include_hidden, max, rank)
+}
+
 /// [`search_ranked`] with folder flags and optional folder-only filtering ([`Index::search_ranked_entries`]).
 pub fn search_ranked_entries(
     pattern: &str,
