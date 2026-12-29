@@ -353,6 +353,8 @@ struct TabDragPopupHost {
     title: SharedString,
     /// Whether the dragged tab can become a pane of another window's tab (discussion 3230).
     can_split: bool,
+    /// The dragged tab shows Settings, which a window has once.
+    settings: bool,
     _tracker: Option<Task<()>>,
 }
 
@@ -449,7 +451,8 @@ fn show_tab_drag_popup(
         h.cursor_offset = cursor_offset;
         h.pill = pill;
         h.title = title.clone();
-        h.can_split = !split && !matches!(loc, Location::Settings);
+        h.can_split = !split;
+        h.settings = matches!(loc, Location::Settings);
         h.perf_mode = perf_mode;
         h.last_cursor = None;
         h.last_move = None;
@@ -968,6 +971,11 @@ impl Tab {
             _ => &self.left,
         }
     }
+
+    /// Whether one of its panes shows Settings.
+    fn shows_settings(&self, cx: &App) -> bool {
+        std::iter::once(&self.left).chain(self.right.as_ref()).any(|v| matches!(v.read(cx).location(), Location::Settings))
+    }
 }
 
 struct SessionLabelCache {
@@ -1124,6 +1132,9 @@ pub struct Workspace {
     /// The saved session this window holds (opened from it, or saved under it): its name stands at the far left of the tabs, so the
     /// workspace is known at a glance (a Reddit suggestion, 2026-11-18). Shown only while a session of that name is saved.
     session_name: Option<String>,
+    /// Whether this window may write the saved session (issue 7521): only a window that restored it, or one opened
+    /// when no session was saved. A window opened at one asked place must not replace the saved tabs with its own.
+    may_save_session: bool,
     session_label_cache: Option<SessionLabelCache>,
     palette: Option<Entity<crate::command_palette::CommandPalette>>,
     dialog: Option<AnyView>,
@@ -1466,7 +1477,7 @@ pub fn show_settings(cx: &mut App) -> bool {
         let (is_picker, tab) = {
             let w = ws.read(cx);
             // (an Open/Save picker is another app's dialog, as in `route_ipc_shown`)
-            (w.picker.is_some(), w.tabs.iter().position(|t| matches!(t.view().read(cx).location(), Location::Settings)))
+            (w.picker.is_some(), w.tab_showing(&Location::Settings, cx))
         };
         if is_picker {
             continue;
@@ -1477,7 +1488,7 @@ pub fn show_settings(cx: &mut App) -> bool {
         let Some(tab) = tab else { continue };
         let shown = handle
             .update(cx, |_, window, cx| {
-                ws.update(cx, |w, cx| w.activate(tab, window, cx));
+                ws.update(cx, |w, cx| w.activate_showing(tab, &Location::Settings, window, cx));
                 come_to_front(window);
             })
             .is_ok();
@@ -2589,6 +2600,16 @@ pub(crate) fn can_restore_win_e_session(prefs: &crate::settings::Settings) -> bo
     prefs.run_in_background && prefs.startup == crate::settings::StartupPref::Continue && !prefs.session_tabs.is_empty()
 }
 
+/// Whether a window may write the saved session (issue 7521). A window that restored the saved tabs owns them and
+/// keeps them current. A window opened at one asked place (the Recycle Bin from the desktop) never restored them,
+/// so its own tabs must not replace the saved ones: they come back on the next plain start instead. When nothing
+/// was saved there is nothing to lose, and the first window may start the session. And when rustyfiles does not start with the saved
+/// tabs (`continues` is false) no window restores them, so every window keeps them current, as before: "Use the tabs open now" in
+/// Settings reads them.
+fn may_save_session(restored_saved: bool, had_saved: bool, continues: bool) -> bool {
+    restored_saved || !had_saved || !continues
+}
+
 /// Bounded cache of verified configured startup/new-tab folder paths so Win+E, startup, and
 /// Ctrl+T avoid blocking the UI thread on `is_dir()` or `is_network_path()`.
 #[derive(Debug, Default)]
@@ -3158,6 +3179,16 @@ mod search_history_tests {
 /// The pages a window keeps in one tab: asked for again, the tab that shows them comes to the front (issues 281, 300, 1412).
 fn one_tab_per_window(loc: &Location) -> bool {
     matches!(loc, Location::Settings | Location::RecycleBin | Location::Downloads | Location::WhatsNew)
+}
+
+/// What the duplicate of a tab opens: both panes (the second with whether it was in use), but not Settings, which a window has once:
+/// beside them only the folder is duplicated.
+fn panes_to_duplicate(left: Location, right: Option<(Location, bool)>) -> (Location, Option<(Location, bool)>) {
+    match right {
+        Some((Location::Settings, _)) => (left, None),
+        Some((right, _)) if left == Location::Settings => (right, None),
+        right => (left, right),
+    }
 }
 
 /// Whether two places are the same one for a tab that is there already: equal, or This PC and Home when `this_pc_opens_home` turns
@@ -3809,6 +3840,7 @@ impl Workspace {
             preview_dock: preview_dock::Dock::new(prefs.preview_height),
             _width_save: None,
             session_name: None,
+            may_save_session: false,
             session_label_cache: None,
             palette: None,
             dialog: None,
@@ -3880,6 +3912,8 @@ impl Workspace {
         };
         // (tabs to open as they were: a window from before a restart, or a session asked for by name, see `open_named_session`)
         let mut saved = None;
+        let restart_window = matches!(start, WindowStart::Saved(_));
+        let restore_and_add = matches!(start, WindowStart::RestoreAndAdd(_));
         let (start, extra_tab) = match start {
             WindowStart::Default => (None, None),
             WindowStart::At(loc) => (Some(loc), None),
@@ -3892,6 +3926,14 @@ impl Workspace {
         if start.is_none() && saved.is_none() {
             saved = PENDING_NAMED.lock().unwrap().take();
         }
+        // (issue 7521) a named session and a single asked place are not the saved session: neither may write over it
+        let restored_saved = restart_window
+            || (restore_and_add && saved.is_none())
+            || (start.is_none()
+                && saved.is_none()
+                && prefs.startup == crate::settings::StartupPref::Continue
+                && !prefs.session_tabs.is_empty());
+        this.may_save_session = may_save_session(restored_saved, !prefs.session_tabs.is_empty(), prefs.startup == crate::settings::StartupPref::Continue);
         match (start, saved) {
             (Some(loc), _) => {
                 let select = START_SELECT.lock().unwrap().take();
@@ -4205,12 +4247,15 @@ impl Workspace {
         let views: Vec<_> = self.tabs.iter().flat_map(|t| std::iter::once(&t.left).chain(t.right.as_ref())).cloned().collect();
         let places = views.iter().filter_map(|v| v.update(cx, |v, _| v.kept_place())).collect();
         cx.set_global(SessionScrolls(places));
+        let may_save = self.may_save_session;
         cx.update_global::<crate::settings::Settings, _>(|s, _| {
-            s.session_tabs = tabs;
-            s.session_panes = panes;
-            s.session_tab_marks = marks;
-            s.session_tab_used = used;
-            s.session_active = active;
+            if may_save {
+                s.session_tabs = tabs;
+                s.session_panes = panes;
+                s.session_tab_marks = marks;
+                s.session_tab_used = used;
+                s.session_active = active;
+            }
             if let Some(placement) = placement {
                 placement.apply(s);
             }
@@ -4291,7 +4336,7 @@ impl Workspace {
         if let Some(preview) = &self.cloud_preview { return preview.target(); }
         #[cfg(windows)]
         if let Some(preview) = &self.device_preview { return preview.target(); }
-        self.active_tab().read(cx).preview_target()
+        self.bars_pane(cx).read(cx).preview_target()
     }
 
     fn pane_content(&self, _p: &Palette, _cx: &Context<Self>) -> AnyElement {
@@ -4309,7 +4354,8 @@ impl Workspace {
     /// The two files the preview pane offers to compare (issue 1915): two selected in the active pane, or, in a split tab, one
     /// selected in each pane, the left (or top) pane's first, as the panes are laid out.
     pub(crate) fn preview_pair(&self, cx: &App) -> Option<(PathBuf, PathBuf)> {
-        let here = self.active_tab().read(cx);
+        let bars = self.bars_pane(cx);
+        let here = bars.read(cx);
         if here.selected.len() != 1 {
             return two_selected_files(here);
         }
@@ -4705,12 +4751,23 @@ impl Workspace {
         self.tabs.push(Tab::new(view));
     }
 
-    /// Another tab that shows Settings: Settings is opened once per window, a second request goes to that tab (issue 281).
+    /// The tab that shows Settings elsewhere than in the pane in use: a window has Settings once, and a second request
+    /// goes there (issue 281). They can stand in the other pane of the tab in front.
     fn settings_tab_elsewhere(&self, cx: &App) -> Option<usize> {
-        self.tabs.iter().enumerate().find_map(|(i, t)| {
-            let shows = std::iter::once(&t.left).chain(t.right.as_ref()).any(|v| matches!(v.read(cx).location(), Location::Settings));
-            (i != self.active && shows).then_some(i)
-        })
+        let beside = self.tabs[self.active].shows_settings(cx) && !matches!(self.active_tab().read(cx).location(), Location::Settings);
+        if beside { Some(self.active) } else { self.tabs.iter().enumerate().position(|(i, t)| i != self.active && t.shows_settings(cx)) }
+    }
+
+    /// [`Self::activate`] for the tab that is there already with `loc` in it. For Settings the pane that shows them becomes the
+    /// one in use: with a folder beside them, only their tab would come to the front.
+    fn activate_showing(&mut self, ix: usize, loc: &Location, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(loc, Location::Settings)
+            && let Some(t) = self.tabs.get_mut(ix)
+            && !matches!(t.view().read(cx).location(), Location::Settings)
+        {
+            t.right_active = t.right.as_ref().is_some_and(|r| matches!(r.read(cx).location(), Location::Settings));
+        }
+        self.activate(ix, window, cx);
     }
 
     /// A tab that shows `loc` in one of its panes: the active one when it does, else the first.
@@ -4806,6 +4863,7 @@ impl Workspace {
         let Some(tab) = self.tabs.get(ix) else { return };
         let left = tab.left.read(cx).location().clone();
         let right = if self.picker.is_none() { tab.right.as_ref().map(|r| (r.read(cx).location().clone(), tab.right_active)) } else { None };
+        let (left, right) = panes_to_duplicate(left, right);
         let count = self.tabs.len();
         // (a duplicate is a new tab asked for, never "the tab already showing it": with "Switch to the tab that already shows a
         // folder" on, Duplicate only went back to the tab it was asked on, Discord 2026-12-25)
@@ -4841,7 +4899,7 @@ impl Workspace {
         if reuse
             && let Some(ix) = self.tab_showing(&loc, cx)
         {
-            self.activate(ix, window, cx);
+            self.activate_showing(ix, &loc, window, cx);
             return;
         }
         let view = self.new_view(loc, window, cx);
@@ -5026,6 +5084,24 @@ impl Workspace {
             Some(r) if &t.left == view => Some(r.clone()),
             _ => None,
         })
+    }
+
+    /// The pane that the command bar, the filter strip, the status bar and the preview pane are shown for: the one in use, or with
+    /// Settings in use the folder beside them. WHY: none of these is there for Settings alone. Coming and going with each click from one
+    /// pane to the other, they moved the page under the pointer between the press and the release, and the click was lost.
+    fn bars_pane(&self, cx: &App) -> Entity<FolderView> {
+        let active = self.active_tab();
+        let beside = matches!(active.read(cx).location(), Location::Settings).then(|| self.other_pane(active)).flatten();
+        beside.unwrap_or_else(|| active.clone())
+    }
+
+    /// A press on one of these bars: the pane they are shown for is the one in use before the press does anything, so a button works
+    /// on the folder whose state it shows.
+    fn bars_pressed(&mut self, _: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.bars_pane(cx) != *self.active_tab() {
+            self.set_active_pane(!self.tabs[self.active].right_active, cx);
+            self.focus_active(window, cx);
+        }
     }
 
     fn set_active_pane(&mut self, right: bool, cx: &mut Context<Self>) {
@@ -6475,7 +6551,7 @@ impl Workspace {
         } else {
             self.filter_input.update(cx, |s, cx| s.set_value("", window, cx));
             // (the search box's text is not the strip's to clear)
-            self.with_tab(cx, |v, cx| {
+            self.bars_pane(cx).update(cx, |v, cx| {
                 if v.query_by_filter {
                     v.set_query(String::new(), cx)
                 }
@@ -6495,7 +6571,8 @@ impl Workspace {
         // follow the folder: entering another folder clears its filter
         // (not the search box's text: that one stays in the box)
         let q = {
-            let v = self.active_tab().read(cx);
+            let bars = self.bars_pane(cx);
+            let v = bars.read(cx);
             if v.query_by_filter { v.filter.query.clone() } else { String::new() }
         };
         if self.filter_input.read(cx).value().as_ref() != q.as_str() {
@@ -6504,6 +6581,7 @@ impl Workspace {
         }
         Some(
             h_flex()
+                .capture_any_mouse_down(cx.listener(Self::bars_pressed))
                 .px_4()
                 .py_2()
                 .gap_3()
@@ -6547,7 +6625,7 @@ impl Workspace {
             return;
         }
         if matches!(loc, Location::Settings) && let Some(ix) = self.settings_tab_elsewhere(cx) {
-            self.activate(ix, window, cx);
+            self.activate_showing(ix, &loc, window, cx);
             return;
         }
         // hyperdownload's own window (a version that has one), unless its page is asked for in a tab
@@ -6584,7 +6662,8 @@ impl Workspace {
             }
             return;
         }
-        // Settings always gets a single pane: asked for from a split tab, it opens in a tab of its own (issue 281).
+        // Settings opens in a single pane: asked for from a split tab, it gets a tab of its own (issue 281). Only dragging that tab puts
+        // it beside a folder (`tab_split`).
         if matches!(loc, Location::Settings) && self.tabs[self.active].right.is_some() {
             self.open_tab_beside(loc, None, true, window, cx);
             return;
@@ -9877,11 +9956,12 @@ impl Workspace {
         use crate::fluent_menu::{Item, Menu, MenuIcon};
 
         // the bin's list has commands of its own and no folder ones: its bar stands in place of the page's header
-        if matches!(self.active_tab().read(cx).location(), Location::RecycleBin) {
+        let bars = self.bars_pane(cx);
+        if matches!(bars.read(cx).location(), Location::RecycleBin) {
             return self.render_bin_commandbar(p, window, cx);
         }
 
-        let tab = self.active_tab().read(cx);
+        let tab = bars.read(cx);
         let in_folder = tab.location().path().is_some();
         // only the count is wanted here: selection_summary walks every selected entry (100,000 after Ctrl+A) on every frame
         let sel = tab.selected.len();
@@ -9989,7 +10069,7 @@ impl Workspace {
                 .when(look.icon(), |d| d.child(div().flex().when(accent_icons && enabled, |d| d.text_color(p.accent)).child(toolbar_icon(icon))))
                 .children(word.map(|w| div().whitespace_nowrap().child(w)))
         };
-        let hidden_shown = self.active_tab().read(cx).filter.show_hidden;
+        let hidden_shown = bars.read(cx).filter.show_hidden;
         let (can_undo, can_redo) = {
             let (u, r) = crate::undo::next_labels();
             (u.is_some(), r.is_some())
@@ -10062,7 +10142,7 @@ impl Workspace {
             if command.in_menu {
                 let label = command.menu_label().to_owned();
                 let icon = picture.map_or(MenuIcon::Lucide(L::SquareTerminal), MenuIcon::Image);
-                let view = self.active_tab().downgrade();
+                let view = bars.downgrade();
                 menu_commands.push(Item::action(label, icon, move |window, cx| {
                     if let Some(view) = view.upgrade() {
                         let view = view.read(cx);
@@ -10075,7 +10155,7 @@ impl Workspace {
         }
         // (off unless asked for; issue 3562: one click instead of the View menu's two) a button for each layout, the open one pressed in
         let layout_now = {
-            let v = self.active_tab().read(cx);
+            let v = bars.read(cx);
             (v.view_mode, v.grid_style)
         };
         let layout_button = |key: &str, id: &'static str, icon: L, name: &'static str, mode: ViewMode, style: GridStyle, cx: &mut Context<Self>, run: fn(&mut Self, &mut Window, &mut Context<Self>)| {
@@ -10362,7 +10442,7 @@ impl Workspace {
         // by themselves, or outside a folder.
         let measure_all = {
             let s = cx.global::<crate::settings::Settings>();
-            s.folder_sizes_button && !s.calculate_folder_sizes && matches!(self.active_tab().read(cx).location(), Location::Path(_))
+            s.folder_sizes_button && !s.calculate_folder_sizes && matches!(bars.read(cx).location(), Location::Path(_))
         }
         .then(|| {
             h_flex()
@@ -10383,6 +10463,7 @@ impl Workspace {
 
         let accent_bar = cx.global::<crate::settings::Settings>().accent_commandbar;
         h_flex()
+            .capture_any_mouse_down(cx.listener(Self::bars_pressed))
             .h(px(theme::command_bar_h(windows_theme)))
             .when(windows_theme, |d| d.bg(p.toolbar_bg))
             // the accent wash (Settings › Appearance › Theme), over the Explorer look's bar colour or over nothing
@@ -10568,7 +10649,7 @@ impl Workspace {
         };
 
         // the page is built on demand (this bar can be asked for before the tab has ever drawn the bin)
-        let tab = self.active_tab().clone();
+        let tab = self.bars_pane(cx);
         let bin = tab.update(cx, |v, cx| v.bin_view(cx));
         let st = bin.read(cx).bar();
         // (the box lives in the page: it is made once and drawn here, so the search survives the bar and the page taking turns)
@@ -10589,6 +10670,7 @@ impl Workspace {
 
         let accent_bar = cx.global::<crate::settings::Settings>().accent_commandbar;
         h_flex()
+            .capture_any_mouse_down(cx.listener(Self::bars_pressed))
             .h(px(theme::command_bar_h(windows_theme)))
             .when(windows_theme, |d| d.bg(p.toolbar_bg))
             // the accent wash (Settings › Appearance › Theme), over the Explorer look's bar colour or over nothing
@@ -12626,14 +12708,15 @@ impl Workspace {
     }
 
     fn render_statusbar(&mut self, p: &Palette, strip_bar_w: Option<f32>, each_pane: Option<PaneCounts>, window: AnyWindowHandle, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let bars = self.bars_pane(cx);
         let in_folder = {
-            let loc = self.active_tab().read(cx).location();
+            let loc = bars.read(cx).location();
             // (a search started on Home has no folder, and its results had no count, issue 5208)
             loc.path().is_some() || loc.cloud_address().is_some() || matches!(loc, Location::Tag(_) | Location::Library { .. } | Location::Search { .. })
         };
         let dur_enabled = cx.global::<crate::settings::Settings>().statusbar_media_duration;
-        self.active_tab().update(cx, |tab, cx| tab.sync_selection_duration(in_folder && dur_enabled, cx));
-        let tab = self.active_tab().read(cx);
+        bars.update(cx, |tab, cx| tab.sync_selection_duration(in_folder && dur_enabled, cx));
+        let tab = bars.read(cx);
         let count = tab.item_count();
         let (sel, sel_size, has_dir) = tab.selection_summary();
         let sel_dur = if dur_enabled { tab.selection_duration() } else { None };
@@ -12733,7 +12816,7 @@ impl Workspace {
             // (the bar's left padding, 12 px, is taken off the first one's room)
             Some(PaneCounts::SideBySide(x)) => {
                 let t = &self.tabs[self.active];
-                let right_active = t.right_active;
+                let right_active = t.right.as_ref() == Some(&bars);
                 let other = if right_active { Some(&t.left) } else { t.right.as_ref() }.map(|v| pane_counts(v.read(cx), p, dur_enabled));
                 let (first, second) = if right_active { (other, Some(left)) } else { (Some(left), other) };
                 h_flex()
@@ -12744,20 +12827,21 @@ impl Workspace {
                     .child(div().flex_1().min_w_0().pl_3().overflow_hidden().whitespace_nowrap().children(second))
             }
             // the bar is under the lower pane, so it is that one's; the upper pane has a line of its own
-            Some(PaneCounts::Stacked) => match self.tabs[self.active].right.as_ref().filter(|_| !self.tabs[self.active].right_active) {
+            Some(PaneCounts::Stacked) => match self.tabs[self.active].right.as_ref().filter(|r| **r != bars) {
                 Some(lower) => pane_counts(lower.read(cx), p, dur_enabled),
                 None => left,
             },
             None => left,
         };
         let perf = cx.global::<crate::settings::Settings>().show_perf_info;
-        let drop_dest = self.active_tab().read(cx).drop_dest();
+        let drop_dest = bars.read(cx).drop_dest();
         let drop_bg = p.selection;
         h_flex()
+            .capture_any_mouse_down(cx.listener(Self::bars_pressed))
             // Files let go here go into the folder shown: in a list full of folders every row takes the drop for itself, and the free
             // place under them was a long scroll away.
             .when_some(drop_dest, |d, dir| {
-                let view = self.active_tab().downgrade();
+                let view = bars.downgrade();
                 let over = dir.clone();
                 d.drag_over::<ExternalPaths>(move |s, paths, _, _| if rf_win::dnd::is_invalid_drop(paths.paths(), &over) { s } else { s.bg(drop_bg) })
                     .on_drag_move::<ExternalPaths>(crate::folder_view::drop_effect_over(dir))
@@ -12784,7 +12868,7 @@ impl Workspace {
                     .items_center()
                     .children(git.map(|g| {
                         // Files-style git controls: ↑↓ (sync menu) and the branch (branch menu)
-                        let view = self.active_tab().downgrade();
+                        let view = bars.downgrade();
                         let (root, ahead, behind) = (g.root.clone(), g.ahead, g.behind);
                         let pill = |id: &'static str| {
                             h_flex()
@@ -15222,7 +15306,7 @@ impl Render for Workspace {
         let bare = |v: &Entity<FolderView>| matches!(v.read(cx).location(), Location::Home | Location::Settings | Location::WhatsNew);
         // (with each pane's counts in it, the bar is there while either pane has a list: it must not come and go with the pane in front)
         let other_has_list = cx.global::<crate::settings::Settings>().dual_pane_status && self.other_pane(self.active_tab()).is_some_and(|v| !bare(&v));
-        let show_statusbar = show_statusbar && (strip_due || other_has_list || !bare(self.active_tab()));
+        let show_statusbar = show_statusbar && (strip_due || other_has_list || !bare(&self.bars_pane(cx)));
         use crate::settings::BackdropPref;
         // RUSTYFILES_GLASS=1 forces Glass for this run (nothing is saved); a window whose glass failed is on Mica until the setting changes
         if self.backdrop_pref_seen != Some(backdrop) {
@@ -15363,8 +15447,9 @@ impl Render for Workspace {
             let s = cx.global::<crate::settings::Settings>();
             if s.windows_file_explorer_theme { s.commandbar_on_home_explorer_look } else { s.commandbar_on_home }
         };
-        let shows_files = matches!(self.active_tab().read(cx).location(), Location::Path(_) | Location::Search { .. } | Location::Library { .. } | Location::Tag(_) | Location::Shell { .. } | Location::RecycleBin);
-        let show_commandbar = shows_files || (on_home && matches!(self.active_tab().read(cx).location(), Location::Home));
+        let bars = self.bars_pane(cx);
+        let shows_files = matches!(bars.read(cx).location(), Location::Path(_) | Location::Search { .. } | Location::Library { .. } | Location::Tag(_) | Location::Shell { .. } | Location::RecycleBin);
+        let show_commandbar = shows_files || (on_home && matches!(bars.read(cx).location(), Location::Home));
         let commandbar = (show_commandbar && show_toolbar).then(|| self.render_commandbar(&p, window, cx).into_any_element());
         // (Settings › "The command bar over the list only" keeps it over the list in the Windows look too, clear of the sidebar)
         let over_list = cx.global::<crate::settings::Settings>().commandbar_over_list;
@@ -15662,7 +15747,7 @@ impl Render for Workspace {
         // Keep the saved session current (so it survives a crash or forced shutdown).
         let (session, panes, marks) = self.session_now(cx);
         let key = session_key(&session, &panes, &marks);
-        if key != self.last_session && self.picker.is_none() {
+        if key != self.last_session && self.picker.is_none() && self.may_save_session {
             self.last_session = key;
             let used = self.tabs_used(cx);
             let active = self.active;
@@ -15702,7 +15787,7 @@ impl Render for Workspace {
                     let drive_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>> = Default::default();
                     let path_strip = (show_paths || pane_buttons).then(|| {
                         let v = view.read(cx);
-                        let (can_back, can_up) = (v.history.can_back(), v.location().parent().is_some());
+                        let (can_back, can_up) = (v.can_back(cx), v.location().parent().is_some());
                         let steps: Vec<(String, PathBuf)> = match v.location().path().filter(|_| show_paths) {
                             Some(path) => {
                                 let mut steps: Vec<(String, PathBuf)> = path.ancestors().map(|a| (rf_core::history::display_name(a), a.to_path_buf())).collect();
@@ -15891,7 +15976,8 @@ impl Render for Workspace {
         // the pane shows them too, issue 2351; a phone's folder is a shell folder with no path, and its files are previewed from a
         // copy, see device_preview.rs)
         let previewable = {
-            let loc = self.active_tab().read(cx).location();
+            let bars = self.bars_pane(cx);
+            let loc = bars.read(cx).location();
             loc.path().is_some() || loc.cloud_address().is_some() || matches!(loc, Location::Search { .. } | Location::Shell { .. })
         };
         let content_left_border_w = if windows_theme { 0. } else { CONTENT_BORDER_W };
@@ -16045,9 +16131,10 @@ impl Render for Workspace {
             // The pane keeps what it shows while a name is edited: a preview handler loading the next item (Tab goes on to its
             // name) takes the keyboard, and the rename box closed (issue 653: Tab renaming stopped with the preview pane open). It
             // follows once the rename ends.
-            if self.active_tab().read(cx).renaming.is_none() {
+            let bars = self.bars_pane(cx);
+            if bars.read(cx).renaming.is_none() {
                 let target = self.pane_target(cx);
-                self.preview.update(cx, |pv, cx| pv.set_browsing_target(target, self.active_tab(), cx));
+                self.preview.update(cx, |pv, cx| pv.set_browsing_target(target, &bars, cx));
             }
             let pair = self.preview_pair(cx);
             self.preview.update(cx, |pv, cx| pv.set_pair(pair, cx));
@@ -16066,6 +16153,7 @@ impl Render for Workspace {
                         .border_color(p.divider)
                         .child(self.pane_content(&p, cx))
                         .on_key_down(cx.listener(Self::preview_key))
+                        .capture_any_mouse_down(cx.listener(Self::bars_pressed))
                         .child(resize_handle("preview-resize", ResizePreview, true, false)),
                 )
             } else {
@@ -16079,6 +16167,7 @@ impl Render for Workspace {
                         .border_color(p.divider)
                         .child(self.pane_content(&p, cx))
                         .on_key_down(cx.listener(Self::preview_key))
+                        .capture_any_mouse_down(cx.listener(Self::bars_pressed))
                         .child(resize_handle("preview-resize", ResizePreview, true, gpui::layout_rtl())),
                 )
             }
@@ -17112,6 +17201,27 @@ mod launch_tests {
         prefs.run_in_background = true;
         prefs.session_tabs.clear();
         assert_eq!(launch_window_start(WIN_E_ARG, false, target.clone(), &prefs), WindowStart::At(target));
+    }
+
+    #[test]
+    fn a_window_that_never_restored_the_session_does_not_write_over_it() {
+        use super::may_save_session;
+        // issue 7521, first case: the Recycle Bin window shows only the Recycle Bin and leaves the saved tabs
+        // alone, so the next plain start, which restores them, brings the old tabs back
+        let mut saved = vec![r"C:\Saved".to_string()];
+        assert!(!may_save_session(false, !saved.is_empty(), true));
+        // (the Recycle Bin window closes without saving: `saved` is untouched)
+        assert!(may_save_session(true, !saved.is_empty(), true));
+        assert_eq!(saved, vec![r"C:\Saved".to_string()]);
+        // second case: that normal start opens and closes tabs, and saves the session as before
+        saved = vec![r"C:\Docs".to_string(), r"C:\Pictures".to_string()];
+        assert!(may_save_session(true, !saved.is_empty(), true));
+        assert_eq!(saved.len(), 2);
+        // nothing saved yet: the first window may start the session instead of never saving at all
+        assert!(may_save_session(false, false, true));
+        assert!(may_save_session(true, false, true));
+        // rustyfiles starts with Home or chosen pages: nothing restores the saved tabs, and any window keeps them current
+        assert!(may_save_session(false, true, false));
     }
 
     #[test]
@@ -18602,6 +18712,17 @@ mod picker_single_pane_tests {
         for page in [Location::Settings, Location::RecycleBin, Location::Downloads, Location::WhatsNew] {
             assert!(!super::click_opens_tab(true, false, &here, &page, false));
         }
+    }
+
+    #[test]
+    fn a_duplicate_of_a_folder_beside_settings_is_the_folder_alone() {
+        let folder = Location::Path(PathBuf::from(r"C:\Users"));
+        let dup = super::panes_to_duplicate;
+        assert_eq!(dup(folder.clone(), Some((Location::Settings, true))), (folder.clone(), None));
+        assert_eq!(dup(Location::Settings, Some((folder.clone(), false))), (folder.clone(), None));
+        // two folders come both, and one pane stays one
+        assert_eq!(dup(folder.clone(), Some((Location::Home, true))), (folder.clone(), Some((Location::Home, true))));
+        assert_eq!(dup(Location::Settings, None), (Location::Settings, None));
     }
 
     #[test]

@@ -402,6 +402,25 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut Settings)) {
     cx.refresh_windows();
 }
 
+/// What a press on a switch does: turns the setting `set` writes the other way round. `on` is what the switch showed when it was
+/// drawn, and `drawn` the [`changes`] of that moment.
+pub(crate) fn flip(cx: &mut App, drawn: u64, on: bool, set: fn(&mut Settings, bool)) {
+    let stale = drawn != changes();
+    update(cx, |s| flip_in(s, stale, on, set));
+}
+
+/// WHY NOT JUST `set(s, !on)`. The window is drawn at its next frame, and until then its switch still carries the value from before
+/// the first press: a second press in that time wrote the same value again and was lost. With a frame that comes late (a busy
+/// computer, a screen that draws seldom) that was every other press of a quick hand on "Merge the left island into the middle
+/// island". So when the settings changed since the switch was drawn and its press would change nothing, it turns the switch back.
+fn flip_in(s: &mut Settings, stale: bool, on: bool, set: fn(&mut Settings, bool)) {
+    let before = stale.then(|| toml::Table::try_from(&*s).ok()).flatten();
+    set(s, !on);
+    if before.is_some() && before == toml::Table::try_from(&*s).ok() {
+        set(s, on);
+    }
+}
+
 /// Like [`update`] for a control that changes on every step of a drag (a slider): the change is applied and drawn at once, the file is
 /// written once the changes have settled (the pane resize does the same), so a drag is not hundreds of writes.
 pub fn update_live(cx: &mut App, f: impl FnOnce(&mut Settings)) {
@@ -444,6 +463,28 @@ pub fn starts_rename_after_create(s: &Settings) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// A switch pressed again before its window is drawn anew still shows the old value: every press has to count.
+    #[test]
+    fn every_press_on_a_switch_counts_also_before_the_window_is_drawn_again() {
+        use super::flip_in;
+        let set: fn(&mut Settings, bool) = |s, v| s.dock_merge_left = v;
+        for first in [false, true] {
+            let mut s = Settings { dock_merge_left: first, ..Default::default() };
+            for press in 0..5 {
+                flip_in(&mut s, press > 0, first, set);
+                assert_eq!(s.dock_merge_left, first ^ (press % 2 == 0), "press {press} on a switch drawn as {first}");
+            }
+        }
+        // another setting changed meanwhile: one press still turns this one, once
+        let mut s = Settings { dock_side_tall: true, ..Default::default() };
+        flip_in(&mut s, true, false, set);
+        assert!(s.dock_merge_left && s.dock_side_tall);
+        // nothing changed since the switch was drawn: a press that changes nothing is not turned round
+        let mut s = Settings { dock_merge_left: true, ..Default::default() };
+        flip_in(&mut s, false, false, set);
+        assert!(s.dock_merge_left);
+    }
+
     #[test]
     fn duration_column_defaults_off_and_roundtrips_in_settings() {
         let def = Settings::default();
