@@ -395,6 +395,8 @@ pub struct MediaView {
     looping: bool,
     controls: bool,
     hovered_controls: bool,
+    /// The pointer is on the timeline (its handle shows).
+    over_bar: bool,
     bar: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Where this view is in the window (below the title bar when that is not an overlay): the
     /// video's own window goes inside it, never over the title bar.
@@ -461,6 +463,7 @@ impl MediaView {
             looping,
             controls: true,
             hovered_controls: false,
+            over_bar: false,
             bar: Default::default(),
             area: Default::default(),
             meta: Vec::new(),
@@ -909,8 +912,10 @@ impl MediaView {
     }
 
     /// The button is up: the player goes to where the drag ended and plays on if it was playing.
-    fn end_scrub(&mut self, cx: &mut Context<Self>) {
+    fn end_scrub(&mut self, pointer: Point<Pixels>, cx: &mut Context<Self>) {
         let Some(f) = self.scrub.take() else { return };
+        // (hover is not reported during the drag, only after the next picture: the handle would go out for it)
+        self.over_bar = self.bar.get().is_some_and(|b| b.contains(&pointer));
         if self.scrub_sent.take().is_none_or(|(sent, _)| sent != f) {
             self.seek_fraction(f);
         }
@@ -1001,6 +1006,9 @@ impl MediaView {
             .items_center()
             .text_color(fg)
             .text_xs()
+            // (whatever was used last: GPUI's plain hover is off after every key press, and a held Space
+            // sends them all the time)
+            .hover_listener_mode(HoverListenerMode::InputModalityIndependent)
             .on_hover(cx.listener(|v, h: &bool, _, _| v.hovered_controls = *h))
             // A press on the controls stops here. The picture behind them toggles play on every
             // press: reaching it, a click on the pause button paused on the press and played
@@ -1020,7 +1028,13 @@ impl MediaView {
                         let bar = bar.clone();
                         canvas(move |b, _, _| bar.set(Some(b)), |_, _, _, _| {}).absolute().size_full()
                     })
-                    .group("media-seek")
+                    // (not `group_hover`: with Space held the handle went out at every key repeat and came
+                    // back at every move of the mouse)
+                    .hover_listener_mode(HoverListenerMode::InputModalityIndependent)
+                    .on_hover(cx.listener(|v, h: &bool, _, cx| {
+                        v.over_bar = *h;
+                        cx.notify();
+                    }))
                     .child(
                         div()
                             .relative()
@@ -1039,7 +1053,7 @@ impl MediaView {
                                     .size(px(12.))
                                     .rounded_full()
                                     .bg(fg)
-                                    .when(!scrubbing, |d| d.opacity(0.).group_hover("media-seek", |s| s.opacity(1.))),
+                                    .when(!scrubbing && !self.over_bar, |d| d.opacity(0.)),
                             ),
                     )
                     .on_mouse_down(MouseButton::Left, cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
@@ -1056,14 +1070,14 @@ impl MediaView {
                             return;
                         }
                         if ev.event.pressed_button != Some(MouseButton::Left) {
-                            v.end_scrub(cx);
+                            v.end_scrub(ev.event.position, cx);
                             return;
                         }
                         let b = ev.bounds;
                         v.scrub_to((f32::from(ev.event.position.x - b.origin.x) / f32::from(b.size.width).max(1.0)) as f64, cx);
                     }))
-                    .on_mouse_up(MouseButton::Left, cx.listener(|v, _: &MouseUpEvent, _, cx| v.end_scrub(cx)))
-                    .on_mouse_up_out(MouseButton::Left, cx.listener(|v, _: &MouseUpEvent, _, cx| v.end_scrub(cx))),
+                    .on_mouse_up(MouseButton::Left, cx.listener(|v, ev: &MouseUpEvent, _, cx| v.end_scrub(ev.position, cx)))
+                    .on_mouse_up_out(MouseButton::Left, cx.listener(|v, ev: &MouseUpEvent, _, cx| v.end_scrub(ev.position, cx))),
             )
             .when(!self.mf, |d| {
                 d.child(btn("media-loop", L::RotateCw, self.looping).on_click(cx.listener(|v, _, _, cx| {
@@ -1165,7 +1179,7 @@ impl Render for MediaView {
             .on_mouse_move(cx.listener(|v, ev: &MouseMoveEvent, _, cx| {
                 // a drag of the timeline whose button-up never arrived
                 if v.scrub.is_some() && ev.pressed_button != Some(MouseButton::Left) {
-                    v.end_scrub(cx);
+                    v.end_scrub(ev.position, cx);
                 }
                 v.show_controls(cx);
             }))
@@ -1399,14 +1413,14 @@ impl MediaView {
                     return;
                 }
                 if ev.event.pressed_button != Some(MouseButton::Left) {
-                    v.end_scrub(cx);
+                    v.end_scrub(ev.event.position, cx);
                     return;
                 }
                 let b = ev.bounds;
                 v.scrub_to((f32::from(ev.event.position.x - b.origin.x) / f32::from(b.size.width).max(1.0)) as f64, cx);
             }))
-            .on_mouse_up(MouseButton::Left, cx.listener(|v, _: &MouseUpEvent, _, cx| v.end_scrub(cx)))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(|v, _: &MouseUpEvent, _, cx| v.end_scrub(cx)));
+            .on_mouse_up(MouseButton::Left, cx.listener(|v, ev: &MouseUpEvent, _, cx| v.end_scrub(ev.position, cx)))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|v, ev: &MouseUpEvent, _, cx| v.end_scrub(ev.position, cx)));
         let hover = p.hover;
         let quiet = p.text_secondary;
         let small = move |id: &'static str, icon: L, on: bool| {
