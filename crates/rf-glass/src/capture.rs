@@ -346,6 +346,15 @@ impl Monitor {
         }
     }
 
+    /// Our glass windows and whether each is maximized, as they were last measured: a session takes no picture once one of them has
+    /// changed (see `engine::ZOOM_HOLD`).
+    pub(super) fn watch_zoom(&mut self, windows: &[(isize, bool)]) {
+        if let Monitor::Session(m) = self {
+            m.zoomed.clear();
+            m.zoomed.extend_from_slice(windows);
+        }
+    }
+
     /// Follows the power state and the display's refresh rate with the session's frame interval (a session only).
     pub(super) unsafe fn retune(&mut self, power: Power) {
         if let Monitor::Session(m) = self {

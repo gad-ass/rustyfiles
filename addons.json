@@ -220,7 +220,7 @@
     {
       "id": "rustyisland",
       "name": "rustyisland",
-      "version": "0.9.0",
+      "version": "1.0.0",
       "license": "MIT",
       "by": "community",
       "author": "CHEYCKIT",
@@ -229,9 +229,9 @@
       "icon": "https://raw.githubusercontent.com/CHEYCKIT/rustyisland/main/assets/rustyisland.svg",
       "files": {
         "x64": {
-          "url": "https://github.com/CHEYCKIT/rustyisland/releases/download/v0.9.0/rustyisland-0.9.0-x64.zip",
-          "sha256": "d384a6715580566fbbf85bf62a736c61857f52109d1c2df37c06960f0d0a80bc",
-          "size": 7170596
+          "url": "https://github.com/CHEYCKIT/rustyisland/releases/download/v1.0.0/rustyisland-1.0.0-x64.zip",
+          "sha256": "a9fa6ea29ba13e90ec2ce8ef84fa67f9a8e3e0bb95fba6ae4630f15f2900f23b",
+          "size": 7217455
         }
       },
       "summary": "A notch at the top of the screen: Windows notifications, music controls and a clipboard history",
@@ -560,18 +560,18 @@
     {
       "id": "wyspa",
       "name": "Ripple Island",
-      "version": "0.3.5",
+      "version": "0.3.6",
       "license": "MIT",
       "by": "community",
       "author": "DrQwerciaks",
       "experimental": true,
       "source": "https://github.com/DrQwerciaks/wyspa",
-      "icon": "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.5/assets/ripple-256.png",
+      "icon": "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.6/assets/ripple-256.png",
       "files": {
         "x64": {
-          "url": "https://github.com/DrQwerciaks/wyspa/releases/download/v0.3.5/wyspa-0.3.5-x64.zip",
-          "sha256": "c5a007b0da2ed7da8fbf6b727e4d08f17ee7668cecbf355f790f1cdabf24caef",
-          "size": 2987149
+          "url": "https://github.com/DrQwerciaks/wyspa/releases/download/v0.3.6/wyspa-0.3.6-x64.zip",
+          "sha256": "03abd5bcbcdfd04a6ea59e92e179598e3a1991e8b6206ab1206e58fda710f630",
+          "size": 3005778
         }
       },
       "uninstall": "--uninstall",
@@ -579,12 +579,12 @@
       "description": "A small pill at the top edge of the screen that opens when you hover it. It takes rustyfiles' colours, accent, font, text size, language and HyperGlass, and follows them while it runs. Music has a large cover, volume and synced lyrics; while a music player or a music website plays, the closed island comes out a little with how far the song is, the cover and title, the lyrics flowing along as they are sung, and bars that move to that app's sound (nothing of it is kept), and it can take the cover's colour, which flows into the next song's; it can show on every screen; pushed up, the island stays away as a thin line until you pull it back; Files shows the drives, your pinned folders (they open in rustyfiles), the files opened last and how far a running copy or a HyperDownload download is; files dragged onto the island go to a folder or a drive, or stay on the shelf; the Clock tab has alarms (the island has to run for them to ring), the time and temperature in other cities, a stopwatch and a timer; then a shelf for files, clipboard history, calendar, notes, weather, screenshots and conversions, notifications by date or by app and quick controls. Its tabs can be dragged into your order, its animations can be calmer or quicker, it can stay hidden until the pointer rests at the top edge, and it asks before it deletes. More tabs can be turned on in its Settings, among them a terminal, which runs what you type in PowerShell or cmd with the rights of your account. It hides while a program is full screen. It goes online only for lyrics (title and artist, to LRCLIB), the weather in the Widgets and Clock tabs (the places you type, to Open-Meteo), calendars you add by link and, if you turn that tab on, wallpapers (Bing, Wallhaven, Lorem Picsum). Called Wyspa up to 0.1.0. Ideas and testing for most of 0.3.0: IAmSympathy. Built on PixelPerch by Rover1218 (MIT).",
       "usage": "Install it, then Open it. Hover the top edge of the screen. The gear at the right of its tabs opens its Settings, as does opening it again; starting with Windows is there too and off at first. Settings and data are in %APPDATA%\\Wyspa.",
       "screenshots": [
-        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.5/assets/music.png",
-        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.5/assets/files.png",
-        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.5/assets/clock.png",
-        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.5/assets/popup.png",
-        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.5/assets/clipboard.png",
-        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.5/assets/shelf.png"
+        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.6/assets/music.png",
+        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.6/assets/files.png",
+        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.6/assets/clock.png",
+        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.6/assets/popup.png",
+        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.6/assets/clipboard.png",
+        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.6/assets/shelf.png"
       ],
       "locales": {
         "zh-Hans": {
@@ -602,7 +602,7 @@
     {
       "id": "brimsy",
       "name": "Brimsy",
-      "version": "0.9.2",
+      "version": "0.11.0",
       "license": "MIT",
       "by": "community",
       "author": "LucasDelcloo",
@@ -610,30 +610,30 @@
       "source": "https://github.com/LucasDelcloo/brimsy",
       "files": {
         "x64": {
-          "url": "https://github.com/LucasDelcloo/brimsy/releases/download/v0.9.2/brimsy-0.9.2-x64.zip",
-          "sha256": "2a1f5727ab15c8043b9677f8ee242d5b3df7299eb3ef02ddfba234095069b4c4",
-          "size": 2659252
+          "url": "https://github.com/LucasDelcloo/brimsy/releases/download/v0.11.0/brimsy-0.11.0-x64.zip",
+          "sha256": "67b262f46c5d5a2353b09b3b68f1a8fa73b6490c37f4890656d4212da4de1182",
+          "size": 3117641
         },
         "arm64": {
-          "url": "https://github.com/LucasDelcloo/brimsy/releases/download/v0.9.2/brimsy-0.9.2-arm64.zip",
-          "sha256": "9da552a21ee81e220d8417a26aefd752069b7cfadb334701a46aa54c4159d1b0",
-          "size": 2473564
+          "url": "https://github.com/LucasDelcloo/brimsy/releases/download/v0.11.0/brimsy-0.11.0-arm64.zip",
+          "sha256": "32f40d34f51c35c299eacb4d7c565782360e7a0012afaeb3fd52eb05e2f7c11c",
+          "size": 2901388
         }
       },
       "uninstall": "--uninstall",
-      "icon": "https://github.com/LucasDelcloo/brimsy/releases/download/v0.9.2/brimsy-256.png",
+      "icon": "https://github.com/LucasDelcloo/brimsy/releases/download/v0.11.0/brimsy-256.png",
       "summary": "A living notch with mascots: music and lyrics, clipboard, timers, to-dos, a file shelf, system HUDs and what your AI helpers are doing",
-      "description": "A notch at the top edge of the screen that opens when you hover it. Music shows the cover, controls, volume and synced lyrics, looked up on LRCLIB only when you open them. A video, also one in the browser, shows its thumbnail, 10 seconds back and forward and a button that brings its window to the front. The clipboard history keeps the text and the images you copy, with pins; copies that password managers mark as private are never recorded, and it is gone when Brimsy closes unless you choose to keep it. There is a Pomodoro timer, a water reminder, to-dos with a month planner, a shelf where you drop files to carry them, the battery of your wireless devices, and HUDs for volume, brightness, Caps Lock and keyboard language. Four mascots can live on the closed notch, in the colors and with the names you give them. Connect Claude Code, Codex, Cursor, GitHub Copilot or another AI helper in its Settings, and a mascot shows what each one is doing and tells you when it is done or needs you. An Agents page, off until you turn it on, shows how full their conversations are, the limits of your plan and the tokens used. If you switch it on, the top row of the open notch is a taskbar with Start, a search field, the system icons, a clock and the notifications, and the network, sound, battery and calendar open right in the notch. App notifications can appear there too: that keeps the Do not disturb of Windows on until you switch it off, close Brimsy or remove it. It hides while a program is full screen. It follows the theme, colors, font, text size, backdrop and language of rustyfiles at once; with HyperGlass, its Settings window is drawn with it. Nothing leaves the PC but the lyrics lookups and, if you switch it on, Claude Code asking for its own limits. Brimsy runs without administrator rights; only turning the 80 % charge limit of some Acer laptops on or off asks for them, each time. In English, Spanish, Dutch, German and French.",
+      "description": "A notch at the top edge of the screen that opens when you hover it. Music shows the cover, controls, volume and synced lyrics, looked up on LRCLIB only when you open them. A video, also one in the browser, shows its thumbnail, 10 seconds back and forward and a button that brings its window to the front. The clipboard history keeps the text and the images you copy, with pins; copies that password managers mark as private are never recorded, and it is gone when Brimsy closes unless you choose to keep it. There is a Pomodoro timer, a water reminder, to-dos with a month planner, a shelf where you drop files to carry them and where new downloads land until you switch that off, the battery of your wireless devices, and HUDs for volume, brightness, Caps Lock and keyboard language. Ten mascots can live on the closed notch, in the colors and with the names you give them. Connect Claude Code, Codex, Cursor, GitHub Copilot or another AI helper in its Settings, and a mascot shows what each one is doing and tells you when it is done or needs you. An Agents page, off until you turn it on, shows how full their conversations are, the limits of your plan and the tokens used. If you switch it on, the top row of the open notch is a taskbar with Start, a search field, the system icons, a clock and the notifications, and the network, sound, battery and calendar open right in the notch. App notifications can appear there too: that keeps the Do not disturb of Windows on until you switch it off, close Brimsy or remove it. It hides while a program is full screen. It follows the theme, colors, font, text size, backdrop and language of rustyfiles at once; with HyperGlass, its Settings window is drawn with it. Nothing leaves the PC but the lyrics lookups and, if you switch them on, fetching the calendars whose address you add and Claude Code asking for its own limits. Brimsy runs without administrator rights; only turning the 80 % charge limit of some Acer laptops on or off asks for them, each time. In English, Spanish, Dutch, German and French.",
       "usage": "Install it, then Open it. The first time it asks, on the notch, whether to start with Windows; nothing is set until you answer. Hover the top edge of the screen; the wheel, a two-finger swipe or the dots change pages. Open again (or run brimsy.exe --settings) for Settings; brimsy.exe --quit closes it. Pressing Open after an update replaces the running version. It never updates itself: rustyfiles does. Remove also takes away its start with Windows and its links to AI helpers. Settings and data stay in %APPDATA%\\Brimsy.",
       "locales": {
         "zh-Hans": {
           "summary": "带桌面萌宠的灵动岛：音乐歌词、剪贴板、计时器、待办、文件中转架、系统 HUD 与 AI 助手状态",
-          "description": "位于屏幕顶部的刘海浮窗，鼠标悬停即可展开。音乐页显示封面、播放控制、音量与同步歌词（仅打开歌词时向 LRCLIB 查询）。视频（含浏览器视频）显示缩略图、快退/快进 10 秒及一键置顶原窗口的按钮。剪贴板历史保存复制的文本与图片并支持置顶，密码管理器标记为私密的内容绝不记录，除非手动开启保留，否则关闭 Brimsy 后即清空。内置番茄钟、喝水提醒、带月视图规划的待办事项、可拖放暂存文件的中转架、无线设备电量，以及音量、亮度、Caps Lock 与键盘语言 HUD。\n\n收起状态的刘海上可养四只自定义颜色与名字的萌宠；在设置中连接 Claude Code、Codex、Cursor、GitHub Copilot 等 AI 助手后，萌宠会实时展示各自的工作状态，并在完成或需要你介入时提醒。手动开启“Agents”页面后，还可查看各对话占用进度、套餐额度与 Token 用量。\n\n开启任务栏模式后，展开的刘海顶栏会变成任务栏，包含开始菜单、搜索框、系统图标、时钟与通知，网络、声音、电池与日历可直接在刘海内展开。应用通知也可在此显示（开启期间会保持 Windows 勿扰模式，直至关闭该选项、退出或移除 Brimsy）。\n\n全屏程序运行时自动隐藏，并即时跟随 rustyfiles 的主题、配色、字体、字号、背景与语言（在 HyperGlass 模式下设置窗口也会使用该效果）。除歌词查询外，仅在手动开启时进行新版本检查或查询 Claude Code 额度。界面支持英语、西班牙语、荷兰语、德语和法语。",
+          "description": "位于屏幕顶部的刘海浮窗，鼠标悬停即可展开。音乐页显示封面、播放控制、音量与同步歌词（仅打开歌词时向 LRCLIB 查询）。视频（含浏览器视频）显示缩略图、快退/快进 10 秒及一键置顶原窗口的按钮。剪贴板历史保存复制的文本与图片并支持置顶，密码管理器标记为私密的内容绝不记录，除非手动开启保留，否则关闭 Brimsy 后即清空。内置番茄钟、喝水提醒、带月视图规划的待办事项、可拖放暂存文件的中转架、无线设备电量，以及音量、亮度、Caps Lock 与键盘语言 HUD。\n\n收起状态的刘海上可养十只自定义颜色与名字的萌宠；在设置中连接 Claude Code、Codex、Cursor、GitHub Copilot 等 AI 助手后，萌宠会实时展示各自的工作状态，并在完成或需要你介入时提醒。手动开启“Agents”页面后，还可查看各对话占用进度、套餐额度与 Token 用量。\n\n开启任务栏模式后，展开的刘海顶栏会变成任务栏，包含开始菜单、搜索框、系统图标、时钟与通知，网络、声音、电池与日历可直接在刘海内展开。应用通知也可在此显示（开启期间会保持 Windows 勿扰模式，直至关闭该选项、退出或移除 Brimsy）。\n\n全屏程序运行时自动隐藏，并即时跟随 rustyfiles 的主题、配色、字体、字号、背景与语言（在 HyperGlass 模式下设置窗口也会使用该效果）。除歌词查询外，仅在手动开启时获取你添加的日历或查询 Claude Code 额度。界面支持英语、西班牙语、荷兰语、德语和法语。",
           "usage": "安装后点击“打开”。首次启动会在刘海上询问是否随 Windows 启动，在你选择前不会修改任何启动项。鼠标悬停屏幕顶部即可展开，使用鼠标滚轮、双指滑动或点击底部圆点可切换页面。再次点击“打开”（或运行 brimsy.exe --settings）可进入设置；运行 brimsy.exe --quit 可退出。更新后点击“打开”会替换正在运行的旧版本。本加载项不会自行更新，由 rustyfiles 统一管理更新。移除时会一并清理开机自启及 AI 助手关联。设置与数据保存在 %APPDATA%\\Brimsy。"
         },
         "ko-KR": {
           "summary": "마스코트가 있는 움직이는 노치: 음악과 가사, 클립보드, 타이머, 할 일, 파일 선반, 시스템 HUD 및 AI 어시스턴트 활동",
-          "description": "화면 상단 가장자리의 노치에 포인터를 올리면 펼쳐집니다. 음악은 앨범 표지, 재생 제어, 볼륨 및 동기화된 가사를 표시하며, 가사를 열 때만 LRCLIB에서 조회합니다. 브라우저를 포함한 동영상은 축소판과 10초 뒤로/앞으로 이동, 해당 창을 맨 앞으로 가져오는 버튼을 표시합니다. 클립보드 기록에는 복사한 텍스트와 이미지 및 고정 기능이 있으며, 암호 관리자가 비공개로 표시한 내용은 기록되지 않고 저장하도록 선택하지 않는 한 Brimsy가 종료될 때 사라집니다. 뽀모도로 타이머, 물 마시기 알림, 월간 계획표가 포함된 할 일, 파일을 끌어 놓아 옮기는 선반, 무선 장치의 배터리 잔량, 볼륨, 밝기, Caps Lock 및 키보드 언어 HUD를 제공합니다. 닫힌 노치에 최대 네 마스코트를 배치하고 색상과 이름을 설정할 수 있습니다. 설정에서 Claude Code, Codex, Cursor, GitHub Copilot 또는 기타 AI 어시스턴트를 연결하면 마스코트가 각각의 활동을 표시하고, 작업이 완료되었거나 사용자 입력이 필요할 때 알려 줍니다. 직접 켤 때까지 꺼져 있는 Agents 페이지에서는 대화 사용량, 요금제 한도 및 사용한 토큰을 확인합니다. 옵션을 켜면 펼쳐진 노치의 맨 윗줄이 시작 메뉴, 검색 필드, 시스템 아이콘, 시계 및 알림이 있는 작업 표시줄이 되고 네트워크, 소리, 배터리 및 일정 창도 노치에서 직접 열립니다. 앱 알림도 노치에 표시할 수 있습니다. 이 기능은 끄거나 Brimsy를 종료 또는 제거할 때까지 Windows의 방해 금지 기능을 켜 둡니다. 프로그램이 전체 화면이면 숨겨집니다. rustyfiles의 테마, 색상, 글꼴, 텍스트 크기, 배경 효과 및 언어를 바로 따릅니다. HyperGlass 사용 시 설정 창에도 이 효과가 적용됩니다. PC 외부로 전송되는 것은 가사 조회 요청과, 설정을 켠 경우 새 버전 확인 및 Claude Code의 자체 사용 한도 확인 요청뿐입니다. 영어, 스페인어, 네덜란드어, 독일어 및 프랑스어를 지원합니다.",
+          "description": "화면 상단 가장자리의 노치에 포인터를 올리면 펼쳐집니다. 음악은 앨범 표지, 재생 제어, 볼륨 및 동기화된 가사를 표시하며, 가사를 열 때만 LRCLIB에서 조회합니다. 브라우저를 포함한 동영상은 축소판과 10초 뒤로/앞으로 이동, 해당 창을 맨 앞으로 가져오는 버튼을 표시합니다. 클립보드 기록에는 복사한 텍스트와 이미지 및 고정 기능이 있으며, 암호 관리자가 비공개로 표시한 내용은 기록되지 않고 저장하도록 선택하지 않는 한 Brimsy가 종료될 때 사라집니다. 뽀모도로 타이머, 물 마시기 알림, 월간 계획표가 포함된 할 일, 파일을 끌어 놓아 옮기는 선반, 무선 장치의 배터리 잔량, 볼륨, 밝기, Caps Lock 및 키보드 언어 HUD를 제공합니다. 닫힌 노치에 열 마스코트를 배치하고 색상과 이름을 설정할 수 있습니다. 설정에서 Claude Code, Codex, Cursor, GitHub Copilot 또는 기타 AI 어시스턴트를 연결하면 마스코트가 각각의 활동을 표시하고, 작업이 완료되었거나 사용자 입력이 필요할 때 알려 줍니다. 직접 켤 때까지 꺼져 있는 Agents 페이지에서는 대화 사용량, 요금제 한도 및 사용한 토큰을 확인합니다. 옵션을 켜면 펼쳐진 노치의 맨 윗줄이 시작 메뉴, 검색 필드, 시스템 아이콘, 시계 및 알림이 있는 작업 표시줄이 되고 네트워크, 소리, 배터리 및 일정 창도 노치에서 직접 열립니다. 앱 알림도 노치에 표시할 수 있습니다. 이 기능은 끄거나 Brimsy를 종료 또는 제거할 때까지 Windows의 방해 금지 기능을 켜 둡니다. 프로그램이 전체 화면이면 숨겨집니다. rustyfiles의 테마, 색상, 글꼴, 텍스트 크기, 배경 효과 및 언어를 바로 따릅니다. HyperGlass 사용 시 설정 창에도 이 효과가 적용됩니다. PC 외부로 전송되는 것은 가사 조회 요청과, 설정을 켠 경우 추가한 캘린더 가져오기 및 Claude Code의 자체 사용 한도 확인 요청뿐입니다. 영어, 스페인어, 네덜란드어, 독일어 및 프랑스어를 지원합니다.",
           "usage": "설치 후 열기를 누르세요. 처음에는 노치에서 Windows와 함께 시작할지 묻고 응답할 때까지 아무것도 설정하지 않습니다. 화면 상단 가장자리에 포인터를 올리세요. 마우스 휠, 두 손가락 스와이프 또는 점으로 페이지를 전환할 수 있습니다. 다시 열기를 누르거나 brimsy.exe --settings를 실행하면 설정이 열리고 brimsy.exe --quit를 실행하면 종료됩니다. 업데이트 후 열기를 누르면 실행 중인 버전을 교체합니다. 자체 업데이트는 하지 않고 rustyfiles에서 업데이트합니다. 제거하면 Windows와 함께 시작하는 설정과 AI 어시스턴트 연결도 제거합니다. 설정과 데이터는 %APPDATA%\\Brimsy에 유지됩니다."
         }
       }
@@ -825,7 +825,7 @@
     {
       "id": "dockplay",
       "name": "DockPlay",
-      "version": "0.1.1",
+      "version": "0.2.0",
       "license": "MIT",
       "by": "community",
       "author": "maximemchlt",
@@ -833,16 +833,16 @@
       "source": "https://github.com/maximemchlt/dockplay",
       "files": {
         "x64": {
-          "url": "https://github.com/maximemchlt/dockplay/releases/download/v0.1.1/dockplay-0.1.1-x64.zip",
-          "sha256": "d13dda7972fe93d116226e52b4cabf9eaf274964cafc7f37589b68a5d3e0f4df",
-          "size": 429868
+          "url": "https://github.com/maximemchlt/dockplay/releases/download/v0.2.0/dockplay-0.2.0-x64.zip",
+          "sha256": "fb8d8ce3893602ce4085968a7d670f2298820d0aa928722b051217b67340cda5",
+          "size": 557159
         }
       },
       "uninstall": "--uninstall",
-      "icon": "https://github.com/maximemchlt/dockplay/releases/download/v0.1.1/dockplay-256.png",
+      "icon": "https://github.com/maximemchlt/dockplay/releases/download/v0.2.0/dockplay-256.png",
       "summary": "What is playing, in a small capsule beside the Dock's clock",
-      "description": "A capsule between the Dock's icons and its clock with the cover, the title and the artist of what is playing, and previous, play / pause and next. It shows and hides with the Dock, and is there only while a program has a Windows media session (Spotify, a browser, the Media Player). It is drawn with HyperGlass, like the Dock, and follows rustyfiles' theme, accent, font, text size and language (English and French). The main monitor only, with the Dock at the bottom or the top. It sends nothing over the network.",
-      "usage": "Install it, then Open it and play something: the capsule stands beside the Dock's clock. Right click it for Start with Windows (off until you turn it on) and Quit.",
+      "description": "A capsule between the Dock's icons and its clock with the cover, the title and the artist of what is playing, and previous, play / pause and next. Hover over it for a larger cover and a seek bar, or click it to open the player. It shows and hides with the Dock, and is there only while a program has a Windows media session (Spotify, a browser, the Media Player). It is drawn with HyperGlass, like the Dock, and follows the Dock's appearance and rustyfiles' accent, font, text size and language (English and French). The main monitor only, with the Dock at the bottom or the top. It sends nothing over the network.",
+      "usage": "Install it, then Open it and play something: the capsule stands beside the Dock's clock. Right click it to pick the player to follow, untick the sources to leave out (a browser, say), and for Start with Windows (off until you turn it on) and Quit.",
       "screenshots": [
         "https://raw.githubusercontent.com/maximemchlt/dockplay/v0.1.1/assets/screenshot.png"
       ]
@@ -987,28 +987,28 @@
     {
       "id": "ripple-dock",
       "name": "Ripple Dock",
-      "version": "0.1.1",
+      "version": "0.1.3",
       "license": "MIT",
       "by": "community",
       "author": "DrQwerciaks",
       "experimental": true,
       "source": "https://github.com/DrQwerciaks/ripple-dock",
-      "icon": "https://raw.githubusercontent.com/DrQwerciaks/ripple-dock/v0.1.1/assets/icon-256.png",
+      "icon": "https://raw.githubusercontent.com/DrQwerciaks/ripple-dock/v0.1.3/assets/icon-256.png",
       "files": {
         "x64": {
-          "url": "https://github.com/DrQwerciaks/ripple-dock/releases/download/v0.1.1/rippledock-0.1.1-x64.zip",
-          "sha256": "5cf3ef092cf77437a67de8f781671389e476e259261a3b6eb2cdd59041441989",
-          "size": 807553
+          "url": "https://github.com/DrQwerciaks/ripple-dock/releases/download/v0.1.3/rippledock-0.1.3-x64.zip",
+          "sha256": "75e24eeab7d93d084a5981253428dcb674eb2172c85ca243903718a672b8697c",
+          "size": 824737
         }
       },
       "uninstall": "--uninstall",
       "summary": "One more pill in rustyfiles' dock: music with lyrics, your Discord call and the batteries of your wireless devices",
-      "description": "It stands beside the clock in the dock's own glass and height. Music: cover, title, previous, pause, next and, if you turn them on, the song's words running along. Discord: who is in the call, who speaks and who is muted, mute and deafen with a click. Batteries: percent and a bar for each wireless device, with two short notes and a word when one gets its cable or loses it. Pull the pill by its left end and it becomes small, with the cover as a turning record. Twelve themes, your own #hex colours or a theme.css file, the cover's colour, or Ripple Island's theme. It hides while a program is full screen. It goes online only for lyrics (title, artist, album and length, to lrclib.net; off until you turn them on) and for Discord once you connect it, with a Discord app of your own. Ideas and testing for its sister, Ripple Island: IAmSympathy. The music part comes from PixelPerch by Rover1218 (MIT).",
+      "description": "It stands beside the clock in the dock's own glass and height. Music: cover, title, previous, pause, next and, if you turn them on, the song's words running along. Discord: who is in the call, who speaks and who is muted, mute and deafen with a click. Batteries: percent and a bar for each wireless device, with two short notes and a word when one gets its cable or loses it. Two more buttons, off until you turn them on: the sound to the next output, and the microphone muted for every program. Each part can be turned off and put in your order. Pull the pill by its left end and it becomes small, with the cover as a turning record. Twelve themes, your own #hex colours or a theme.css file, the cover's colour, or Ripple Island's theme. It hides while a program is full screen. It goes online only for lyrics (title, artist, album and length, to lrclib.net; off until you turn them on) and for Discord once you connect it, with a Discord app of your own. Ideas and testing for its sister, Ripple Island: IAmSympathy. The music part comes from PixelPerch by Rover1218 (MIT).",
       "usage": "Install it, then Open it. The pill appears beside the clock in the dock. Right-click it for the menu and Settings; the window at the first start shows how to connect Discord. Settings are in %APPDATA%\\Ripple Dock; starting with Windows is off at first.",
       "screenshots": [
-        "https://raw.githubusercontent.com/DrQwerciaks/ripple-dock/v0.1.1/assets/dock.png",
-        "https://raw.githubusercontent.com/DrQwerciaks/ripple-dock/v0.1.1/assets/settings.png",
-        "https://raw.githubusercontent.com/DrQwerciaks/ripple-dock/v0.1.1/assets/menu.png"
+        "https://raw.githubusercontent.com/DrQwerciaks/ripple-dock/v0.1.3/assets/dock.png",
+        "https://raw.githubusercontent.com/DrQwerciaks/ripple-dock/v0.1.3/assets/settings.png",
+        "https://raw.githubusercontent.com/DrQwerciaks/ripple-dock/v0.1.3/assets/menu.png"
       ]
     },
     {

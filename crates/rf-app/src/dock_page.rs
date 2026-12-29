@@ -545,6 +545,26 @@ fn look_rows() -> Vec<Entry> {
             Control::Pick(|s| s.dock_corner_radius, |s, v| s.dock_corner_radius = v, radius_choices),
         ),
         e(
+            "dock-panel-radius",
+            "dock_panel_radius",
+            Look,
+            dock,
+            L::Square,
+            t!("Panellerin köşe yuvarlaklığı"),
+            Some(t!("Adalardan açılan panellerin köşeleri: Başlat, denetim merkezi, takvim, bildirimler ve gizli simgeler.")),
+            Control::Pick(|s| s.dock_panel_radius, |s, v| s.dock_panel_radius = v, panel_radius_choices),
+        ),
+        e(
+            "dock-search-radius",
+            "dock_search_radius",
+            Look,
+            dock,
+            L::Search,
+            t!("Arama kutusunun köşe yuvarlaklığı"),
+            Some(t!("Dock'taki ve Başlat'taki arama kutusunun köşeleri.")),
+            Control::Pick(|s| s.dock_search_radius, |s, v| s.dock_search_radius = v, search_radius_choices),
+        ),
+        e(
             "dock-icon-gap",
             "dock_icon_gap",
             Look,
@@ -864,6 +884,16 @@ fn start_rows() -> Vec<Entry> {
             t!("Arama HyperSearch'ü açar"),
             Some(t!("Dock'taki arama kutusuna ya da simgesine tıklamak Başlat yerine HyperSearch'ü açar. Logo Başlat'ı yine açar.")),
             Control::Switch(|s| s.dock_search_hypersearch, |s, v| s.dock_search_hypersearch = v),
+        ),
+        e(
+            "dock-search-history",
+            "dock_search_history",
+            Start,
+            dock,
+            L::Clock,
+            t!("Son aramaları göster"),
+            Some(t!("Başlat'ta yerel bir sonuç açtığınız son 10 aramayı saklar ve kutu boşken gösterir. Kapatınca liste gizlenir ve yeni aramalar kaydedilmez.")),
+            Control::Switch(|s| s.dock_search_history, |s, v| s.dock_search_history = v),
         ),
         e("dock-city-edit", "dock_weather_city", Start, dock, L::MapPin, t!("Hava durumu şehri"), None, Control::City(|s| s.dock_weather_city.as_str(), |s, v| s.dock_weather_city = v)),
         e(
@@ -1666,7 +1696,7 @@ pub(crate) fn opacity_slider(p: &Palette, s: &Settings, cx: &mut App) -> AnyElem
         .gap_3()
         .items_center()
         .child(slider)
-        .child(div().w(px(44.)).flex_shrink_0().text_right().text_sm().text_color(p.text_secondary).child(format!("{val}%")))
+        .child(div().w(px(44.)).flex_shrink_0().text_right().text_sm().text_color(p.text_secondary).child(crate::i18n::pct(f32::from(val))))
         .child(button("dock-opacity-reset", p, t!("Sıfırla"), |_, cx| {
             if cx.global::<Settings>().dock_opacity.is_some() {
                 settings::update(cx, |s| s.dock_opacity = None);
@@ -1955,8 +1985,8 @@ fn value_words(e: &Entry, s: &Settings) -> Option<String> {
     }
     match e.control {
         Control::Switch(get, _) => Some(if get(s) { t!("Açık") } else { t!("Kapalı") }.to_string()),
-        Control::Size(get, _) => Some(get(s).percent_text(crate::i18n::is_tr())),
-        Control::Opacity(get, _) => Some(format!("{}%", displayed_opacity_of(s, get(s)))),
+        Control::Size(get, _) => Some(get(s).percent_text()),
+        Control::Opacity(get, _) => Some(crate::i18n::pct(f32::from(displayed_opacity_of(s, get(s))))),
         Control::Magnify(get, _) => label_of(magnify_choices(), get(s)),
         Control::MaximizedBackdrop(get, _) => label_of(maximized_backdrop_choices(), get(s)),
         Control::Pick(get, _, choices) => label_of(choices(), get(s)),
@@ -2312,6 +2342,15 @@ fn radius_choices() -> Vec<(u8, String)> {
     vec![(0, t!("Köşeli").into()), (8, t!("Az yuvarlak").into()), (16, t!("Yuvarlak").into()), (24, t!("Varsayılan").into()), (32, t!("Çok yuvarlak").into())]
 }
 
+fn search_radius_choices() -> Vec<(u8, String)> {
+    let like = rf_win::dock::layout::FIELD_LIKE_PANELS;
+    vec![(like, t!("Paneller gibi").into()), (0, t!("Köşeli").into()), (4, t!("Az yuvarlak").into()), (10, t!("Yuvarlak").into()), (100, t!("Tam yuvarlak").into())]
+}
+
+fn panel_radius_choices() -> Vec<(u8, String)> {
+    vec![(0, t!("Köşeli").into()), (4, t!("Az yuvarlak").into()), (8, t!("Varsayılan").into()), (16, t!("Yuvarlak").into()), (24, t!("Çok yuvarlak").into())]
+}
+
 fn magnify_choices() -> Vec<(DockMagnify, String)> {
     vec![(DockMagnify::Off, t!("Kapalı").into()), (DockMagnify::Highlight, t!("Yalnızca vurgu").into()), (DockMagnify::Subtle, t!("Hafif").into()), (DockMagnify::Full, t!("Tam").into())]
 }
@@ -2578,8 +2617,8 @@ fn inert_control(p: &Palette, s: &Settings, e: &Entry) -> AnyElement {
     let label = |text: String| inert_value(p, text);
     match e.control {
         Control::Switch(get, _) => inert_switch(e.id, p, get(s)),
-        Control::Size(get, _) => label(get(s).percent_text(crate::i18n::is_tr())),
-        Control::Opacity(get, _) => label(format!("{}%", displayed_opacity_of(s, get(s)))),
+        Control::Size(get, _) => label(get(s).percent_text()),
+        Control::Opacity(get, _) => label(crate::i18n::pct(f32::from(displayed_opacity_of(s, get(s))))),
         Control::Magnify(get, _) => label(magnify_choices().into_iter().find(|(v, _)| *v == get(s)).map(|(_, l)| l).unwrap_or_default()),
         Control::MaximizedBackdrop(get, _) => label(maximized_backdrop_choices().into_iter().find(|(v, _)| *v == get(s)).map(|(_, l)| l).unwrap_or_default()),
         Control::Pick(get, _, choices) => label(choices().into_iter().find(|(v, _)| *v == get(s)).map(|(_, l)| l).unwrap_or_else(|| get(s).to_string())),
@@ -2845,9 +2884,9 @@ mod tests {
         // the sections hold what the page promises
         let ids = |sec: Section| g.iter().find(|(s, _)| *s == sec).map(|(_, v)| v.iter().map(|e| e.field).collect::<Vec<_>>()).unwrap();
         assert_eq!(ids(Section::Dock), ["dock_enabled", "dock_size", "dock_merge_left", "dock_side_tall", "dock_position", "dock_edge_gap", "dock_all_monitors", "dock_apps_where", "dock_pins_main_only", "dock_places_main_only", "dock_open_on_clicked_monitor", "dock_start_main_only", "dock_autohide", "dock_autohide_keep_room", "dock_autohide_windows", "dock_autohide_delay", "dock_autohide_slide", "dock_reveal_delay", "dock_autohide_search", "dock_reserve", "dock_fullscreen_ignored_apps", "shell_hide_taskbar", "shell_taskbar_fully_hidden", "dock_minimize_flight", "dock_gap_menu", "dock_gap_click_at_once"]);
-        assert_eq!(ids(Section::Look), ["dock_backdrop_always", "dock_maximized_backdrop", "dock_bar_app_theme", "dock_window_titles", "dock_window_title_size", "dock_backdrop_hide_maximized", "dock_corner_radius", "dock_icon_gap", "dock_labels", "dock_text_color", "dock_windows_font", "dock_active_accent", "dock_magnify", "dock_lively", "dock_animation_speed", "dock_start_grow", "dock_lock_icons", "dock_thin_when_maximized", "dock_keep_thin_on_hover", "dock_thin_when_idle", "dock_compact_when_thin", "dock_middle_low"]);
+        assert_eq!(ids(Section::Look), ["dock_backdrop_always", "dock_maximized_backdrop", "dock_bar_app_theme", "dock_window_titles", "dock_window_title_size", "dock_backdrop_hide_maximized", "dock_corner_radius", "dock_panel_radius", "dock_search_radius", "dock_icon_gap", "dock_labels", "dock_text_color", "dock_windows_font", "dock_active_accent", "dock_magnify", "dock_lively", "dock_animation_speed", "dock_start_grow", "dock_lock_icons", "dock_thin_when_maximized", "dock_keep_thin_on_hover", "dock_thin_when_idle", "dock_compact_when_thin", "dock_middle_low"]);
         assert_eq!(ids(Section::Glass), ["dock_opaque", "dock_opacity", "dock_adaptive_tone", "dock_icon_shadow", "dock_performance"]);
-        assert_eq!(ids(Section::Start), ["dock_apps_left", "dock_left_centre_space", "dock_left_width", "dock_own_start", "dock_start_icon", "dock_start_logo_round", "dock_start_app_overview", "dock_start_recommended", "dock_start_size", "dock_power_skip_confirmation", "shell_win_key", "dock_win_search", "dock_leave_digits", "dock_search", "dock_search_hypersearch", "dock_weather_city", "dock_weather_colors"]);
+        assert_eq!(ids(Section::Start), ["dock_apps_left", "dock_left_centre_space", "dock_left_width", "dock_own_start", "dock_start_icon", "dock_start_logo_round", "dock_start_app_overview", "dock_start_recommended", "dock_start_size", "dock_power_skip_confirmation", "shell_win_key", "dock_win_search", "dock_leave_digits", "dock_search", "dock_search_hypersearch", "dock_search_history", "dock_weather_city", "dock_weather_colors"]);
         assert_eq!(ids(Section::Apps), ["dock_hyperisland", "dock_hyperisland_lock_keys", "dock_hyperisland_hide_music_fullscreen", "dock_hover_previews", "dock_preview_size", "dock_preview_open_ms", "dock_preview_switch_ms", "dock_preview_close_ms", "dock_preview_near", "dock_preview_controls", "dock_preview_middle_close", "dock_middle_click_end_task", "dock_app_menu", "dock_middle_click_close", "dock_attention_bounce", "dock_ignore_attention", "dock_app_badges", "dock_pins_left", "dock_running_divider", "dock_all_desktops", "dock_recent_apps", "dock_hide_recycle_bin", "dock_hide_downloads", "dock_show_task_manager", "dock_task_manager_program", "dock_ignored_apps", "dock_scroll_volume", "dock_scroll_volume_step"]);
         assert_eq!(ids(Section::AltTab), ["shell_own_switcher", "dock_switcher_hover_selects", "dock_switcher_glass", "dock_switcher_leave_grave"]);
         assert_eq!(ids(Section::Keys), ["dock_leave_win_shift_s", "dock_leave_win_v"]);
