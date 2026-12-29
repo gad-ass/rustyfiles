@@ -208,27 +208,69 @@ impl CalModel {
     }
 }
 
-/// How long the days of another month take to slide in, and how far they come (logical px).
+/// How long the days of another month take to slide in, and how far apart two months stand while they slide (logical px).
 const TURN_MS: f32 = 180.0;
 const TURN_PX: f32 = 28.0;
 
-/// The calendar turns to another month: the days that leave, and the way they go.
+/// The days on their way to the month that is chosen. A turn that comes meanwhile takes the motion over where it is and as fast as it is.
 struct Turn {
-    from: CalModel,
-    later: bool,
+    /// How many months the days still are from the chosen one (below 0: they are at an earlier one), and their speed (months per ms).
+    behind: f32,
+    speed: f32,
     at: Instant,
+    /// The month that leaves, when it is not a neighbour of the chosen one (a click on the title goes back to today from anywhere).
+    from: Option<CalModel>,
 }
 
-/// Where the two months stand `ms` after a turn began: how far down and how opaque, first the one that leaves, then the one that comes.
-/// A later month comes from below, as in Windows' own calendar. `None` when the turn is over.
-fn turn_frame(ms: f32, later: bool) -> Option<[(f32, f32); 2]> {
-    let t = ms / TURN_MS;
-    if !(0.0..1.0).contains(&t) {
+impl Turn {
+    /// The distance left and the speed `ms` after it began.
+    fn now(&self, ms: f32) -> (f32, f32) {
+        rf_win::dock::spring::Spring::smooth(TURN_MS).at(self.behind, self.speed, ms)
+    }
+}
+
+/// The months to draw while the days are `behind` months from the chosen one: which one (0: the chosen one), how far down it stands and
+/// how opaque it is. A later month comes from below, as in Windows' own calendar. None: the days have arrived.
+fn turn_frame(behind: f32) -> Option<[(i32, f32, f32); 2]> {
+    if !behind.is_finite() || behind.abs() < 0.004 {
         return None;
     }
-    let (e, way) = (rf_win::dock::spring::curve(t), if later { 1.0 } else { -1.0 });
-    // (the old days are gone before the new ones are half there: two numbers over each other cannot be read)
-    Some([(-way * TURN_PX * e, (1.0 - 2.5 * e).max(0.0)), (way * TURN_PX * (1.0 - e), ((e - 0.2) / 0.8).max(0.0))])
+    let near = behind.floor();
+    // (two numbers over each other cannot be read: halfway both are faint)
+    let one = |k: f32| (k as i32, (k - behind) * TURN_PX, (1.0 - 1.6 * (k - behind).abs()).max(0.0));
+    Some([one(near), one(near + 1.0)])
+}
+
+/// The wheel over the days. With smooth scrolling a notch comes in slices over about 140 ms, so the month turns with the first of them
+/// and not when the notch is whole: it began that much too late.
+#[derive(Default)]
+struct WheelTurn {
+    /// Notches turned one way, and the months that went by for them.
+    turned: f32,
+    months: i32,
+    last: Option<Instant>,
+}
+
+impl WheelTurn {
+    /// This much of a notch is not a turn yet (a finger that rests on a touchpad).
+    const TOUCH: f32 = 0.05;
+    /// After such a pause a turn begins anew. (Longer than the slices of one notch are ever apart, also when frames are slow: each would
+    /// count as a notch of its own. Whole notches need no pause between them.)
+    const PAUSE: Duration = Duration::from_millis(1000);
+
+    /// The months to go by for `notches` more.
+    fn take(&mut self, notches: f32, now: Instant) -> i32 {
+        if !notches.is_finite() || notches == 0.0 {
+            return 0;
+        }
+        if self.turned * notches < 0.0 || self.last.is_none_or(|t| now.saturating_duration_since(t) > Self::PAUSE) {
+            (self.turned, self.months) = (0.0, 0);
+        }
+        self.last = Some(now);
+        self.turned += notches;
+        let due = ((self.turned.abs() - Self::TOUCH).ceil().clamp(0.0, 1200.0) as i32) * self.turned.signum() as i32;
+        due - std::mem::replace(&mut self.months, due)
+    }
 }
 
 /// Milliseconds to the next full second (at least 1, so a timer set from it never shows the old second).
@@ -260,9 +302,8 @@ pub struct CalView {
     /// The day under the pointer (cell index in the grid). The hover look comes from this state and a repaint at once: a style-only
     /// hover waited for the next tick of the seconds (up to a second or two) before it showed.
     hot_day: Option<usize>,
-    /// A part of a wheel notch not used yet (a touchpad turns in small parts).
-    wheel_rest: f32,
-    /// The month before slides away.
+    wheel: WheelTurn,
+    /// The days slide to the chosen month.
     turn: Option<Turn>,
 }
 
@@ -277,7 +318,7 @@ impl CalView {
             anim: None,
             focus: cx.focus_handle(),
             hot_day: None,
-            wheel_rest: 0.0,
+            wheel: WheelTurn::default(),
             turn: None,
             stops: RefCell::new(HashMap::new()),
             model: CalModel::new(calendar::today()),
@@ -351,7 +392,7 @@ impl CalView {
         self._watch = None;
         self._tick = None;
         self.hot_day = None;
-        self.wheel_rest = 0.0;
+        self.wheel = WheelTurn::default();
         self.turn = None;
         cx.notify();
     }
@@ -429,13 +470,26 @@ impl CalView {
 
     // ------------------------------------------------------------------ drawing the parts
 
+    /// How long ago the turn began, ms, at the speed of the animations.
+    fn turn_ms(turn: &Turn, cx: &App) -> f32 {
+        let speed = f32::from(super::plan::animation_speed(cx.try_global::<crate::settings::Settings>())) / 100.0;
+        turn.at.elapsed().as_secs_f32() * 1000.0 * speed
+    }
+
     /// Another day is chosen; when it is in another month the days slide.
     fn choose(&mut self, change: impl FnOnce(&mut CalModel), cx: &mut Context<Self>) {
         let from = self.model;
         change(&mut self.model);
-        let month = |m: &CalModel| (m.chosen.year, m.chosen.month);
-        if month(&from) != month(&self.model) && crate::settings::animations() {
-            self.turn = Some(Turn { from, later: self.model.chosen > from.chosen, at: Instant::now() });
+        let month = |m: &CalModel| m.chosen.year * 12 + i32::from(m.chosen.month);
+        let by = month(&self.model) - month(&from);
+        if by != 0 && crate::settings::animations() {
+            let going = self.turn.take().map(|t| (t.now(Self::turn_ms(&t, cx)), t.from)).filter(|(now, _)| turn_frame(now.0).is_some());
+            let ((behind, speed), far) = going.unwrap_or(((0.0, 0.0), None));
+            self.turn = Some(if by.abs() == 1 && far.is_none() {
+                Turn { behind: behind - by as f32, speed, at: Instant::now(), from: None }
+            } else {
+                Turn { behind: -by.signum() as f32, speed: 0.0, at: Instant::now(), from: Some(from) }
+            });
         }
         cx.notify();
     }
@@ -446,10 +500,13 @@ impl CalView {
             ScrollDelta::Lines(p) => p.y,
             ScrollDelta::Pixels(p) => f32::from(p.y) / 16.0,
         };
-        let notches = rf_win::appvolume::take_notches(&mut self.wheel_rest, rf_win::appvolume::notches_of_lines(lines, rf_win::appvolume::wheel_lines()));
+        let months = -self.wheel.take(rf_win::appvolume::notches_of_lines(lines, rf_win::appvolume::wheel_lines()), Instant::now());
         cx.stop_propagation();
-        if notches != 0 && self.model.can_step(-notches) {
-            self.choose(|m| m.step_month(-notches), cx);
+        // (one by one: the days pass every month on the way)
+        for _ in 0..months.abs().min(20) {
+            if self.model.can_step(months.signum()) {
+                self.choose(|m| m.step_month(months.signum()), cx);
+            }
         }
     }
 
@@ -504,13 +561,22 @@ impl CalView {
             heads = heads.child(div().flex_1().min_w_0().flex().items_center().justify_center().text_xs().text_color(secondary).child(labels.day_short(wd).to_owned()));
         }
         let rows = v_flex().w_full().flex_shrink_0().child(heads);
-        let speed = f32::from(super::plan::animation_speed(cx.try_global::<crate::settings::Settings>())) / 100.0;
-        let turn = self.turn.as_ref().and_then(|t| Some((t, turn_frame(t.at.elapsed().as_secs_f32() * 1000.0 * speed, t.later)?)));
-        let Some((t, [(old_y, old_o), (new_y, new_o)])) = turn else { return rows.child(self.render_days(look, &self.model, true, cx)).into_any_element() };
+        let turn = self.turn.as_ref().and_then(|t| Some((t, turn_frame(t.now(Self::turn_ms(t, cx)).0)?)));
+        let Some((t, months)) = turn else { return rows.child(self.render_days(look, &self.model, true, cx)).into_any_element() };
         window.request_animation_frame();
-        let old = div().absolute().top(px(old_y)).left_0().w_full().opacity(old_o).child(self.render_days(look, &t.from, false, cx));
-        let new = div().relative().top(px(new_y)).w_full().opacity(new_o).child(self.render_days(look, &self.model, true, cx));
-        rows.child(div().relative().w_full().overflow_hidden().child(div().id("cal-old").absolute().top_0().left_0().size_full().child(old)).child(new)).into_any_element()
+        let mut days = div().relative().w_full().h(px(6.0 * CELL_H)).overflow_hidden();
+        for (by, y, opacity) in months.into_iter().filter(|(by, _, opacity)| *by == 0 || *opacity > 0.0) {
+            let mut month = self.model;
+            match t.from {
+                Some(from) if by != 0 => month = from,
+                _ => month.step_month(by),
+            }
+            let sheet = div().absolute().top(px(y)).left_0().w_full().opacity(opacity).child(self.render_days(look, &month, by == 0, cx));
+            // (an id of its own for the month that leaves: the two have the same days' ids. The chosen one keeps its own, so that a click
+            // that begins during the slide and ends after it counts)
+            days = if by == 0 { days.child(sheet) } else { days.child(div().id("cal-old").absolute().top_0().left_0().size_full().child(sheet)) };
+        }
+        rows.child(days).into_any_element()
     }
 
     /// The six weeks of a month. `live`: they take the pointer (the month that leaves does not).
@@ -766,7 +832,7 @@ impl Render for CalView {
 #[cfg(test)]
 mod tests {
     // (not `use super::*`: that would bring GPUI's own `test` attribute in and take the place of the built-in one)
-    use super::{CalModel, FeedDay, calendar_lang, feed_colours, height, marks, ms_to_next_second, share_lines, turn_frame, TURN_MS, TURN_PX};
+    use super::{CalModel, FeedDay, calendar_lang, feed_colours, height, marks, ms_to_next_second, share_lines, turn_frame, Turn, WheelTurn, TURN_MS, TURN_PX};
     use rf_win::dock::calendar::{CalendarLocale, Date, Key};
 
     fn d(y: i32, m: u8, day: u8) -> Date {
@@ -867,13 +933,42 @@ mod tests {
 
     #[test]
     fn a_later_month_comes_from_below_and_an_earlier_one_from_above() {
-        let [old, new] = turn_frame(0.0, true).unwrap();
-        assert_eq!((old, new), ((-0.0, 1.0), (TURN_PX, 0.0)), "it begins with the month that was there");
-        let [old, new] = turn_frame(TURN_MS / 3.0, true).unwrap();
-        assert!(old.0 < 0.0 && new.0 > 0.0, "both go up");
-        let [old, new] = turn_frame(TURN_MS / 3.0, false).unwrap();
-        assert!(old.0 > 0.0 && new.0 < 0.0, "both go down");
-        assert!(turn_frame(TURN_MS, true).is_none(), "and it ends");
+        assert_eq!(turn_frame(-1.0).unwrap(), [(-1, 0.0, 1.0), (0, TURN_PX, 0.0)], "it begins with the month that was there");
+        let [old, new] = turn_frame(-0.6).unwrap();
+        assert!((old.0, new.0) == (-1, 0) && old.1 < 0.0 && new.1 > 0.0, "a later month: both go up");
+        let [new, old] = turn_frame(0.6).unwrap();
+        assert!((new.0, old.0) == (0, 1) && old.1 > 0.0 && new.1 < 0.0, "an earlier one: both go down");
+        assert!(turn_frame(0.0).is_none() && turn_frame(0.003).is_none() && turn_frame(f32::NAN).is_none(), "and it ends");
+    }
+
+    /// The next notch comes while the days are still on their way: they go on from where they are, as fast as they are.
+    #[test]
+    fn a_turn_takes_over_the_motion_of_the_one_before() {
+        let start = |behind, speed| Turn { behind, speed, at: std::time::Instant::now(), from: None };
+        let (left, speed) = start(-1.0, 0.0).now(60.0);
+        assert!((-1.0..0.0).contains(&left) && speed > 0.0);
+        let next = start(left - 1.0, speed);
+        let (a, _) = next.now(1.0);
+        assert!((a - (left - 1.0) - speed).abs() < 0.002, "no jump and no stop: {a}");
+        assert!(next.now(TURN_MS * 2.0).0.abs() < 0.004, "and it arrives");
+    }
+
+    #[test]
+    fn the_month_turns_with_the_first_slice_of_a_notch() {
+        use std::time::{Duration, Instant};
+        let (mut w, t) = (WheelTurn::default(), Instant::now());
+        let at = |ms| t + Duration::from_millis(ms);
+        // a notch as smooth scrolling hands it over
+        assert_eq!(w.take(0.2, at(0)), 1);
+        assert_eq!((w.take(0.5, at(16)), w.take(0.29, at(32)), w.take(0.01, at(48))), (0, 0, 0), "one notch is one month");
+        assert_eq!(w.take(0.2, at(60)), 1, "the next one at once as well");
+        assert_eq!(w.take(-0.2, at(70)), -1, "the other way: at once, whatever was left");
+        assert_eq!(w.take(1.0, at(80)), 1);
+        assert_eq!(w.take(3.0, at(90)), 3, "without smooth scrolling whole notches come");
+        assert_eq!((w.take(0.02, at(2000)), w.take(0.02, at(2010)), w.take(0.02, at(2020))), (0, 0, 1), "a touchpad's small parts add up");
+        assert_eq!((w.take(f32::NAN, at(2030)), w.take(0.0, at(2030))), (0, 0));
+        // frames 300 ms apart: the slices of a notch are still one notch, and the next one counts
+        assert_eq!((w.take(0.78, at(4000)), w.take(0.2, at(4300)), w.take(0.02, at(4600)), w.take(0.78, at(4900))), (1, 0, 0, 1));
     }
 
     #[test]
