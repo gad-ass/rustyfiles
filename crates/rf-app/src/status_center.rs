@@ -2865,7 +2865,13 @@ fn delete_now(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, his
                 Ok(true)
             } else {
                 retitle_if_refused(&rest, &t, refused);
-                fileops::delete_tracked(&rest, false, t.clone())
+                let started = std::time::Instant::now();
+                let r = fileops::delete_tracked(&rest, false, t.clone());
+                // (with a question of Windows' on the screen this is the user's time too)
+                if started.elapsed() >= std::time::Duration::from_secs(2) {
+                    log::warn!("recycle: Windows' engine took {} ms for {} item(s)", started.elapsed().as_millis(), rest.len());
+                }
+                r
             }
         } else {
             if !permanent {
