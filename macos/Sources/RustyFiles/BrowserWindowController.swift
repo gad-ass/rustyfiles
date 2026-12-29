@@ -13,6 +13,7 @@ final class BrowserTab {
             error = nil
             performance = ""
             cachedInfo = nil
+            fromWatch = false
         }
     }
 
@@ -793,12 +794,15 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
     /// `t` changed: shown again where it is shown (and the chrome, when it has the keyboard).
     private func refreshPane(_ t: BrowserTab) {
         guard let l = listFor(t) else { return }
+        let hadKeyboard = l.isFocused
         show(t, in: l)
         if t === tab {
             watch()
             updateChrome()
             // a search started while typing in the box must not take the cursor away from it
-            if !(AppSettings.searchWhileTyping && navBar.omnibar.mode == .filter) { l.focus() }
+            // (nor may a change made on disk: a download would take it every second. The list that had it keeps it,
+            // also when Adaptive went from rows to tiles)
+            if !(AppSettings.searchWhileTyping && navBar.omnibar.mode == .filter), !t.fromWatch || hadKeyboard { l.focus() }
         } else {
             // the other pane went elsewhere: its watch follows it
             watch()
