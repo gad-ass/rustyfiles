@@ -3388,15 +3388,6 @@ impl FolderView {
         self.load(cx);
     }
 
-    /// Replaces the current history entry with `to` instead of pushing a new step (used when returning a pane from a
-    /// temporary Home detour after a drive stays, issue 5738).
-    pub fn replace_location(&mut self, to: Location, cx: &mut Context<Self>) {
-        self.remember_scroll();
-        self.history.replace_current(to);
-        self.filter.query.clear();
-        self.load(cx);
-    }
-
     /// Goes to a place chosen outside this list and its columns: in the sidebar, the address bar, the bookmarks or the other pane.
     /// The Columns view can start there (Settings → `column_view_start_at_folder`, issue 5478), while a folder opened in the list
     /// keeps the columns before it.
@@ -4784,6 +4775,37 @@ impl FolderView {
     /// for a place that is never watched, and for a folder that shows an error of its own instead of its items.
     pub(crate) fn not_watched(&self) -> Option<&NotWatched> {
         self.watch_trouble.as_ref().filter(|n| self.error.is_none() && !self.is_search() && self.location().path() == Some(n.folder.as_path()))
+    }
+
+    /// The pane's drive was asked for (an eject, or a lock that may come to nothing): everything here that holds the drive stops
+    /// and the pane stays where it is (issue 5738: it went Home for 20 s for a drive that never left). See [`Self::resume_on_drive`].
+    pub(crate) fn let_go_of_drive(&mut self) {
+        self._watch = None;
+        self._watch_task = None;
+        self.watch_trying = false;
+        // (a later retry of the watcher sees another generation and gives up)
+        self.watch_gen += 1;
+        self.watch_trouble = None;
+        for (b, _) in self.size_batches.drain(..) {
+            b.cancel();
+        }
+        self.size_queue.clear();
+        // (the sizes not finished are measured again when the list asks)
+        self.folder_sizes.retain(|_, s| matches!(s, DirSize::Done(_)));
+        if self.loading {
+            self.cancel.store(true, Ordering::Relaxed);
+            self._load_task = None;
+        }
+    }
+
+    /// The drive stayed: the folder is watched again, and read again for what changed meanwhile.
+    pub(crate) fn resume_on_drive(&mut self, cx: &mut Context<Self>) {
+        if self.loading {
+            self.load(cx);
+        } else {
+            self.watch_schedule = Default::default();
+            self.try_watch(true, cx);
+        }
     }
 
     fn start_watch(&mut self, cx: &mut Context<Self>) {
@@ -8370,12 +8392,18 @@ impl FolderView {
             None => (visual, drawn_px, pic),
         };
         let visual = faded(visual, dim, drawn_px);
-        // a video's thumbnail looked like a picture's: a small play mark in its corner (issue 452)
+        // a video's thumbnail looked like a picture's: a small play mark in its corner (issue 452). A GIF can have it too, by a
+        // switch of its own.
+        let gif = !e.is_dir() && &*e.ext == "gif";
         let (badge, corner) = {
             let s = cx.global::<crate::settings::Settings>();
-            (s.video_badge, s.video_badge_corner)
+            if cat == icons::Category::Video {
+                (s.video_badge, s.video_badge_corner)
+            } else {
+                (gif && s.gif_badge, s.gif_badge_corner)
+            }
         };
-        let visual = if is_thumb && cat == icons::Category::Video && style != GridStyle::List && badge {
+        let visual = if is_thumb && style != GridStyle::List && badge {
             // the corner's mark: small, in the bottom-left corner of the picture itself (the picture is centred in the square box)
             let (mark, at) = if corner {
                 let mark = (visual_px * 0.16).max(px(14.));
@@ -8763,7 +8791,7 @@ impl FolderView {
             .overflow_hidden()
             .rounded(px(4.))
             .child(div().size_full().when(dim, |d| d.opacity(0.6)).child(visual))
-            .when(cat == Category::Video, |d| {
+            .when(cat == Category::Video || (&*self.entries[ei as usize].ext == "gif" && !self.entries[ei as usize].is_dir() && cx.global::<crate::settings::Settings>().gif_badge), |d| {
                 d.child(
                     div()
                         .absolute()
@@ -10745,9 +10773,23 @@ impl FolderView {
         self.reselect_renamed = true;
     }
 
+    /// The items shown in this folder, for a search on another thread: the listing, and the places in it that are visible.
+    pub(crate) fn shown_entries(&self) -> (Arc<Vec<Entry>>, Vec<u32>) {
+        (self.entries.clone(), self.visible.clone())
+    }
+
     /// Selects `name` and scrolls to it: now when the folder is listed, or once it is.
     pub(crate) fn select_now(&mut self, name: String, cx: &mut Context<Self>) {
         self.set_reselect(name);
+        if !self.loading {
+            self.apply_reselect(cx);
+        }
+        cx.notify();
+    }
+
+    /// [`Self::select_now`] for several: the ones that are listed.
+    pub(crate) fn select_names_now(&mut self, names: Vec<String>, cx: &mut Context<Self>) {
+        self.reselect_many = Some((names, Instant::now()));
         if !self.loading {
             self.apply_reselect(cx);
         }
@@ -14094,7 +14136,7 @@ impl FolderView {
                                             } else {
                                                 String::new()
                                             }))
-                                            .when(!cloud_mount && !d.no_media && d.total > 0, |r| r.child(div().flex_shrink_0().child(format!("{}%", (frac * 100.).round() as u32)))),
+                                            .when(!cloud_mount && !d.no_media && d.total > 0, |r| r.child(div().flex_shrink_0().child(crate::i18n::pct((frac * 100.).round())))),
                                     ),
                             )
                             // where the space goes, as its own tab (the card itself opens the drive)
@@ -16684,36 +16726,61 @@ pub(crate) fn open_in_background_sorted(path: PathBuf, key: SortKey, ascending: 
     }
     // (the window clicked in owns the open, so Windows can show its download window for an online-only file: issue 4867)
     let owner = rf_win::shell::own_foreground_window();
+    let (send, receive) = futures::channel::oneshot::channel();
+    // (a thread of its own, not the background pool: a download or the shell's own question can hold it for minutes)
     std::thread::spawn(move || {
-        rf_win::shell::set_open_owner(owner);
-        // FTP: download to a temp copy, then open that
-        let own = !rf_win::ftp::is_remote(&path);
-        let path = if !own {
-            let name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
-            // (an SFTP server's name may be one Windows reads as a device, CON, or cuts short, `a.`: such a file is not opened)
-            if rf_win::sftp::is_sftp(&path) && !rf_win::sftp::local_name_ok(&name.to_string_lossy()) {
-                log::warn!("sftp open {path:?}: the name cannot be a file's name on Windows");
-                return;
+        let failed = (move || {
+            rf_win::shell::set_open_owner(owner);
+            // FTP: download to a temp copy, then open that
+            let own = !rf_win::ftp::is_remote(&path);
+            let path = if !own {
+                let name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+                // (an SFTP server's name may be one Windows reads as a device, CON, or cuts short, `a.`: such a file is not opened)
+                if rf_win::sftp::is_sftp(&path) && !rf_win::sftp::local_name_ok(&name.to_string_lossy()) {
+                    log::warn!("sftp open {path:?}: the name cannot be a file's name on Windows");
+                    return None;
+                }
+                let dir = remote_open_dir(&path);
+                let _ = std::fs::create_dir_all(&dir);
+                let local = dir.join(name);
+                if let Err(e) = rf_win::remote::download(&path.to_string_lossy(), &local) {
+                    log::warn!("ftp download {path:?}: {e}");
+                    return None;
+                }
+                local
+            } else {
+                path
+            };
+            // (with the user's own program for the file's type when there is one: Settings > File types)
+            match rf_win::openrules::open_in_order(&path, key, ascending) {
+                // (the user's own file, not a copy fetched to be shown: it is one of the recent files now)
+                Ok(_) if own && path.is_file() => {
+                    rf_win::shell::note_recent(&path);
+                    None
+                }
+                Ok(_) => None,
+                Err(e) => {
+                    log::warn!("open {path:?}: {e}");
+                    if rf_win::shell::cancelled(&e) {
+                        return None;
+                    }
+                    let title = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
+                    Some((title, format!("{e:#}")))
+                }
             }
-            let dir = remote_open_dir(&path);
-            let _ = std::fs::create_dir_all(&dir);
-            let local = dir.join(name);
-            if let Err(e) = rf_win::remote::download(&path.to_string_lossy(), &local) {
-                log::warn!("ftp download {path:?}: {e}");
-                return;
-            }
-            local
-        } else {
-            path
-        };
-        // (with the user's own program for the file's type when there is one: Settings > File types)
-        match rf_win::openrules::open_in_order(&path, key, ascending) {
-            // (the user's own file, not a copy fetched to be shown: it is one of the recent files now)
-            Ok(_) if own && path.is_file() => rf_win::shell::note_recent(&path),
-            Ok(_) => {}
-            Err(e) => log::warn!("open {path:?}: {e}"),
+        })();
+        if let Some(failed) = failed {
+            let _ = send.send(failed);
         }
     });
+    cx.spawn(async move |cx| {
+        if let Ok((title, msg)) = receive.await {
+            let _ = cx.update(|cx| {
+                crate::status_center::start(cx, title, move |_| Err(anyhow::anyhow!(msg)));
+            });
+        }
+    })
+    .detach();
 }
 
 impl Render for FolderView {

@@ -386,11 +386,14 @@ fn windows_only(name: &str) -> bool {
         "hypersnip_snip",
         "hypertask_key",
         "look_f3d",
+        "menu_programs_no_open_with",
         "mount_disk_images_on_open",
         "quick_search_win_key",
         "seasonal_decor_no_dock",
         "seasonal_desktop_snow",
         "space_seer",
+        "start_search_history",
+        "teracopy_in_drop_menu",
     ];
     BEGINNINGS.iter().any(|b| name.starts_with(b)) || NAMES.contains(&name)
 }

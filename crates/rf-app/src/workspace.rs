@@ -39,6 +39,8 @@ mod device_preview;
 mod address_cmd;
 #[cfg(target_os = "linux")]
 pub(crate) use address_cmd::network_trouble;
+#[cfg(target_os = "linux")]
+pub(crate) use address_cmd::OpenConnected;
 // folders of network shares pinned by their address (issue 6358)
 #[path = "network_pin.rs"]
 pub(crate) mod network_pin;
@@ -1029,8 +1031,8 @@ pub struct Workspace {
     preview_narrow_float: bool,
     /// Space: big preview of the focused item over the file list.
     quick_look: Option<Entity<Preview>>,
-    /// Panes sent Home because their drive was to be removed: letter, pane, folder and when (issue 5738).
-    moved_off: Vec<(char, WeakEntity<FolderView>, Location, std::time::Instant)>,
+    /// Panes whose watchers stopped because their drive was asked for: letter, pane and folder (issue 5738).
+    held_off: Vec<(char, WeakEntity<FolderView>, Location)>,
     shelf: Entity<crate::shelf_view::ShelfView>,
     shelf_open: bool,
     address: Entity<InputState>,
@@ -1134,6 +1136,9 @@ pub struct Workspace {
     /// The saved session this window holds (opened from it, or saved under it): its name stands at the far left of the tabs, so the
     /// workspace is known at a glance (a Reddit suggestion, 2026-11-18). Shown only while a session of that name is saved.
     session_name: Option<String>,
+    /// Whether this window may write the saved session (issue 7521): only a window that restored it, or one opened
+    /// when no session was saved. A window opened at one asked place must not replace the saved tabs with its own.
+    may_save_session: bool,
     session_label_cache: Option<SessionLabelCache>,
     palette: Option<Entity<crate::command_palette::CommandPalette>>,
     dialog: Option<AnyView>,
@@ -1555,8 +1560,9 @@ pub fn on_drive(path: &std::path::Path, letter: char) -> bool {
 }
 
 /// Windows asks to eject `letter` ("Safely remove", eject from our sidebar or Explorer): every
-/// window lets go of it — panes on that drive go Home (their folder watchers, size walks and
-/// listings stop), its previews close, queued thumbnails are dropped.
+/// window lets go of it — panes on that drive stop their folder watchers, size walks and
+/// listings, its previews close, queued thumbnails are dropped. The panes stay where they are
+/// until the drive is really gone ([`drive_gone`], issue 5738).
 pub fn release_drive(letter: char, cx: &mut App) {
     // the name index too: a drive with no change journal (exFAT) is followed with a watcher on its root, which held it (issue 622)
     rf_win::indexer::release_drive(letter);
@@ -1567,8 +1573,18 @@ pub fn release_drive(letter: char, cx: &mut App) {
     }
 }
 
-/// Drive `letter` was let go of and is still there (a removal that was only asked about, or failed): the panes that went Home
-/// for it return to their folders (issue 5738).
+/// Drive `letter` left the system: it is let go of, and the panes on it go Home.
+pub fn drive_gone(letter: char, cx: &mut App) {
+    release_drive(letter, cx);
+    let list = cx.try_global::<OpenWorkspaces>().map(|g| g.0.clone()).unwrap_or_default();
+    for (handle, ws) in list {
+        let Some(ws) = ws.upgrade() else { continue };
+        let _ = handle.update(cx, |_, _, cx| ws.update(cx, |w, cx| w.drive_gone(letter, cx)));
+    }
+}
+
+/// Drive `letter` was let go of and is still there (a removal that was only asked about, or failed): the panes on it watch
+/// their folders again (issue 5738).
 pub fn restore_drive(letter: char, cx: &mut App) {
     let list = cx.try_global::<OpenWorkspaces>().map(|g| g.0.clone()).unwrap_or_default();
     for (handle, ws) in list {
@@ -1773,6 +1789,16 @@ pub(crate) fn active_folder(cx: &App) -> Option<PathBuf> {
     None
 }
 
+/// The folder view with the keyboard, while a rustyfiles window (not an Open / Save dialog's) is the one in front and shows a folder:
+/// what HyperSearch's commands work on.
+pub(crate) fn folder_in_front(cx: &App) -> Option<Entity<FolderView>> {
+    let front = cx.active_window()?.window_id();
+    let ws = cx.try_global::<OpenWorkspaces>()?.0.iter().find(|(h, _)| h.window_id() == front)?.1.upgrade()?;
+    let ws = ws.read(cx);
+    let view = ws.active_tab().clone();
+    (ws.picker.is_none() && matches!(view.read(cx).location(), Location::Path(_)) && view.read(cx).location().path().is_some()).then_some(view)
+}
+
 /// The folders open in the tabs of rustyfiles' windows (not an Open / Save dialog's), each once, in the order of the windows and their
 /// tabs. Issue 226: the dialog offers them as tabs of its own, one click away.
 #[cfg(windows)]
@@ -1889,6 +1915,8 @@ pub const PROPERTIES_PREFIX: &str = "\u{1}properties:";
 /// A second launch on a shell folder (a phone, Network…) reaches the running window as this
 /// prefix plus the folder's parsing name (and, in a saved session, a tab and its name).
 pub const SHELL_PREFIX: &str = "rustyfiles-shell:";
+/// HyperSearch hands its words over: a tab that searches every drive for them.
+pub const SEARCH_PREFIX: &str = "\u{1}search:";
 
 /// How a tab is kept in the saved session: a folder's path, a search's folder, the Recycle Bin,
 /// Downloads, Settings and shell folders (a phone…) by name; other places come back as Home ("").
@@ -2159,6 +2187,10 @@ pub fn parse_launch(msg: &str) -> (Location, Option<String>) {
     }
     if let Some(loc) = Location::from_shell_name(m) {
         return (loc, None);
+    }
+    if let Some(query) = m.strip_prefix(SEARCH_PREFIX) {
+        // (an empty root: every indexed drive)
+        return (Location::Search { root: PathBuf::new(), query: query.to_string() }, None);
     }
     // a shell folder named by its parsing name (a phone's folder, as the Status Center's "Open destination" hands it): not a path
     if m.starts_with("::") {
@@ -2600,6 +2632,16 @@ impl From<Option<Location>> for WindowStart {
 
 pub(crate) fn can_restore_win_e_session(prefs: &crate::settings::Settings) -> bool {
     prefs.run_in_background && prefs.startup == crate::settings::StartupPref::Continue && !prefs.session_tabs.is_empty()
+}
+
+/// Whether a window may write the saved session (issue 7521). A window that restored the saved tabs owns them and
+/// keeps them current. A window opened at one asked place (the Recycle Bin from the desktop) never restored them,
+/// so its own tabs must not replace the saved ones: they come back on the next plain start instead. When nothing
+/// was saved there is nothing to lose, and the first window may start the session. And when rustyfiles does not start with the saved
+/// tabs (`continues` is false) no window restores them, so every window keeps them current, as before: "Use the tabs open now" in
+/// Settings reads them.
+fn may_save_session(restored_saved: bool, had_saved: bool, continues: bool) -> bool {
+    restored_saved || !had_saved || !continues
 }
 
 /// Bounded cache of verified configured startup/new-tab folder paths so Win+E, startup, and
@@ -3067,7 +3109,7 @@ pub fn show_in_folder_from(from: AnyWindowHandle, file: &Path, cx: &mut App) {
 }
 
 /// Puts a search at the front of the remembered ones (once, whatever its case; ten are kept).
-fn remember_search(history: &mut Vec<String>, q: &str) {
+pub(crate) fn remember_search(history: &mut Vec<String>, q: &str) {
     let q = q.trim();
     if q.is_empty() {
         return;
@@ -3791,7 +3833,7 @@ impl Workspace {
             #[cfg(windows)]
             device_preview: None,
             quick_look: None,
-            moved_off: Vec::new(),
+            held_off: Vec::new(),
             preview_open: prefs.preview_open,
             preview_no_room: false,
             preview_narrow_float: false,
@@ -3855,6 +3897,7 @@ impl Workspace {
             preview_dock: preview_dock::Dock::new(prefs.preview_height),
             _width_save: None,
             session_name: None,
+            may_save_session: false,
             session_label_cache: None,
             palette: None,
             dialog: None,
@@ -3928,6 +3971,8 @@ impl Workspace {
         };
         // (tabs to open as they were: a window from before a restart, or a session asked for by name, see `open_named_session`)
         let mut saved = None;
+        let restart_window = matches!(start, WindowStart::Saved(_));
+        let restore_and_add = matches!(start, WindowStart::RestoreAndAdd(_));
         let (start, extra_tab) = match start {
             WindowStart::Default => (None, None),
             WindowStart::At(loc) => (Some(loc), None),
@@ -3940,6 +3985,14 @@ impl Workspace {
         if start.is_none() && saved.is_none() {
             saved = PENDING_NAMED.lock().unwrap().take();
         }
+        // (issue 7521) a named session and a single asked place are not the saved session: neither may write over it
+        let restored_saved = restart_window
+            || (restore_and_add && saved.is_none())
+            || (start.is_none()
+                && saved.is_none()
+                && prefs.startup == crate::settings::StartupPref::Continue
+                && !prefs.session_tabs.is_empty());
+        this.may_save_session = may_save_session(restored_saved, !prefs.session_tabs.is_empty(), prefs.startup == crate::settings::StartupPref::Continue);
         match (start, saved) {
             (Some(loc), _) => {
                 let select = START_SELECT.lock().unwrap().take();
@@ -4253,12 +4306,15 @@ impl Workspace {
         let views: Vec<_> = self.tabs.iter().flat_map(|t| std::iter::once(&t.left).chain(t.right.as_ref())).cloned().collect();
         let places = views.iter().filter_map(|v| v.update(cx, |v, _| v.kept_place())).collect();
         cx.set_global(SessionScrolls(places));
+        let may_save = self.may_save_session;
         cx.update_global::<crate::settings::Settings, _>(|s, _| {
-            s.session_tabs = tabs;
-            s.session_panes = panes;
-            s.session_tab_marks = marks;
-            s.session_tab_used = used;
-            s.session_active = active;
+            if may_save {
+                s.session_tabs = tabs;
+                s.session_panes = panes;
+                s.session_tab_marks = marks;
+                s.session_tab_used = used;
+                s.session_active = active;
+            }
             if let Some(placement) = placement {
                 placement.apply(s);
             }
@@ -4600,8 +4656,8 @@ impl Workspace {
             #[cfg(target_os = "linux")]
             FolderEvent::ConnectNetwork(uri, open) => {
                 // (GVfs signs in to each share anew: the password its server accepted is tried before asking for one again)
-                let password = emitter.read(cx).share_password(uri);
-                this.connect_network_place(uri.clone(), password, open.map(|open| (emitter.downgrade(), open)), window, cx)
+                let login = emitter.read(cx).share_password(uri).map(|password| (String::new(), password));
+                this.connect_network_place(uri.clone(), login, open.map(|open| (emitter.downgrade(), open)), window, cx)
             }
             FolderEvent::ToOtherPane(kind, paths) => {
                 if let Some(other) = this.other_pane(emitter) {
@@ -6135,28 +6191,13 @@ impl Workspace {
     fn release_drive(&mut self, letter: char, cx: &mut Context<Self>) {
         let views: Vec<Entity<FolderView>> =
             self.tabs.iter().flat_map(|t| std::iter::once(t.left.clone()).chain(t.right.clone())).collect();
-        let now = std::time::Instant::now();
-        // Refresh the timestamp of panes still sitting on Home from an earlier release of this drive,
-        // and drop entries whose pane moved elsewhere so repeated locks do not expire them (issue 5738).
-        self.moved_off.retain_mut(|(l, weak, _, at)| {
-            if *l != letter {
-                return true;
-            }
-            let Some(v) = weak.upgrade() else { return false };
-            if *v.read(cx).location() == Location::Home {
-                *at = now;
-                true
-            } else {
-                false
-            }
-        });
-        let mut moved = false;
         for v in views {
-            let here = v.read(cx).location().path().is_some_and(|p| on_drive(p, letter));
-            if here {
-                self.moved_off.push((letter, v.downgrade(), v.read(cx).location().clone(), now));
-                v.update(cx, |v, cx| v.navigate(Location::Home, cx));
-                moved = true;
+            let at = v.read(cx).location().clone();
+            if at.path().is_some_and(|p| on_drive(p, letter)) {
+                let weak = v.downgrade();
+                self.held_off.retain(|(l, w, _)| *l != letter || *w != weak);
+                self.held_off.push((letter, weak, at));
+                v.update(cx, |v, _| v.let_go_of_drive());
             }
         }
         self.close_quick_look(cx);
@@ -6166,17 +6207,29 @@ impl Workspace {
         }
         self.preview.update(cx, |pv, cx| pv.release_drive(letter, cx));
         self.images.update(cx, |c, _| c.cancel_pending());
-        if moved {
-            log::info!("{letter}: is being removed; its panes went Home");
-        }
         cx.notify();
     }
 
+    /// The drive is no longer there: the panes on it go Home.
+    fn drive_gone(&mut self, letter: char, cx: &mut Context<Self>) {
+        self.held_off.retain(|(l, ..)| *l != letter);
+        let views: Vec<Entity<FolderView>> =
+            self.tabs.iter().flat_map(|t| std::iter::once(t.left.clone()).chain(t.right.clone())).collect();
+        let mut moved = false;
+        for v in views {
+            if v.read(cx).location().path().is_some_and(|p| on_drive(p, letter)) {
+                v.update(cx, |v, cx| v.navigate(Location::Home, cx));
+                moved = true;
+            }
+        }
+        if moved {
+            log::info!("{letter}: was removed; its panes went Home");
+        }
+    }
+
     fn restore_drive(&mut self, letter: char, cx: &mut Context<Self>) {
-        let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.moved_off).into_iter().partition(|m| m.0 == letter);
-        self.moved_off = rest;
-        // (an old entry belongs to a removal that did happen: a drive that comes later under the letter is another one)
-        let mine: Vec<_> = mine.into_iter().filter(|m| m.3.elapsed() < std::time::Duration::from_secs(60)).collect();
+        let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.held_off).into_iter().partition(|m| m.0 == letter);
+        self.held_off = rest;
         if mine.is_empty() {
             return;
         }
@@ -6185,12 +6238,12 @@ impl Workspace {
                 .background_executor()
                 .spawn(async move { mine.into_iter().filter(|m| m.2.path().is_some_and(Path::is_dir)).collect::<Vec<_>>() })
                 .await;
-            for (letter, view, to, _) in there {
+            for (letter, view, at) in there {
                 let _ = view.update(cx, |v, cx| {
-                    // (a pane the user has moved on since stays where it is)
-                    if *v.location() == Location::Home {
-                        log::info!("{letter}: stayed; a pane returns to it");
-                        v.replace_location(to, cx);
+                    // (a pane the user has moved on since watches its new folder already)
+                    if *v.location() == at {
+                        log::info!("{letter}: stayed; a pane watches its folder again");
+                        v.resume_on_drive(cx);
                     }
                 });
             }
@@ -11117,7 +11170,7 @@ impl Workspace {
     pub(crate) fn eject_drive(&mut self, letter: char, window: &mut Window, cx: &mut Context<Self>) {
         let places = self.places.clone();
         cx.spawn_in(window, async move |_, cx| {
-            // every window lets go of the drive first (panes on it go Home, their watchers stop), as when Windows asks: the shell's
+            // every window lets go of the drive first (the watchers of its panes stop), as when Windows asks: the shell's
             // own question to us comes back from the eject's thread, and a drive that had just opened in a tab was still held
             // (issue 622: "Rusty Files reports that the drive is in use", while Explorer's eject worked)
             let _ = cx.update(|_, cx| release_drive(letter, cx));
@@ -11180,6 +11233,9 @@ impl Workspace {
             });
             let Ok(Some((rx, label))) = asked else { return };
             if rx.await.unwrap_or(1) != 0 {
+                // the drive stays: its panes are watched again (issue 5738)
+                // (deferred: this window is the one being updated here, and it could not be reached from inside)
+                let _ = cx.update(|_, cx| cx.defer(move |cx| restore_drive(letter, cx)));
                 return;
             }
             let done = cx.background_executor().spawn(async move { crate::admin_helper::usb_stop(letter) }).await;
@@ -11193,6 +11249,7 @@ impl Workspace {
                     places.update(cx, |pl, cx| pl.refresh(cx));
                 }
                 Err(e) => {
+                    cx.defer(move |cx| restore_drive(letter, cx));
                     log::warn!("sidebar: {letter}: force stop failed: {e}");
                     if !e.is_empty() {
                         crate::prompt::notice(crate::i18n::t("Güvenle çıkar"), e, window, cx);
@@ -14570,13 +14627,16 @@ fn ask_drop(sources: Vec<PathBuf>, dest: PathBuf, after: Box<dyn FnOnce(Vec<Path
     if allowed & gpui_platform_windows::dnd_hint::MOVE != 0 {
         items.push(item(t!("Buraya taşı"), L::Scissors, (false, true, false)));
     }
+    let own_rows = items.len();
+    let teracopy_wanted = cx.global::<crate::settings::Settings>().teracopy_in_drop_menu;
     if allowed & gpui_platform_windows::dnd_hint::LINK != 0 && !rf_win::ftp::is_remote(&dest) {
         items.push(item(t!("Kısayolları burada oluştur"), L::Link, (false, false, true)));
     }
     // A mapped drive may take seconds to answer a directory check.
     let probe = cx.background_spawn(async move {
         let labels = drop_extract_labels(&sources, &dest);
-        (sources, dest, labels)
+        let teracopy = if teracopy_wanted { teracopy_for(&sources, &dest) } else { None };
+        (sources, dest, labels, teracopy)
     });
     // The drop is handled while our own drag may still be ending on its thread. The menu waits for that thread to part from the
     // window input and then for one more frame. A menu opened sooner is closed by the parting (issue 2714).
@@ -14588,7 +14648,24 @@ fn ask_drop(sources: Vec<PathBuf>, dest: PathBuf, after: Box<dyn FnOnce(Vec<Path
         cx.background_executor().timer(std::time::Duration::from_millis(16)).await;
         // The window is back in the map after the drag. Record it before the pointer can move during the probe.
         let Some((handle, at)) = cx.update(window_under_cursor) else { return };
-        let (sources, dest, labels) = probe.await;
+        let (sources, dest, labels, teracopy) = probe.await;
+        // TeraCopy's rows, under the two of our own that they stand beside (issues 3930 and 615)
+        if let Some(exe) = teracopy {
+            use rf_win::fileops::Transfer;
+            let row = |label: &'static str, icon: L, kind: Transfer| {
+                let (exe, sources, dest, after) = (exe.clone(), sources.clone(), dest.clone(), after.clone());
+                fluent_menu::Item::action(label, MenuIcon::Lucide(icon), move |window, cx| {
+                    let Some(after) = after.borrow_mut().take() else { return };
+                    hand_to_teracopy(exe.clone(), kind, sources.clone(), dest.clone(), after, window, cx);
+                })
+            };
+            let mut rows = vec![row(t!("TeraCopy ile buraya kopyala"), L::Copy, Transfer::Copy)];
+            // (a move to where the items are is nothing, as it is for "Move here")
+            if allowed & gpui_platform_windows::dnd_hint::MOVE != 0 && !rf_win::dnd::is_invalid_drop(&sources, &dest) {
+                rows.push(row(t!("TeraCopy ile buraya taşı"), L::Scissors, Transfer::Move));
+            }
+            items.splice(own_rows..own_rows, rows);
+        }
         if let Some((here_label, named_label)) = labels {
             items.push(fluent_menu::Item::Separator);
             let (s1, d1) = (sources.clone(), dest.clone());
@@ -14605,6 +14682,57 @@ fn ask_drop(sources: Vec<PathBuf>, dest: PathBuf, after: Box<dyn FnOnce(Vec<Path
             let _ = handle.update(cx, |_, window, cx| {
                 fluent_menu::show(fluent_menu::Menu { quick: Vec::new(), items }, at, window, cx);
             });
+        });
+    })
+    .detach();
+}
+
+/// TeraCopy's program, when it is installed and can be given this drop. Not for items under TEMP: those are another program's (an
+/// archiver's, a browser's) or were taken out of an archive for this drag, and may be gone before TeraCopy comes to them.
+#[cfg(windows)]
+fn teracopy_for(sources: &[PathBuf], dest: &Path) -> Option<PathBuf> {
+    // (TEMP can be written short or long, see `hold_archiver_drop`)
+    let temp = std::env::temp_dir();
+    let long = std::fs::canonicalize(&temp).map_or_else(|_| temp.clone(), |c| PathBuf::from(c.to_string_lossy().trim_start_matches(r"\\?\")));
+    if !rf_win::teracopy::takes(sources, dest) || sources.iter().any(|s| s.starts_with(&temp) || s.starts_with(&long)) {
+        return None;
+    }
+    // (inside an archive; the disk is asked only when a name looks like one: a drive that sleeps would hold the menu up)
+    if crate::archive_view::dropped_from_inside(sources) || crate::archive_view::is_browsable_path_by_name(dest) && !dest.is_dir() {
+        return None;
+    }
+    rf_win::teracopy::installed()
+}
+
+/// Gives the drop to TeraCopy, which shows its progress and its questions itself. `after` hears of no items: what TeraCopy has done
+/// by then is not known, and the folder's watcher shows them as they come. The list goes with the old drops, a day later
+/// ([`sweep_old_drops`]).
+#[cfg(windows)]
+fn hand_to_teracopy(
+    exe: PathBuf,
+    kind: rf_win::fileops::Transfer,
+    sources: Vec<PathBuf>,
+    dest: PathBuf,
+    after: Box<dyn FnOnce(Vec<PathBuf>, &mut App)>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let handle = window.window_handle();
+    cx.spawn(async move |cx| {
+        let done = cx
+            .background_spawn(async move {
+                let temp = std::env::temp_dir();
+                sweep_old_drops(&temp);
+                rf_win::teracopy::hand_over(&exe, kind, &sources, &dest, &drops_dir(&temp))
+            })
+            .await;
+        cx.update(|cx| {
+            if let Err(e) = done {
+                log::warn!("drop: TeraCopy did not start: {e:#}");
+                let text = format!("{}: {e}", t!("TeraCopy başlatılamadı"));
+                let _ = handle.update(cx, |_, window, cx| crate::prompt::notice("TeraCopy", text, window, cx));
+            }
+            after(Vec::new(), cx);
         });
     })
     .detach();
@@ -15970,7 +16098,7 @@ impl Render for Workspace {
         // Keep the saved session current (so it survives a crash or forced shutdown).
         let (session, panes, marks) = self.session_now(cx);
         let key = session_key(&session, &panes, &marks);
-        if key != self.last_session && self.picker.is_none() {
+        if key != self.last_session && self.picker.is_none() && self.may_save_session {
             self.last_session = key;
             let used = self.tabs_used(cx);
             let active = self.active;
@@ -17433,6 +17561,27 @@ mod launch_tests {
         prefs.run_in_background = true;
         prefs.session_tabs.clear();
         assert_eq!(launch_window_start(WIN_E_ARG, false, target.clone(), &prefs), WindowStart::At(target));
+    }
+
+    #[test]
+    fn a_window_that_never_restored_the_session_does_not_write_over_it() {
+        use super::may_save_session;
+        // issue 7521, first case: the Recycle Bin window shows only the Recycle Bin and leaves the saved tabs
+        // alone, so the next plain start, which restores them, brings the old tabs back
+        let mut saved = vec![r"C:\Saved".to_string()];
+        assert!(!may_save_session(false, !saved.is_empty(), true));
+        // (the Recycle Bin window closes without saving: `saved` is untouched)
+        assert!(may_save_session(true, !saved.is_empty(), true));
+        assert_eq!(saved, vec![r"C:\Saved".to_string()]);
+        // second case: that normal start opens and closes tabs, and saves the session as before
+        saved = vec![r"C:\Docs".to_string(), r"C:\Pictures".to_string()];
+        assert!(may_save_session(true, !saved.is_empty(), true));
+        assert_eq!(saved.len(), 2);
+        // nothing saved yet: the first window may start the session instead of never saving at all
+        assert!(may_save_session(false, false, true));
+        assert!(may_save_session(true, false, true));
+        // rustyfiles starts with Home or chosen pages: nothing restores the saved tabs, and any window keeps them current
+        assert!(may_save_session(false, true, false));
     }
 
     #[test]
@@ -19178,5 +19327,15 @@ mod dialog_layer_tests {
             assert!((!lays_a_veil(line) || known_veil) && (!layer || known_layer), "workspace.rs:{}: a dialog belongs in `Workspace::dialogs`: {}",
                 n + 1, line.trim());
         }
+    }
+}
+
+#[cfg(test)]
+mod search_message_tests {
+    #[test]
+    fn hypersearchs_words_open_a_search_of_every_drive() {
+        let (loc, select) = super::parse_launch(&format!("{}annual report", super::SEARCH_PREFIX));
+        assert_eq!(loc, super::Location::Search { root: std::path::PathBuf::new(), query: "annual report".into() });
+        assert_eq!(select, None);
     }
 }

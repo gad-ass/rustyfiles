@@ -60,6 +60,13 @@ enum SelfTest {
         }
 
         do {
+            // ⌘W is Close Tab, sent to the window in use: Properties has to answer it
+            PropertiesWindow.show([a])
+            let w = NSApp.windows.first { $0.windowController is PropertiesWindow && $0.isVisible }
+            check(w?.tryToPerform(#selector(BrowserWindowController.closeTab(_:)), with: nil) == true && w?.isVisible == false, "⌘W closes Properties")
+        }
+
+        do {
             let folder = try Folder.open(path: a.path, column: .name, ascending: true, foldersFirst: true, showHidden: false)
             let tab = BrowserTab(url: a)
             tab.folder = folder
@@ -175,6 +182,12 @@ enum SelfTest {
             check(false, "terminal command self-test failed: \(error)")
         }
 
+        let display = ItemDisplay()
+        let unread = FileItem(
+            name: "a.txt", ext: "txt", isDir: false, size: 0, modifiedMs: 0, createdMs: 0, hidden: false, link: false, unread: true)
+        check(display.size(unread).isEmpty && Grouping.title(unread, by: .size, display: display) == String(localized: "Unknown"),
+              "a file whose size is unknown is not shown as an empty one")
+
         let tileItem = TileItem()
         tileItem.tile.hoverPoint = NSPoint(x: 10, y: 10)
         tileItem.tile.hovered = true
@@ -275,6 +288,13 @@ enum SelfTest {
         var crc = CRC32()
         crc.update(Data("123456789".utf8))
         check(crc.value == 0xCBF4_3926, "CRC32 gives the standard check value")
+        check(PropertiesWindow.mode(0, giving: 6, shift: 6, folder: true) == 0o700
+                && PropertiesWindow.mode(0o700, giving: 2, shift: 3, folder: true) == 0o730
+                && PropertiesWindow.mode(0o755, giving: 0, shift: 0, folder: true) == 0o750,
+              "a folder given any access lets the items in it be reached, one given none does not")
+        check(PropertiesWindow.mode(0o644, giving: 6, shift: 3, folder: false) == 0o664
+                && PropertiesWindow.mode(0o755, giving: 4, shift: 6, folder: false) == 0o555,
+              "a file keeps its run bit when its access changes")
         check(PropertiesWindow.normalizedHash(" 0xAB-CD:ef 12 ") == "abcdef12", "a pasted hash is compared without spaces, dashes and 0x")
         let sample = """
             <!DOCTYPE NETSCAPE-Bookmark-file-1>
@@ -736,9 +756,24 @@ enum SelfTest {
                     let plan = Organizer.plan(Organizer.json([rule]), only: nil)
                     check(plan?.steps.count == 2, "organizer plans the two pictures (\(plan?.steps.count ?? -1))")
                     if let plan { Organizer.execute(plan, quiet: true) }
+                    // 9b. what can't go to the Trash is said, and only what went there can be undone
+                    let shut = root.appendingPathComponent("read-only"), loose = root.appendingPathComponent("loose.txt")
+                    let keep = shut.appendingPathComponent("keep.txt")
+                    try? fm.createDirectory(at: shut, withIntermediateDirectories: true)
+                    for u in [keep, loose] { fm.createFile(atPath: u.path, contents: Data("x".utf8)) }
+                    try? fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: shut.path)
+                    let r = FileOps.trashKeepingNoTrash([loose, keep])
+                    check(r.moved.map(\.to) == [loose], "what went to the Trash before an error can still be undone")
+                    let trashList = FileListController()
+                    var said = ""
+                    trashList.onError = { said = $0 }
+                    trashList.trash([keep])
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
                         check(fm.fileExists(atPath: inbox.appendingPathComponent("Pictures/one.jpg").path), "organizer moved the pictures")
                         check(fm.fileExists(atPath: inbox.appendingPathComponent("note.txt").path), "organizer left the text file")
+                        check(said.contains("keep.txt"), "a file that can't go to the Trash is said (\(said))")
+                        check(um.undoMenuItemTitle.contains(String(localized: "Organize")), "a failed Move to Trash leaves nothing to undo")
+                        try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: shut.path)
                         um.undo()
                         check(fm.fileExists(atPath: inbox.appendingPathComponent("one.jpg").path), "undo puts the pictures back")
                         // 10. a paused copy writes nothing until it is resumed (issue 322)
@@ -777,7 +812,7 @@ enum SelfTest {
                             ArchiveDrag.current = nil
                             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
                                 check(fm.fileExists(atPath: d.appendingPathComponent("inner/note.txt").path), "a folder dragged out of an archive arrives whole")
-                                unreadable(root) { links(root) { inside(root) { symlinkBadge(root) { dualPaneMove(root) { closedWindowFreed(root) { besideName(root) { replacedPicture(root) { folderAlias(root) { ownFolderIcon(root) { listWheel(root) { hyperSearch(root) { columnsRows(root) { scrollBars(root) { dropOnPicture(root) { dropInGap(root) { showInOpenTab(root) { searchText(root) { foreignDropPromises(root) { tagDots(root) { renameTarget(root) { finish(root) } } } } } } } } } } } } } } } } } } } } }
+                                unreadable(root) { links(root) { inside(root) { symlinkBadge(root) { dualPaneMove(root) { closedWindowFreed(root) { besideName(root) { replacedPicture(root) { folderAlias(root) { ownFolderIcon(root) { listWheel(root) { hyperSearch(root) { columnsRows(root) { scrollBars(root) { dropOnPicture(root) { dropInGap(root) { showInOpenTab(root) { searchText(root) { foreignDropPromises(root) { tagDots(root) { renameTarget(root) { refusedName(root) { reopenedFolder(root) { keysWhileRenaming(root) { settingsSearch { finish(root) } } } } } } } } } } } } } } } } } } } } } } } } }
                             }
                         }
                         DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
@@ -1080,7 +1115,71 @@ enum SelfTest {
     /// 13. links are checked as links: a folder holding a link to nothing arrives whole on an
     /// APFS image, so its move removes the source, and a copy of it back passes Check copies.
     private static func links(_ root: URL, then done: @escaping () -> Void) {
-        archiveLinks(root) { diskLinks(root, then: done) }
+        archiveLinks(root) { diskLinks(root) { quitting(root, then: done) } }
+    }
+
+    /// 13c. quitting during a copy asks, and waits until what is half copied is gone.
+    private static func quitting(_ root: URL, then done: @escaping () -> Void) {
+        let fm = FileManager.default
+        let big = root.appendingPathComponent("quit.bin"), to = root.appendingPathComponent("quit"), there = to.appendingPathComponent("quit.bin")
+        try? Data(repeating: 7, count: 30_000_000).write(to: big)
+        try? fm.createDirectory(at: to, withIntermediateDirectories: true)
+        func until(_ seconds: Double, _ ready: () -> Bool) async {
+            let end = Date().addingTimeInterval(seconds)
+            while !ready(), Date() < end { try? await Task.sleep(for: .milliseconds(50)) }
+        }
+        Task { @MainActor in
+            let limit = AppSettings.copyLimit
+            AppSettings.copyLimit = 5
+            let copy = Transfer(.copy, [big], into: to)
+            copy.start(window: nil) { _ in }
+            AppSettings.copyLimit = limit
+            await until(5) { fm.fileExists(atPath: there.path) }
+            var titles: [String] = [], went: Bool?
+            @MainActor func quit(_ answer: Bool) async {
+                (titles, went) = ([], nil)
+                Quit.answer = { titles = $0; return answer }
+                Quit.stopWork { went = $0 }
+                await until(8) { went != nil }
+                Quit.answer = nil
+            }
+            await quit(false)
+            check(went == false && titles.count == 1 && titles[0].contains("quit.bin") && !copy.cancelled, "quitting asks about the copy, and Keep going lets it go on (\(titles))")
+            await quit(true)
+            check(went == true && copy.cancelled && RunningWork.current.isEmpty && !fm.fileExists(atPath: there.path) && fm.fileExists(atPath: big.path),
+                  "Stop and Quit waits until the half copied item is gone")
+            // a Replace is written under a hidden name, and the old item keeps its own until the end
+            func inside() -> [String] { ((try? fm.contentsOfDirectory(atPath: to.path)) ?? []).sorted() }
+            fm.createFile(atPath: there.path, contents: Data("old".utf8))
+            AppSettings.copyLimit = 5
+            ConflictDialog.answer = .replace
+            Transfer(.copy, [big], into: to).start(window: nil) { _ in }
+            AppSettings.copyLimit = limit
+            await until(5) { inside().count == 2 }
+            ConflictDialog.answer = nil
+            let during = inside()
+            await quit(true)
+            check(during.count == 2 && during[0].hasSuffix(".rustyfiles.part") && went == true && RunningWork.current.isEmpty
+                  && inside() == ["quit.bin"] && (try? String(contentsOf: there, encoding: .utf8)) == "old",
+                  "Stop and Quit during a Replace removes the hidden copy, and the old file stays (\(during), \(inside()))")
+            let stuck = RunningWork("stuck") {}, patience = Quit.patience
+            Quit.patience = 0.5
+            await quit(true)
+            check(went == true && !RunningWork.current.isEmpty, "a copy that does not end keeps the app open for a moment only")
+            Quit.answer = { _ in false }
+            let asks = AppDelegate.shared.applicationShouldTerminate(NSApp)
+            // (its question is answered with "Keep going")
+            try? await Task.sleep(for: .milliseconds(300))
+            Quit.settled = true
+            check(asks == .terminateLater && AppDelegate.shared.applicationShouldTerminate(NSApp) == .terminateNow, "a restart for an update that was agreed to is not asked about again")
+            Quit.settled = false
+            Quit.answer = nil
+            Quit.patience = patience
+            stuck.end()
+            await quit(false)
+            check(went == true && titles.isEmpty, "with nothing running, quitting asks nothing")
+            done()
+        }
     }
 
     private static func diskLinks(_ root: URL, then done: @escaping () -> Void) {
@@ -1303,6 +1402,9 @@ enum SelfTest {
                       "on exFAT a copy into its own subfolder by a link or other letter case is refused")
                 let vol = try? volume.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
                 check(vol.map { HomeView.freeBytes($0) > 0 } ?? false, "an exFAT disk's free space is not 0 (issue 758)")
+                let space = HomeView.spaceText(of: volume)
+                check(!space.isEmpty && space != HomeView.spaceText(of: URL(fileURLWithPath: NSHomeDirectory())),
+                      "the status bar's free space is that of the disk the folder is on (issue 6074)")
                 _ = hdiutil(["detach", volume.path])
                 done()
             }
@@ -1335,6 +1437,23 @@ enum SelfTest {
             w.close()
         }
         if let besideWas { UserDefaults.standard.set(besideWas, forKey: "newTabsBeside") } else { UserDefaults.standard.removeObject(forKey: "newTabsBeside") }
+
+        // over the tabs the window stays put, or a dragged tab takes it along (issue 6073)
+        do {
+            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 40), styleMask: [.titled], backing: .buffered, defer: false)
+            w.isReleasedWhenClosed = false
+            let strip = TabStripView(frame: NSRect(x: 0, y: 0, width: 800, height: 40))
+            w.contentView = strip
+            func moves(over x: CGFloat, tabs n: Int) -> Bool {
+                strip.tabs = Array(repeating: TabInfo(title: "tab", icon: "folder"), count: n)
+                strip.layoutSubtreeIfNeeded()
+                strip.holdWindow(pointer: NSPoint(x: x, y: strip.bounds.midY))
+                return w.isMovable
+            }
+            check(!moves(over: 30, tabs: 2), "the window stays put under a dragged tab")
+            check(moves(over: strip.usedWidth + 40, tabs: 2), "the empty part of the tab strip moves the window")
+            check(moves(over: 30, tabs: 1), "a window's only tab moves the window")
+        }
 
         // with "Open new tabs in dual pane" the first tab, a later one and restored ones are split
         // (issue 5621); Settings is not
@@ -1388,6 +1507,34 @@ enum SelfTest {
                             done()
                         }
                     }
+                }
+            }
+        }
+    }
+
+    /// A folder the app had no access to shows its files when the app comes to the front and may
+    /// read it now (the Trash, once Full Disk Access is on), and is left alone while it may not.
+    private static func reopenedFolder(_ root: URL, then done: @escaping () -> Void) {
+        let fm = FileManager.default
+        let dir = root.appendingPathComponent("no-access")
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        fm.createFile(atPath: dir.appendingPathComponent("a.txt").path, contents: Data("a".utf8))
+        try? fm.setAttributes([.posixPermissions: 0o000], ofItemAtPath: dir.path)
+        let wc = BrowserWindowController(url: dir)
+        func after(_ s: TimeInterval, _ next: @escaping @MainActor () -> Void) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + s) { MainActor.assumeIsolated { next() } }
+        }
+        func comeToFront() { NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: NSApp) }
+        after(1) {
+            comeToFront()
+            after(1) {
+                check(wc.list.displayedFolder == nil, "a folder without access stays closed when the app comes to the front")
+                try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir.path)
+                comeToFront()
+                after(1) {
+                    check(wc.list.displayedFolder?.rowOf(name: "a.txt") != nil, "a folder that got access shows its files when the app comes to the front")
+                    wc.close()
+                    done()
                 }
             }
         }
@@ -2445,6 +2592,26 @@ enum SelfTest {
         poll()
     }
 
+    /// 26. a search in Settings waits for a pause in the typing, then shows what was typed last (issue 7539).
+    private static func settingsSearch(then done: @escaping () -> Void) {
+        let view = SettingsView(frame: NSRect(x: 0, y: 0, width: 1000, height: 700))
+        func titles(_ q: String) -> [String] {
+            SettingsPage.allCases.flatMap { SettingsContent.rows($0).filter { $0.searchText.contains(q) }.compactMap(\.title) }
+        }
+        let before = view.demoTitles, word = String(localized: "Show hidden items").lowercased()
+        for n in 1...word.count { view.demoType(String(word.prefix(n))) }
+        check(view.demoTitles == before, "typing in the Settings search does not make the results at each letter (issue 7539)")
+        // (not `pump`: it runs inside a block of the main queue, which holds back the search's own)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+            check(!titles(word).isEmpty && view.demoTitles == titles(word), "the Settings search shows what was typed last (got \(view.demoTitles))")
+            view.demoType("")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                check(view.demoTitles == before, "an emptied Settings search shows the category again")
+                done()
+            }
+        }
+    }
+
     /// The rows change while a name is being edited: the file now in that row got the name.
     private static func renameTarget(_ root: URL, then done: @escaping () -> Void) {
         let dir = root.appendingPathComponent("rename-target"), fm = FileManager.default, grouped = withoutGroups()
@@ -2485,6 +2652,81 @@ enum SelfTest {
         }
         grouped()
         done()
+    }
+
+    /// A name that is refused kept showing in the list, as if the item had it.
+    private static func refusedName(_ root: URL, then done: @escaping () -> Void) {
+        let dir = root.appendingPathComponent("refused-name"), fm = FileManager.default, grouped = withoutGroups()
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        for f in ["a.txt", "taken.txt"] { fm.createFile(atPath: dir.appendingPathComponent(f).path, contents: Data("a".utf8)) }
+        @MainActor func next(_ cases: ArraySlice<(ViewMode, String, String)>) {
+            guard let (mode, name, what) = cases.first else { grouped(); return done() }
+            let (list, window) = dropList(dir, mode)
+            var error: String?
+            list.onError = { error = $0 }
+            if let folder = list.folder { list.show(folder, at: dir, selecting: ["a.txt"]) }
+            list.beginRename()
+            let editor = window.firstResponder as? NSTextView
+            editor?.insertText(name, replacementRange: NSRange(location: 0, length: 5))
+            let typed = editor?.string == name
+            list.focus()
+            // (not pumped: the answer comes on the main queue, which this runs on)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                MainActor.assumeIsolated {
+                    let shown = list.folder?.rowOf(name: "a.txt").flatMap { list.nameField(Int($0), make: false)?.stringValue }
+                    check(typed && error != nil && shown == "a.txt",
+                          "\(mode): after \(what) is refused the old name shows again (got \(shown?.prefix(20) ?? "none"), \(error == nil ? "not refused" : "refused"))")
+                    window.orderOut(nil)
+                    next(cases.dropFirst())
+                }
+            }
+        }
+        next([(.details, "a/b.txt", "a name with a slash"), (.columns, String(repeating: "x", count: 300) + ".txt", "a name that is too long"),
+              (.tiles, "taken.txt", "another file's name")])
+    }
+
+    /// The keys that edit text stay with a name being edited: as menu shortcuts they came to the files first, and
+    /// ⌘⌫ put the file in the Trash.
+    private static func keysWhileRenaming(_ root: URL, then done: @escaping () -> Void) {
+        let dir = root.appendingPathComponent("rename-keys"), file = dir.appendingPathComponent("a.txt"), fm = FileManager.default
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        fm.createFile(atPath: file.path, contents: Data("a".utf8))
+        let wc = AppDelegate.shared.openWindow(at: dir)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            MainActor.assumeIsolated {
+                guard let window = wc.window else { check(false, "a window for the rename's keys"); return done() }
+                /// Whether the menu bar has the command on. (the test's app is not in front, so the menu bar cannot find the window itself)
+                @MainActor func on(_ action: Selector, _ target: NSMenuItemValidation) -> Bool {
+                    target.validateMenuItem(NSMenuItem(title: "", action: action, keyEquivalent: ""))
+                }
+                let undo = Selector(("undo:")), files = [#selector(BrowserWindowController.moveToTrash(_:)), #selector(BrowserWindowController.goUp(_:)), #selector(BrowserWindowController.openSelection(_:))]
+                // a file operation to take back, whatever ran before
+                FileUndo.shared.record(.moves([(from: file, to: file)]), title: "test")
+                wc.list.selectAllItems()
+                check(files.allSatisfy { on($0, wc) } && on(undo, window), "with the list in use, Trash, Up, Open and Undo are on")
+                wc.list.beginRename()
+                let editor = window.firstResponder as? NSTextView
+                check(editor != nil && files.allSatisfy { !on($0, wc) }, "while renaming, Trash, Up and Open are off")
+                check(!on(undo, window), "while renaming with nothing typed, ⌘Z does not take back a file operation")
+                // ⌘⌫ as it comes: the menu bar leaves it, the text takes it
+                let menu = NSMenu(), item = NSMenuItem(title: "", action: files[0], keyEquivalent: "\u{8}")
+                item.target = wc
+                menu.addItem(item)
+                if let e = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                                            characters: "\u{7f}", charactersIgnoringModifiers: "\u{7f}", isARepeat: false, keyCode: 51), !menu.performKeyEquivalent(with: e) {
+                    window.sendEvent(e)
+                }
+                check(editor?.string == ".txt" && fm.fileExists(atPath: file.path), "⌘⌫ while renaming deletes text, not the file (got \(editor?.string ?? "-"))")
+                check(on(undo, window), "with something typed, ⌘Z is on again")
+                window.tryToPerform(undo, with: nil)
+                check(editor?.string == "a.txt" && fm.fileExists(atPath: file.path), "⌘Z while renaming takes the typing back (got \(editor?.string ?? "-"))")
+                editor?.doCommand(by: #selector(NSResponder.cancelOperation(_:)))
+                check(!wc.list.isRenaming && files.allSatisfy { on($0, wc) } && on(undo, window), "after the rename they are on again")
+                FileUndo.shared.manager.removeAllActions()
+                wc.close()
+                done()
+            }
+        }
     }
 
     private static func pump(until ready: () -> Bool, seconds: TimeInterval = 4) {
