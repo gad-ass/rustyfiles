@@ -560,18 +560,18 @@
     {
       "id": "wyspa",
       "name": "Ripple Island",
-      "version": "0.3.3",
+      "version": "0.3.5",
       "license": "MIT",
       "by": "community",
       "author": "DrQwerciaks",
       "experimental": true,
       "source": "https://github.com/DrQwerciaks/wyspa",
-      "icon": "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.3/assets/ripple-256.png",
+      "icon": "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.5/assets/ripple-256.png",
       "files": {
         "x64": {
-          "url": "https://github.com/DrQwerciaks/wyspa/releases/download/v0.3.3/wyspa-0.3.3-x64.zip",
-          "sha256": "47c90863172c9dafa4ebdf4fc4f301ce39c731ce28a2eea6bae8c094e03fdedc",
-          "size": 2944033
+          "url": "https://github.com/DrQwerciaks/wyspa/releases/download/v0.3.5/wyspa-0.3.5-x64.zip",
+          "sha256": "c5a007b0da2ed7da8fbf6b727e4d08f17ee7668cecbf355f790f1cdabf24caef",
+          "size": 2987149
         }
       },
       "uninstall": "--uninstall",
@@ -579,12 +579,12 @@
       "description": "A small pill at the top edge of the screen that opens when you hover it. It takes rustyfiles' colours, accent, font, text size, language and HyperGlass, and follows them while it runs. Music has a large cover, volume and synced lyrics; while a music player or a music website plays, the closed island comes out a little with how far the song is, the cover and title, the lyrics flowing along as they are sung, and bars that move to that app's sound (nothing of it is kept), and it can take the cover's colour, which flows into the next song's; it can show on every screen; pushed up, the island stays away as a thin line until you pull it back; Files shows the drives, your pinned folders (they open in rustyfiles), the files opened last and how far a running copy or a HyperDownload download is; files dragged onto the island go to a folder or a drive, or stay on the shelf; the Clock tab has alarms (the island has to run for them to ring), the time and temperature in other cities, a stopwatch and a timer; then a shelf for files, clipboard history, calendar, notes, weather, screenshots and conversions, notifications by date or by app and quick controls. Its tabs can be dragged into your order, its animations can be calmer or quicker, it can stay hidden until the pointer rests at the top edge, and it asks before it deletes. More tabs can be turned on in its Settings, among them a terminal, which runs what you type in PowerShell or cmd with the rights of your account. It hides while a program is full screen. It goes online only for lyrics (title and artist, to LRCLIB), the weather in the Widgets and Clock tabs (the places you type, to Open-Meteo), calendars you add by link and, if you turn that tab on, wallpapers (Bing, Wallhaven, Lorem Picsum). Called Wyspa up to 0.1.0. Ideas and testing for most of 0.3.0: IAmSympathy. Built on PixelPerch by Rover1218 (MIT).",
       "usage": "Install it, then Open it. Hover the top edge of the screen. The gear at the right of its tabs opens its Settings, as does opening it again; starting with Windows is there too and off at first. Settings and data are in %APPDATA%\\Wyspa.",
       "screenshots": [
-        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.3/assets/music.png",
-        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.3/assets/files.png",
-        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.3/assets/clock.png",
-        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.3/assets/popup.png",
-        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.3/assets/clipboard.png",
-        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.3/assets/shelf.png"
+        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.5/assets/music.png",
+        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.5/assets/files.png",
+        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.5/assets/clock.png",
+        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.5/assets/popup.png",
+        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.5/assets/clipboard.png",
+        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.5/assets/shelf.png"
       ],
       "locales": {
         "zh-Hans": {
@@ -955,7 +955,7 @@
     {
       "id": "rustytree",
       "name": "RustyTree",
-      "version": "2612.28.5",
+      "version": "2612.28.7",
       "license": "MIT",
       "by": "community",
       "author": "gad-ass",
@@ -963,42 +963,42 @@
       "source": "https://github.com/gad-ass/rustytree",
       "files": {
         "x64": {
-          "url": "https://github.com/gad-ass/rustytree/releases/download/v2612.28.5/rustytree-2612.28.5-x64.zip",
-          "sha256": "d78e91ce216af39407d95227d6eed36bf4e4318414e9c39398ff6faccc9167ef",
-          "size": 7487043
+          "url": "https://github.com/gad-ass/rustytree/releases/download/v2612.28.7/rustytree-2612.28.7-x64.zip",
+          "sha256": "8d4b67cf18dffcb01576b638b42b59f624b562ac2870b91e1ef04295b1eb68ce",
+          "size": 7533924
         },
         "arm64": {
-          "url": "https://github.com/gad-ass/rustytree/releases/download/v2612.28.5/rustytree-2612.28.5-arm64.zip",
-          "sha256": "0d55335883a1cfaca2a098189040695b08f0337a45f98eddf3566df02eccddf4",
-          "size": 7046743
+          "url": "https://github.com/gad-ass/rustytree/releases/download/v2612.28.7/rustytree-2612.28.7-arm64.zip",
+          "sha256": "ad68ecff50cb2926c43739e8d7a1bb8d7803d481228e8060b5ee0274572c472c",
+          "size": 7098030
         }
       },
       "uninstall": "--uninstall",
-      "icon": "https://github.com/gad-ass/rustytree/releases/download/v2612.28.5/rustytree-256.png",
+      "icon": "https://github.com/gad-ass/rustytree/releases/download/v2612.28.7/rustytree-256.png",
       "summary": "See what takes up the space on a drive: a folder tree beside a map of tiles",
-      "description": "RustyTree scans a drive or a folder and shows the folder tree and a treemap side by side, already while it scans. Tiles are coloured by size, by file type or by depth, and there are lists of the largest files, of the file types and of files with the same content. A filter shows only the files you ask for, and numbered pictures are one row and one tile. It lists older versions too (film_v1, film_v2), says where something does not fit together, and marks nothing by itself. Space shows a file before you delete it, in the preview of rustyfiles (1.3.3 or later). Deleting goes to the Recycle Bin only, after a question, and is refused where the bin would not keep the file. It follows rustyfiles' theme, accent, font, text size, glass and language; 88 of its 177 texts were translated by machine. It needs no administrator rights; a faster scan of NTFS drives asks for them only when you choose it. It sends nothing over the network. The program is unsigned.",
+      "description": "RustyTree scans a drive or a folder and shows the folder tree and a treemap side by side, already while it scans. Tiles are coloured by size, by file type or by depth, and there are lists of the largest files, of the file types and of files with the same content, where a whole image sequence or simulation counts as one. A filter shows only the files you ask for, and numbered pictures are one row and one tile. It lists older versions too (film_v1, film_v2), says where something does not fit together, and marks nothing by itself. Space shows a file before you delete it, in the preview of rustyfiles (1.3.3 or later). Deleting goes to the Recycle Bin only, after a question, and is refused where the bin would not keep the file. It follows rustyfiles' theme, accent, font, text size, glass and language; 89 of its 178 texts were translated by machine. It needs no administrator rights; a faster scan of NTFS drives asks for them only when you choose it. It sends nothing over the network. The program is unsigned.",
       "usage": "Install it, press Open and choose a drive or a folder. Click a tile to find the file in the tree, double-click to look at one folder alone. The settings can add \"Scan with RustyTree\" to the menu of folders and drives (off until you turn it on); removing the add-on removes it.",
       "screenshots": [
-        "https://raw.githubusercontent.com/gad-ass/rustytree/v2612.28.5/docs/pictures/numbered.png",
-        "https://raw.githubusercontent.com/gad-ass/rustytree/v2612.28.5/docs/pictures/older-versions.png",
-        "https://raw.githubusercontent.com/gad-ass/rustytree/v2612.28.5/docs/pictures/filter.png"
+        "https://raw.githubusercontent.com/gad-ass/rustytree/v2612.28.7/docs/pictures/numbered.png",
+        "https://raw.githubusercontent.com/gad-ass/rustytree/v2612.28.7/docs/pictures/older-versions.png",
+        "https://raw.githubusercontent.com/gad-ass/rustytree/v2612.28.7/docs/pictures/filter.png"
       ]
     },
     {
       "id": "ripple-dock",
       "name": "Ripple Dock",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "license": "MIT",
       "by": "community",
       "author": "DrQwerciaks",
       "experimental": true,
       "source": "https://github.com/DrQwerciaks/ripple-dock",
-      "icon": "https://raw.githubusercontent.com/DrQwerciaks/ripple-dock/v0.1.0/assets/icon-256.png",
+      "icon": "https://raw.githubusercontent.com/DrQwerciaks/ripple-dock/v0.1.1/assets/icon-256.png",
       "files": {
         "x64": {
-          "url": "https://github.com/DrQwerciaks/ripple-dock/releases/download/v0.1.0/rippledock-0.1.0-x64.zip",
-          "sha256": "97210827d4243b98e789a177e60a05509012ec3ab87699ad2db7caf5a32e1e50",
-          "size": 807490
+          "url": "https://github.com/DrQwerciaks/ripple-dock/releases/download/v0.1.1/rippledock-0.1.1-x64.zip",
+          "sha256": "5cf3ef092cf77437a67de8f781671389e476e259261a3b6eb2cdd59041441989",
+          "size": 807553
         }
       },
       "uninstall": "--uninstall",
@@ -1006,9 +1006,9 @@
       "description": "It stands beside the clock in the dock's own glass and height. Music: cover, title, previous, pause, next and, if you turn them on, the song's words running along. Discord: who is in the call, who speaks and who is muted, mute and deafen with a click. Batteries: percent and a bar for each wireless device, with two short notes and a word when one gets its cable or loses it. Pull the pill by its left end and it becomes small, with the cover as a turning record. Twelve themes, your own #hex colours or a theme.css file, the cover's colour, or Ripple Island's theme. It hides while a program is full screen. It goes online only for lyrics (title, artist, album and length, to lrclib.net; off until you turn them on) and for Discord once you connect it, with a Discord app of your own. Ideas and testing for its sister, Ripple Island: IAmSympathy. The music part comes from PixelPerch by Rover1218 (MIT).",
       "usage": "Install it, then Open it. The pill appears beside the clock in the dock. Right-click it for the menu and Settings; the window at the first start shows how to connect Discord. Settings are in %APPDATA%\\Ripple Dock; starting with Windows is off at first.",
       "screenshots": [
-        "https://raw.githubusercontent.com/DrQwerciaks/ripple-dock/v0.1.0/assets/dock.png",
-        "https://raw.githubusercontent.com/DrQwerciaks/ripple-dock/v0.1.0/assets/settings.png",
-        "https://raw.githubusercontent.com/DrQwerciaks/ripple-dock/v0.1.0/assets/menu.png"
+        "https://raw.githubusercontent.com/DrQwerciaks/ripple-dock/v0.1.1/assets/dock.png",
+        "https://raw.githubusercontent.com/DrQwerciaks/ripple-dock/v0.1.1/assets/settings.png",
+        "https://raw.githubusercontent.com/DrQwerciaks/ripple-dock/v0.1.1/assets/menu.png"
       ]
     },
     {

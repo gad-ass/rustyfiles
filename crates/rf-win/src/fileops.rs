@@ -1247,13 +1247,22 @@ pub fn delete_tracked(paths: &[PathBuf], permanent: bool, tracker: Arc<Tracker>)
     delete_through_engine(paths, permanent, flags, tracker)
 }
 
+/// Whether `is` comes true at one of the looks, with a wait of so many milliseconds before each.
+fn soon(waits_ms: impl IntoIterator<Item = u64>, mut is: impl FnMut() -> bool) -> bool {
+    waits_ms.into_iter().any(|ms| {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+        is()
+    })
+}
+
 /// Items of a phone or a camera deleted for good. Windows' engine may end such a job with an error of its own although the device has
 /// deleted them (issue 6399: "Catastrophic failure" after a folder that was gone), so after an error the device is asked: when none of
 /// the items is listed any more, the job is done.
 pub fn delete_on_device(paths: &[PathBuf], tracker: Arc<Tracker>) -> anyhow::Result<bool> {
     let done = delete_tracked(paths, true, tracker);
     match &done {
-        Err(e) if crate::shellfolder::all_gone(paths) => {
+        // (looked at more than once: on a phone's first connection Windows went on listing a folder that was gone already, issue 6399)
+        Err(e) if soon([0, 400, 800, 1600], || crate::shellfolder::all_gone(paths)) => {
             log::warn!("delete on a device: the engine ended with {e:#}, but the items are gone");
             Ok(true)
         }
@@ -1328,6 +1337,17 @@ pub(crate) mod probe {
 mod tests {
     use super::*;
     use windows_core::HRESULT;
+
+    #[test]
+    fn a_look_that_comes_true_late_is_waited_for_and_a_false_one_ends() {
+        let mut looks = 0;
+        assert!(soon([0, 1, 1], || {
+            looks += 1;
+            looks == 2
+        }));
+        assert_eq!(looks, 2, "no further look once it is true");
+        assert!(!soon([0, 1], || false));
+    }
 
     /// Windows gives an item that takes a name just left the created date of the one that had it.
     #[test]
