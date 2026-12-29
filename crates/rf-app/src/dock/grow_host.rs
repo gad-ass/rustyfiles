@@ -106,9 +106,6 @@ use super::grow_head::{self, Layout};
 use super::host::{self, Kind};
 use crate::settings::Settings;
 
-/// The corner radius the system gives a large panel (8 px at 100 %): the panel's glass ends with it.
-const PANEL_RADIUS: f32 = 8.0;
-
 /// How far (logical px) the window of a panel on the one bar reaches below the bar's top edge, unseen: the glass bends its picture along
 /// a band of up to 44 px at each edge, and the bottom one is not to be seen.
 const BELOW_THE_BAR: f32 = 46.0;
@@ -471,9 +468,9 @@ pub fn prepare(p: Prep, cx: &mut App) -> Option<Rect> {
     let unit = host::side_unit(cx)?;
     let work = host::monitor_work(cx).map(|(_, w)| w);
     let spec = if p.cfg.bar.is_some() {
-        Spec::behind_bar(p.panel, layout::px(BELOW_THE_BAR, p.scale), PANEL_RADIUS * p.scale, work?)
+        Spec::behind_bar(p.panel, layout::px(BELOW_THE_BAR, p.scale), layout::panel_radius() * p.scale, work?)
     } else {
-        Spec::new(p.island_glass, p.panel, Corner::from(p.side), layout::radius() * unit, PANEL_RADIUS * p.scale)
+        Spec::new(p.island_glass, p.panel, Corner::from(p.side), layout::radius() * unit, layout::panel_radius() * p.scale)
     };
     let grown = spec.grown;
     let extra = grown.bottom - p.panel.bottom;
