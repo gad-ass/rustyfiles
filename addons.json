@@ -134,31 +134,31 @@
     {
       "id": "inalterm",
       "name": "inalterm",
-      "version": "0.2.1",
+      "version": "0.2.4",
       "license": "MIT",
       "by": "rustyfiles",
       "source": "https://github.com/gelenmedya/inalterm",
       "experimental": true,
       "files": {
         "x64": {
-          "url": "https://github.com/gelenmedya/inalterm/releases/download/v0.2.1/inalterm-0.2.1-x64.zip",
-          "sha256": "99ee83b30d9a2f45dbf3e142a0aad40c9953d56d40d0a737732dceb6c4a079f2",
-          "size": 17265992
+          "url": "https://github.com/gelenmedya/inalterm/releases/download/v0.2.4/inalterm-0.2.4-x64.zip",
+          "sha256": "e0e19c937905d51fbe7ba0a7cca1ef43c77752d25c5e824d07dd395610485326",
+          "size": 17271373
         },
         "arm64": {
-          "url": "https://github.com/gelenmedya/inalterm/releases/download/v0.2.1/inalterm-0.2.1-arm64.zip",
-          "sha256": "11b500df32680ba1fda5858c24b41d2a16afc3e8e526e4e147ac2a20fc8402c8",
-          "size": 16590357
+          "url": "https://github.com/gelenmedya/inalterm/releases/download/v0.2.4/inalterm-0.2.4-arm64.zip",
+          "sha256": "f7d2454ef5e1c8fb9eb3fa97ade0a7bae8a74c80c4dd9d0849893af89e9ab2eb",
+          "size": 16602672
         },
         "macos-arm64": {
-          "url": "https://github.com/gelenmedya/inalterm/releases/download/v0.2.1/inalterm-0.2.1-macos-arm64.zip",
-          "sha256": "7ea5a3769aff26594c12a0af6e66776b650897e530b2e10a2a6a421e64c10112",
-          "size": 26306377
+          "url": "https://github.com/gelenmedya/inalterm/releases/download/v0.2.4/inalterm-0.2.4-macos-arm64.zip",
+          "sha256": "79e7953aab5f0f3adba22a0fd814648d5df42b06a30bd4f66e26b4ed56e3020f",
+          "size": 26349432
         },
         "macos-x64": {
-          "url": "https://github.com/gelenmedya/inalterm/releases/download/v0.2.1/inalterm-0.2.1-macos-x64.zip",
-          "sha256": "7ea5a3769aff26594c12a0af6e66776b650897e530b2e10a2a6a421e64c10112",
-          "size": 26306377
+          "url": "https://github.com/gelenmedya/inalterm/releases/download/v0.2.4/inalterm-0.2.4-macos-x64.zip",
+          "sha256": "79e7953aab5f0f3adba22a0fd814648d5df42b06a30bd4f66e26b4ed56e3020f",
+          "size": 26349432
         }
       },
       "icon": "https://raw.githubusercontent.com/gelenmedya/inalterm/main/crates/inalterm/assets/icon.svg"
