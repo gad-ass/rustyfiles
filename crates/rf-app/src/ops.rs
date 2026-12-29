@@ -213,7 +213,7 @@ pub(crate) async fn settle_taken_name(from: &Path, name: String, is_dir: bool, h
         let title = t!("Yeniden adlandır");
         let Some(free) = free else {
             let msg = format!("{name}\n\n{}", t!("Bu adda bir öğe zaten var. Başka bir ad deneyin."));
-            let _ = handle.update(cx, |_, window, cx| crate::prompt::notice(title, msg, window, cx));
+            let _ = handle.update(cx, |_, window, cx| crate::prompt::notice(crate::prompt::Tone::Warning, title, msg, window, cx));
             return None;
         };
         let msg = t!("“{name}” adında bir öğe zaten var.\n\nBunun yerine “{free}” adı verilsin mi?").replace("{free}", &free).replace("{name}", &name);
@@ -739,18 +739,19 @@ impl FolderView {
         cx.spawn_in(window, async move |_, cx| {
             let found = cx.background_spawn(async move { rf_win::lockers::who_holds(&paths) }).await;
             let _ = cx.update(|window, cx| {
-                let (title, text) = match found {
-                    Ok(list) if list.is_empty() => (t!("Kullanan program yok"), t!("Bu öğeleri şu anda açık tutan bir program yok.").to_string()),
+                let (tone, title, text) = match found {
+                    Ok(list) if list.is_empty() => (crate::prompt::Tone::Info, t!("Kullanan program yok"), t!("Bu öğeleri şu anda açık tutan bir program yok.").to_string()),
                     Ok(list) => (
+                        crate::prompt::Tone::Info,
                         t!("Bu öğeleri kullanan programlar"),
                         list.iter().map(|l| if l.name.is_empty() { format!("PID {}", l.pid) } else { format!("{}  (PID {})", l.name, l.pid) }).collect::<Vec<_>>().join("\n"),
                     ),
                     Err(e) => {
                         log::warn!("lockers: {e:#}");
-                        (t!("Kullanan programlar"), t!("Windows bunu şu anda söyleyemedi.").to_string())
+                        (crate::prompt::Tone::Error, t!("Kullanan programlar"), t!("Windows bunu şu anda söyleyemedi.").to_string())
                     }
                 };
-                crate::prompt::notice(title, text, window, cx);
+                crate::prompt::notice(tone, title, text, window, cx);
             });
         })
         .detach();
@@ -827,15 +828,7 @@ impl FolderView {
                 }
                 if !errors.is_empty() {
                     log::warn!("rotate: {}", errors.join("; "));
-                    crate::prompt::show(
-                        t!("Döndürülemedi"),
-                        Some(errors.join("
-")),
-                        None,
-                        vec![crate::prompt::Button::new(t!("Tamam"), crate::prompt::Kind::Primary, |_, _, _| Ok(()))],
-                        window,
-                        cx,
-                    );
+                    crate::prompt::notice(crate::prompt::Tone::Error, t!("Döndürülemedi"), errors.join("\n"), window, cx);
                 }
             });
         })
@@ -1661,7 +1654,7 @@ pub(crate) fn tell_new_item_failed(e: anyhow::Error, cx: &mut AsyncApp) {
     log::warn!("new item: {e:#}");
     let _ = cx.update(|cx| {
         if let Some(w) = cx.active_window() {
-            let _ = w.update(cx, |_, window, cx| crate::prompt::notice(t!("Yeni"), text, window, cx));
+            let _ = w.update(cx, |_, window, cx| crate::prompt::notice(crate::prompt::Tone::Error, t!("Yeni"), text, window, cx));
         }
     });
 }
@@ -1819,7 +1812,7 @@ impl FolderView {
         if new_name.contains(INVALID) || new_name.ends_with('.') {
             let title = crate::t!("Yeniden adlandır").to_string();
             let msg = format!("{}\n\n{}", new_name, crate::t!("Dosya adı şu karakterleri içeremez: \\ / : * ? \" < > | ve nokta ile bitemez."));
-            crate::prompt::notice(title, msg, window, cx);
+            crate::prompt::notice(crate::prompt::Tone::Warning, title, msg, window, cx);
             cx.notify();
             return false;
         }
@@ -1853,7 +1846,7 @@ impl FolderView {
         // still being copied here: the copy would go on under the old name (issue 297)
         if !new_name.is_empty() && new_name != old && self.parent_of(ei).is_some_and(|d| crate::status_center::still_arriving(&d.join(&old))) {
             let msg = format!("{old}\n\n{}", crate::t!("Bu öğe hâlâ kopyalanıyor. Kopyalama bitince yeniden adlandırın."));
-            crate::prompt::notice(crate::t!("Yeniden adlandır").to_string(), msg, window, cx);
+            crate::prompt::notice(crate::prompt::Tone::Warning, crate::t!("Yeniden adlandır").to_string(), msg, window, cx);
             cx.notify();
             return false;
         }
@@ -2248,7 +2241,7 @@ impl FolderView {
         let Some(button) = rf_win::dnd::held_drag_button() else { return };
         let items = self.cloud_selection();
         if items.iter().any(|(_, dir)| *dir) {
-            crate::prompt::notice(t!("hyperdrive dosya aktarımı"), t!("Klasörleri aktarmak için Kopyala ve Yapıştır komutlarını kullanın.").to_string(), window, cx);
+            crate::prompt::notice(crate::prompt::Tone::Warning, t!("hyperdrive dosya aktarımı"), t!("Klasörleri aktarmak için Kopyala ve Yapıştır komutlarını kullanın.").to_string(), window, cx);
             return;
         }
         let Some(entry) = self.entries.get(grabbed as usize) else { return };
@@ -2645,7 +2638,7 @@ impl FolderView {
                     let text = t!("Bu kısayol bir klasörü göstermiyor: kenar çubuğuna yalnızca klasörler sabitlenebilir.").to_string();
                     let _ = cx.update(|cx| {
                         if let Some(w) = cx.active_window() {
-                            let _ = w.update(cx, |_, window, cx| crate::prompt::notice(t!("Kenar çubuğuna sabitle"), text, window, cx));
+                            let _ = w.update(cx, |_, window, cx| crate::prompt::notice(crate::prompt::Tone::Warning, t!("Kenar çubuğuna sabitle"), text, window, cx));
                         }
                     });
                 }
@@ -2691,11 +2684,10 @@ impl FolderView {
         cx.spawn_in(window, async move |_, cx| {
             if let Ok(Some(why)) = rx.await {
                 let _ = cx.update(|window, cx| {
-                    crate::prompt::show(
+                    crate::prompt::notice(
+                        crate::prompt::Tone::Error,
                         format!("{}: {}", t!("Program başlatılamadı"), rf_core::openrules::program_label(&program)),
-                        Some(format!("{program}\n{why}")),
-                        None,
-                        vec![crate::prompt::Button::new(t!("Tamam"), crate::prompt::Kind::Primary, |_, _, _| Ok(()))],
+                        format!("{program}\n{why}"),
                         window,
                         cx,
                     );

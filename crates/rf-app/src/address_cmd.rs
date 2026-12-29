@@ -216,7 +216,7 @@ impl Workspace {
                             ws.places.update(cx, |p, cx| p.refresh(cx));
                         }
                         if !(connected && left) {
-                            crate::prompt::notice(crate::t!("Could not connect to the network place"), network_trouble(&error, false), window, cx)
+                            crate::prompt::notice(crate::prompt::Tone::Error, crate::t!("Could not connect to the network place"), network_trouble(&error, false), window, cx)
                         }
                     }
                 }
@@ -288,7 +288,7 @@ impl Workspace {
                             ws.navigate(Location::Home, window, cx);
                         }
                     }
-                    Err(e) => crate::prompt::notice(crate::t!("Could not disconnect the network place"), format!("{e:#}"), window, cx),
+                    Err(e) => crate::prompt::notice(crate::prompt::Tone::Error, crate::t!("Could not disconnect the network place"), format!("{e:#}"), window, cx),
                 }
             });
         })
@@ -436,7 +436,7 @@ impl Workspace {
                 cx.spawn_in(window, async move |_, cx| {
                     if let Err(e) = work.await {
                         log::warn!("address: a page of the Control Panel did not open: {e:#}");
-                        let _ = cx.update(|window, cx| crate::prompt::notice(t!("Açılamadı"), format!("{e:#}"), window, cx));
+                        let _ = cx.update(|window, cx| crate::prompt::notice(crate::prompt::Tone::Error, t!("Açılamadı"), format!("{e:#}"), window, cx));
                     }
                 })
                 .detach();
@@ -444,8 +444,7 @@ impl Workspace {
             Outcome::Neither => go(self, typed, window, cx),
             Outcome::Started => {}
             Outcome::Failed(why) => {
-                use crate::prompt::{Button, Kind};
-                crate::prompt::show(t!("Program başlatılamadı"), Some(why), None, vec![Button::new(t!("Tamam"), Kind::Primary, |_, _, _| Ok(()))], window, cx);
+                crate::prompt::notice(crate::prompt::Tone::Error, t!("Program başlatılamadı"), why, window, cx);
             }
         }
         cx.notify();

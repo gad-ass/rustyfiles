@@ -618,7 +618,7 @@ impl DesktopView {
                     Problem::Reserved => t!("Bu ad Windows tarafından ayrılmıştır; başka bir ad deneyin."),
                     Problem::TooLong => t!("Ad çok uzun (en çok 255 karakter)."),
                 };
-                crate::prompt::notice(t!("Yeniden adlandır"), format!("{}\n\n{why}", typed.trim()), window, cx);
+                crate::prompt::notice(crate::prompt::Tone::Warning, t!("Yeniden adlandır"), format!("{}\n\n{why}", typed.trim()), window, cx);
             }
             Check::Rename(new_name) => self.do_rename(r, new_name, window, cx),
         }

@@ -11507,7 +11507,7 @@ impl Workspace {
                     cx.defer(move |cx| restore_drive(letter, cx));
                     log::warn!("sidebar: {letter}: force stop failed: {e}");
                     if !e.is_empty() {
-                        crate::prompt::notice(crate::i18n::t("Güvenle çıkar"), e, window, cx);
+                        crate::prompt::notice(crate::prompt::Tone::Error, crate::i18n::t("Güvenle çıkar"), e, window, cx);
                     }
                 }
             });
@@ -11537,7 +11537,7 @@ impl Workspace {
                     Err(e) => {
                         log::warn!("sidebar: {letter}: reconnect failed: {e}");
                         if !e.is_empty() {
-                        crate::prompt::notice(crate::i18n::t("Bağlantı kesildi"), e, window, cx);
+                        crate::prompt::notice(crate::prompt::Tone::Error, crate::i18n::t("Bağlantı kesildi"), e, window, cx);
                     }
                     }
                 }
@@ -14650,7 +14650,7 @@ fn tell_editor_failed(failed: futures::channel::oneshot::Receiver<(String, Strin
         // (the sender is dropped when the editor started)
         let Ok((program, why)) = failed.await else { return };
         let (title, text) = editor_failed_text(&program, &why);
-        let _ = handle.update(cx, |_, window, cx| crate::prompt::notice(title, text, window, cx));
+        let _ = handle.update(cx, |_, window, cx| crate::prompt::notice(crate::prompt::Tone::Error, title, text, window, cx));
     })
     .detach();
 }
@@ -15010,7 +15010,7 @@ fn hand_to_teracopy(
             if let Err(e) = done {
                 log::warn!("drop: TeraCopy did not start: {e:#}");
                 let text = format!("{}: {e}", t!("TeraCopy başlatılamadı"));
-                let _ = handle.update(cx, |_, window, cx| crate::prompt::notice("TeraCopy", text, window, cx));
+                let _ = handle.update(cx, |_, window, cx| crate::prompt::notice(crate::prompt::Tone::Error, "TeraCopy", text, window, cx));
             }
             after(Vec::new(), cx);
         });

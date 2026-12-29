@@ -125,16 +125,44 @@ pub struct Rich {
     pub list: Option<(SharedString, Vec<(IconName, SharedString, SharedString)>)>,
 }
 
-/// What a plain dialog has beside its texts (a [`Rich`] one has its own): the small symbol in the title's line, and the line of what it
-/// is about (see [`show_about`]).
+/// What a [`notice`] tells, seen in the symbol by its title. `Info`: nothing is wrong. `Warning`: it cannot be done now, or a part was
+/// left out. `Error`: it was tried and it failed.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Tone {
+    Info,
+    Warning,
+    Error,
+}
+
+impl Tone {
+    fn symbol(self) -> IconName {
+        match self {
+            Tone::Info => IconName::Info,
+            Tone::Warning => IconName::TriangleAlert,
+            Tone::Error => IconName::CircleX,
+        }
+    }
+
+    fn color(self, p: &Palette) -> Hsla {
+        match self {
+            Tone::Info => p.accent,
+            Tone::Warning => symbol_color(p.dark),
+            Tone::Error => p.danger,
+        }
+    }
+}
+
+/// What a plain dialog has beside its texts (a [`Rich`] one has its own): the small symbol in the title's line (a question's is in the
+/// colour of a warning), and the line of what it is about (see [`show_about`]).
 struct Mark {
     symbol: IconName,
+    tone: Tone,
     item: Option<(IconName, SharedString, SharedString)>,
 }
 
 impl From<IconName> for Mark {
     fn from(symbol: IconName) -> Self {
-        Self { symbol, item: None }
+        Self { symbol, tone: Tone::Warning, item: None }
     }
 }
 
@@ -170,7 +198,7 @@ pub fn show_about(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let mark = Mark { symbol, item: Some(item) };
+    let mark = Mark { symbol, tone: Tone::Warning, item: Some(item) };
     show_inner(title, Some(mark), message, None, false, false, Vec::new(), Vec::new(), buttons, None, None, None, None, window, cx)
 }
 
@@ -220,9 +248,11 @@ pub fn is_open(cx: &App) -> bool {
     cx.try_global::<Host>().is_some_and(|h| h.0.is_some())
 }
 
-/// A plain notice with one button.
-pub fn notice(title: impl Into<SharedString>, message: String, window: &mut Window, cx: &mut App) {
-    show(title, Some(message), None, vec![Button::new(crate::t!("Tamam"), Kind::Primary, |_, _, _| Ok(()))], window, cx)
+/// A notice with one button, its [`Tone`] by the title. An empty message is left out: the title says it all.
+pub fn notice(tone: Tone, title: impl Into<SharedString>, message: String, window: &mut Window, cx: &mut App) {
+    let mark = Mark { symbol: tone.symbol(), tone, item: None };
+    let ok = vec![Button::new(crate::t!("Tamam"), Kind::Primary, |_, _, _| Ok(()))];
+    show_inner(title, Some(mark), (!message.is_empty()).then_some(message), None, false, false, Vec::new(), Vec::new(), ok, None, None, None, None, window, cx)
 }
 
 /// A yes/no question. The receiver gets `true` for "Evet" and `false` for "Hayır"; Escape, or a dialog put away some other way,
@@ -972,7 +1002,7 @@ impl Render for DialogView {
                     }))
                     .when(self.rich.is_none(), |d| d.child(
                         div().flex_shrink_0().px_6().pt_6().map(|d| if title_only { d.pb_6() } else { d.pb_3() })
-                            .child(title_line(self.mark.as_ref().map(|m| m.symbol), &self.title, &p)),
+                            .child(title_line(self.mark.as_ref().map(|m| (m.symbol, m.tone)), &self.title, &p)),
                     ))
                     .when(self.rich.is_none() && !title_only, |d| d.child(
                         v_flex()
@@ -1078,11 +1108,11 @@ pub(crate) fn text_box(i: &Entity<InputState>, masked: bool, suffix: Option<AnyE
 }
 
 /// The title's line, with its symbol when it has one. The symbol is lower than the text, so the line is no taller for it.
-fn title_line(symbol: Option<IconName>, title: &SharedString, p: &Palette) -> impl IntoElement {
+fn title_line(symbol: Option<(IconName, Tone)>, title: &SharedString, p: &Palette) -> impl IntoElement {
     h_flex()
         .gap_2()
         .items_center()
-        .children(symbol.map(|s| Icon::new(s).size(icon::XL).text_color(symbol_color(p.dark))))
+        .children(symbol.map(|(s, tone)| Icon::new(s).size(icon::XL).text_color(tone.color(p))))
         .child(div().flex_1().min_w_0().text_lg().font_weight(FontWeight::SEMIBOLD).child(title.clone()))
 }
 
@@ -1099,7 +1129,7 @@ fn rich_body(title: &SharedString, message: Option<SharedString>, r: &Rich, p: &
     v_flex()
         .p_6()
         .gap_3()
-        .child(title_line(Some(r.symbol), title, p))
+        .child(title_line(Some((r.symbol, Tone::Warning)), title, p))
         .child(
             h_flex()
                 .gap_3()
