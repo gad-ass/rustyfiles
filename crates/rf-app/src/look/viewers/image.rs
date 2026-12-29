@@ -61,7 +61,7 @@ impl Viewer for ImageViewer {
     }
     fn can_handle(&self, f: &Probe) -> bool {
         // design files (CorelDRAW, EPS, Krita…): the picture saved inside them
-        f.is_file() && (EXTENSIONS.contains(&f.ext.as_str()) || rf_win::design::sniff(&f.ext, &f.head))
+        f.is_file() && (EXTENSIONS.contains(&f.ext.as_str()) || rf_win::design::sniff(&f.ext, &f.head) || f.saved_picture)
     }
     fn loader(&self) -> Option<fn(&Probe) -> Loaded> {
         Some(|f| Box::new(load_image(f)))
@@ -891,7 +891,7 @@ mod tests {
     use super::{FileStamp, ImageAction, ImageViewer, PendingActions, Probe, Viewer, detail_improves, encode_png, invert_pixels, turn_of_key, turn_pixels, turned_size, turns_left};
 
     fn probe(path: std::path::PathBuf) -> Probe {
-        Probe { ext: Probe::ext_of(&path), path, head: Vec::new(), is_dir: false, exists: true }
+        Probe { ext: Probe::ext_of(&path), path, head: Vec::new(), is_dir: false, exists: true, saved_picture: false }
     }
 
     /// The 3×2 picture `1 2 3 / 4 5 6` turned, as its width, its height and the first byte of each pixel.
