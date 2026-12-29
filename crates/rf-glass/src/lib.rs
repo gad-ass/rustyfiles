@@ -440,6 +440,13 @@ pub fn warm() {
     }
 }
 
+/// Whether a window whose `DWMWA_CLOAKED` is `value` is off the screen for another reason than waiting for its first glass
+/// ([`set_opening`]). For code that waits for a window to be seen: one that is opening with the glass uncloaks by itself, and only once
+/// the interface thread is free to do it.
+pub fn is_hidden_by_cloak(hwnd: isize, value: u32) -> bool {
+    engine::counts_as_cloaked(value, is_opening(hwnd))
+}
+
 pub(crate) fn is_opening(hwnd: isize) -> bool {
     OPENING.lock().unwrap_or_else(|e| e.into_inner()).contains(&hwnd)
 }

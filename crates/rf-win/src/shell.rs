@@ -269,6 +269,13 @@ pub fn open(path: &Path) -> anyhow::Result<()> {
     }
 }
 
+/// Whether the shell answered "cancelled" (`ERROR_CANCELLED`): the user said no at the consent prompt, or it had a question and was
+/// told to show no window.
+pub fn cancelled(e: &anyhow::Error) -> bool {
+    use windows::Win32::Foundation::ERROR_CANCELLED;
+    e.chain().filter_map(|c| c.downcast_ref::<windows::core::Error>()).any(|w| w.code() == ERROR_CANCELLED.to_hresult())
+}
+
 /// Whether an open failed because the program the file's type names cannot be found or the type has no program: `CO_E_APPNOTFOUND`
 /// (0x800401F5, the error of issue 1520) and `ERROR_NO_ASSOCIATION` (0x80070483).
 fn app_missing(e: &anyhow::Error) -> bool {

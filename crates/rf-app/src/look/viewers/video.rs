@@ -1106,7 +1106,8 @@ impl MediaView {
                 v.push_mf_sound();
                 cx.notify();
             })))
-            .child(div().w(px(34.)).text_right().child(format!("{:.0}%", self.volume * 100.0)))
+            // (wide enough for "100 %", which has a space in French and German)
+            .child(div().w(px(38.)).whitespace_nowrap().text_right().child(crate::i18n::pct(self.volume * 100.0)))
             .into_any_element()
     }
 }

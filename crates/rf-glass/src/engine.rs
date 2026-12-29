@@ -328,6 +328,19 @@ impl Target {
     }
 }
 
+/// How long no new picture of the screen is taken after one of our windows was maximized or restored.
+///
+/// WHY: the window manager plays that change with a picture of the window as it was, and that picture is in the capture although the
+/// window itself is left out of it. The glass then read its own last frame and drew it again, darker every time: about 300 ms of flashes
+/// into black and red (measured 2026-12-29 with a recording of the window; the same change without glass is one step). So the glass
+/// takes its new size from the picture of the screen from before the change, and looks at the screen again when the change is over.
+const ZOOM_HOLD: Duration = Duration::from_millis(350);
+
+/// Whether a change from `before` to `now` is one the window manager plays with a picture of the window.
+fn zoom_flipped(before: Option<WinGeo>, now: WinGeo) -> bool {
+    before.is_some_and(|b| b.maximized != now.maximized)
+}
+
 /// Where a window is and what it needs, as measured in one turn.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct WinGeo {
@@ -400,7 +413,7 @@ const CLOAKED_BY_APP: u32 = 1;
 
 /// Whether a window whose `DWMWA_CLOAKED` is `value` is off the screen for the glass. A window opening with the glass
 /// (`set_opening`) is cloaked by its own app until the glass has drawn: that cloak alone does not count. Pure.
-fn counts_as_cloaked(value: u32, opening: bool) -> bool {
+pub(crate) fn counts_as_cloaked(value: u32, opening: bool) -> bool {
     if opening { value & !CLOAKED_BY_APP != 0 } else { value != 0 }
 }
 
@@ -1070,6 +1083,8 @@ struct Engine {
     last_device_check: Instant,
     /// The last time anything happened that the glass has to follow.
     last_activity: Instant,
+    /// Until when no picture of the screen is taken because a window is being maximized or restored (`ZOOM_HOLD`).
+    zoom_hold: Option<Instant>,
     /// How the windows are kept out of the capture. Chosen when the device is made (the first visible window), `Off` until then and again
     /// when the engine goes idle.
     mode: CaptureMode,
@@ -1180,6 +1195,7 @@ impl Engine {
             stats_on: false,
             last_device_check: Instant::now(),
             last_activity: Instant::now(),
+            zoom_hold: None,
             mode: CaptureMode::Off,
             excl: Exclusion::default(),
             foreign: Foreign::default(),
@@ -1655,6 +1671,9 @@ impl Engine {
                             back.push(k);
                             moved = true;
                         }
+                        if zoom_flipped(w.geo, g) && w.had_picture && self.mode == CaptureMode::Session {
+                            self.zoom_hold = Some(Instant::now() + ZOOM_HOLD);
+                        }
                         if w.geo != Some(g) {
                             w.geometry_changed(g, Instant::now());
                             moved = true;
@@ -2046,7 +2065,21 @@ impl Engine {
         if self.mode == CaptureMode::Session {
             self.scan_foreign(now);
         }
+        if let Some(until) = self.zoom_hold {
+            if now < until {
+                return false; // the glass is drawn from the picture from before the change meanwhile
+            }
+            // what was queued meanwhile shows the change: a whole new picture is asked for, and nothing is drawn until it is in
+            self.zoom_hold = None;
+            for m in self.mons.values_mut() {
+                m.resume();
+            }
+        }
         let Some(gfx) = self.gfx.as_ref() else { return false };
+        let zoomed: Vec<(isize, bool)> = self.wins.iter().filter(|(_, w)| w.active() && w.had_picture).filter_map(|(h, w)| Some((*h, w.geo?.maximized))).collect();
+        for m in self.mons.values_mut() {
+            m.watch_zoom(&zoomed);
+        }
         if self.mode == CaptureMode::Session {
             // menus and flyouts show without telling the engine
             self.excl.poll_extras(wgc::probe_window);
@@ -2630,6 +2663,15 @@ mod tests {
 
     fn geo_at(x: i32, y: i32, w: u32, h: u32, hmon: isize) -> WinGeo {
         WinGeo { x, y, w, h, dpi: 96, square: false, maximized: false, round: 8.0, hmon, also: [0; 2] }
+    }
+
+    #[test]
+    fn only_a_window_that_is_maximized_or_restored_holds_the_capture() {
+        let geo = geo_at(0, 0, 800, 600, 1);
+        let big = WinGeo { maximized: true, ..geo };
+        assert!(zoom_flipped(Some(geo), big) && zoom_flipped(Some(big), geo));
+        assert!(!zoom_flipped(None, big), "a window that opens maximized has no old picture");
+        assert!(!zoom_flipped(Some(geo), WinGeo { x: 40, w: 700, ..geo }), "a window that is dragged or resized is followed as before");
     }
 
     #[test]
