@@ -36,6 +36,11 @@ static SHELL_THREADS: Mutex<Vec<&'static ShellThread>> = Mutex::new(Vec::new());
 const SHELL_STUCK_AFTER: std::time::Duration = std::time::Duration::from_secs(20);
 /// Hard cap on replacement shell threads so repeated hangs cannot leak unlimited OS threads.
 const MAX_SHELL_THREADS: usize = 6;
+/// The threads of [`call_launch`]: what the user just clicked open. The last one is the one in use, as with the shell threads.
+static LAUNCH_THREADS: Mutex<Vec<&'static ShellThread>> = Mutex::new(Vec::new());
+/// A launch thread busy with one start for longer than this is left behind: a program whose start hangs, or Windows' permission
+/// question that nobody answers, does not hold the next click.
+const LAUNCH_STUCK_AFTER: std::time::Duration = std::time::Duration::from_secs(3);
 /// The thread of [`run_drag`]: a second one of the same kind, for drags only.
 static DRAG_THREAD: OnceLock<ShellThread> = OnceLock::new();
 /// The thread of [`run_preview`]: a dedicated STA for `preview_host` (preview handlers and MFPlay).
@@ -76,6 +81,7 @@ fn drain(hwnd: HWND) {
     let Some(t) = fixed
         .or_else(|| SHELL_THREADS.lock().iter().copied().find(mine))
         .or_else(|| MENU_THREADS.lock().iter().copied().find(mine))
+        .or_else(|| LAUNCH_THREADS.lock().iter().copied().find(mine))
     else {
         return;
     };
@@ -204,7 +210,7 @@ fn pick_shell_thread(
         last => {
             if last.is_some() {
                 log::warn!(
-                    "sta: the shell thread has been busy with one job for over {} s; a new one takes the shell work",
+                    "sta: a shell thread has been busy with one job for over {} s; a new one takes its work",
                     stuck_after.as_secs()
                 );
             }
@@ -394,6 +400,21 @@ pub fn call_first<R: Send + 'static>(limit: std::time::Duration, f: impl FnOnce(
     call_on(shell_thread(), limit, true, f)
 }
 
+/// [`call_first`] on a thread that only starts what the user just clicked: an app, a system tool, a Windows page.
+///
+/// WHY (issue 7492): going first in the shell thread's queue does not help while that thread is in a slow job (ejecting a drive, the
+/// listing of the apps, a property handler): "the shell did not answer in 15s" for clicks on the Dock and in Start.
+pub fn call_launch<R: Send + 'static>(limit: std::time::Duration, f: impl FnOnce() -> R + Send + 'static) -> Option<R> {
+    if ON_SHELL_THREAD.with(|c| c.get()) {
+        return Some(f());
+    }
+    let t = {
+        let mut threads = LAUNCH_THREADS.lock();
+        pick_shell_thread(&mut threads, std::time::Instant::now(), LAUNCH_STUCK_AFTER, MAX_SHELL_THREADS, || start_async("rf-launch-sta", true))
+    };
+    call_on(t, limit, false, f)
+}
+
 /// [`call`], with `limit` counted from the moment the job starts on the shell thread, not from when it was asked for: the time it
 /// waits behind other jobs is no failure. A caller still gives up after `wait_cap` in all, and a job whose caller gave up before it
 /// started is skipped rather than run for nobody.
@@ -471,6 +492,22 @@ mod tests {
         let _ = release.send(());
         assert_eq!(urgent.join().unwrap(), Some(()));
         assert_eq!(order.lock().first(), Some(&99), "the urgent job ran before the twenty that waited");
+    }
+
+    #[test]
+    fn a_start_does_not_wait_for_the_shell_thread_nor_for_a_start_that_hangs() {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        super::run(move |_| {
+            let _ = held.recv_timeout(Duration::from_secs(2));
+        });
+        assert_eq!(super::call_launch(Duration::from_secs(1), || 7), Some(7), "the shell thread is held meanwhile");
+        let _ = release.send(());
+        // (what a start asks of the shell thread is answered in place)
+        assert_eq!(super::call_launch(Duration::from_secs(1), || super::call(Duration::from_millis(10), || 8)), Some(Some(8)));
+        let (_free, stuck) = std::sync::mpsc::channel::<()>();
+        assert_eq!(super::call_launch(Duration::from_millis(50), move || drop(stuck.recv_timeout(Duration::from_secs(8)))), None);
+        std::thread::sleep(super::LAUNCH_STUCK_AFTER);
+        assert_eq!(super::call_launch(Duration::from_secs(1), || 9), Some(9), "the next click has a thread of its own");
     }
 
     #[test]
