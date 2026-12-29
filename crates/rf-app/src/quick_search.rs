@@ -1414,6 +1414,15 @@ fn still_installed(id: &str, installed: &[rf_win::apps::App]) -> bool {
     installed.is_empty() || installed.iter().any(|a| a.id.eq_ignore_ascii_case(id))
 }
 
+/// IDs and last use only. The Dock resolves these against its current list of installed apps.
+#[cfg(windows)]
+pub(crate) fn recent_app_ids() -> Vec<(u64, String)> {
+    with_usage(|m| m.values().filter_map(|u| match &u.target {
+        Target::App { id, .. } => Some((u.last, id.clone())),
+        _ => None,
+    }).collect())
+}
+
 /// What was opened most lately, for an empty query.
 pub(crate) fn recent() -> Vec<Item> {
     let used: HashMap<String, Use> = with_usage(|m| m.clone());
@@ -1992,6 +2001,8 @@ pub struct QuickSearch {
     items_generation: u64,
     /// How many of `items`, from the top, that search found: the ones under them are the last text's ([`with_old_below`]).
     fresh: usize,
+    /// The text of the last search.
+    searched: Option<SharedString>,
     pending: Option<How>,
     menu_requested: bool,
     /// The window's tallest size (from its top to the screen's bottom): the list scrolls past it.
@@ -2042,11 +2053,15 @@ impl QuickSearch {
     #[allow(clippy::too_many_arguments)]
     fn new(images: Entity<ImageCache>, ready: Option<Vec<Item>>, max_h: f32, glassy: bool, bar: bool, corner: bool, asked: Point<Pixels>, here: Option<Here>, command_folder: Option<commands::Here>, outside: Option<(TargetKind, isize)>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(if corner { t!("Ara") } else { t!("Uygulama, dosya ya da web'de ara") }));
-        let mut subs = vec![cx.subscribe_in(&input, window, |this: &mut Self, _, ev: &InputEvent, _, cx| {
-            if let InputEvent::Change = ev {
+        let mut subs = vec![cx.subscribe_in(&input, window, |this: &mut Self, input, ev: &InputEvent, _, cx| {
+            if ev.changes_search() {
                 // typed into while it still opens: the card is there at once, so that the letters are seen
                 this.opening = None;
-                this.run_search(cx);
+                // (an arrow key ends a composed syllable that was searched for already: a second search would put the selection back
+                // on the first row, issue 7824)
+                if this.searched.as_ref() != Some(&input.read(cx).value()) {
+                    this.run_search(cx);
+                }
             }
         })];
         if let Some(view) = here.as_ref().and_then(|h| h.view.upgrade()) {
@@ -2113,6 +2128,7 @@ impl QuickSearch {
             generation: 0,
             items_generation: 0,
             fresh: 0,
+            searched: None,
             pending: None,
             menu_requested: false,
             max_h,
@@ -2218,7 +2234,8 @@ impl QuickSearch {
         self.menu_requested = false;
         self.drag_press = None;
         let generation = self.generation;
-        let query = self.input.read(cx).value().to_string();
+        let query = self.input.read(cx).value();
+        self.searched = Some(query.clone());
         if let Some(here) = &mut self.here {
             here.refresh(cx);
         }
