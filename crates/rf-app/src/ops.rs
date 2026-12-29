@@ -2445,7 +2445,12 @@ pub(crate) fn drag_archive_items_out_then(items: Vec<PathBuf>, ended: impl FnOnc
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (members, stop) = (items.clone(), cancel.clone());
     let handle = std::thread::spawn(move || {
-        let copies = crate::archive_view::extract_items(&items, &|| stop.load(std::sync::atomic::Ordering::Relaxed), &mut |_| {});
+        // The same members dragged again take the copies the last drag made while the archive is unchanged (issue 7116), so a
+        // drag let go without a drop does not extract the whole selection again into another temp folder.
+        let copies = match crate::archive_view::dragged_copies(&items) {
+            Some(copies) => Ok(copies),
+            None => crate::archive_view::extract_items(&items, &|| stop.load(std::sync::atomic::Ordering::Relaxed), &mut |_| {}),
+        };
         // (so a drop of the copies back into the folder they came from is known: see `workspace::drop_files_then`)
         if let Ok(c) = &copies {
             crate::archive_view::note_dragged(&items, c);

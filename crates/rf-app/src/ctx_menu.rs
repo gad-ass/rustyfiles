@@ -616,7 +616,8 @@ impl FolderView {
         let single_archive = items.len() == 1
             && !single_dir
             && cx.global::<crate::settings::Settings>().browse_archives
-            && ((items[0].exists() && crate::archive_view::is_browsable(&items[0]))
+            // (the name first: the disk was asked about every file right-clicked, and a sleeping share held the window for that)
+            && ((crate::archive_view::may_be_archive_name(&items[0]) && items[0].exists() && crate::archive_view::is_browsable(&items[0]))
                 || (in_archive && crate::archive_view::is_browsable_by_name(&items[0])));
         let has_files = !self.selected_is_single_dir() || items.len() > 1;
         let target_dir = if single_dir { items[0].clone() } else { dir.to_path_buf() };
@@ -911,7 +912,7 @@ impl FolderView {
                         }
                     });
                 }));
-            } else if rf_win::fileactions::is_runnable(&p) && !in_archive {
+            } else if !in_archive && (rf_win::fileactions::is_runnable(&p) || rf_win::fileactions::is_program_shortcut(&p)) {
                 let run = move |_: &mut Window, _: &mut App| {
                     let p = p.clone();
                     rf_win::sta::run(move |owner| {

@@ -365,6 +365,10 @@ final class SidebarListView: HoverView {
     weak var owner: SidebarView?
     /// The item a drag is over (drawn as a drop target).
     private var dropIndex: Int? { didSet { if dropIndex != oldValue { needsDisplay = true } } }
+    /// Dragged folders are between two pinned ones: they are pinned before this one (the count: after the last).
+    private var pinGap: Int? { didSet { if pinGap != oldValue { needsDisplay = true } } }
+    /// Whether the drag has a folder in it, looked up once a drag (it is asked at every move of the pointer).
+    private var dragFolders: (drag: Int, any: Bool)?
     var items: [SidebarView.Item] = [] { didSet { refreshEjectIndicators() } }
     private final class EjectIndicator: NSProgressIndicator {
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -453,10 +457,20 @@ final class SidebarListView: HoverView {
         }
         let urls = FileListController.droppedURLs(info)
         fileDrag = !urls.isEmpty
+        pinGap = nil
         // on the "Pinned" header, folders get pinned (files are ignored, as in Explorer)
         if let h = rowIndex(at: pt), items[h].pinHeader {
             dropIndex = Self.folders(urls).isEmpty ? nil : h
             return dropIndex == nil ? [] : .link
+        }
+        // between two pinned folders, folders are pinned there; on one, everything goes into it
+        if !urls.isEmpty, !ArchiveDrag.carries(info), let gap = pinGap(at: pt) {
+            let drag = info.draggingSequenceNumber
+            if dragFolders?.drag != drag { dragFolders = (drag, !Self.folders(urls).isEmpty) }
+            if dragFolders?.any == true {
+                (pinGap, dropIndex) = (gap, nil)
+                return info.draggingSourceOperationMask.contains(.link) ? .link : info.draggingSourceOperationMask.contains(.copy) ? .copy : .generic
+            }
         }
         dropIndex = index(at: pt).flatMap { dropURL($0) != nil ? $0 : nil }
         // out of an archive: into folders and drives only
@@ -470,17 +484,29 @@ final class SidebarListView: HoverView {
         return FileListController.dropKind(info, urls, into: dest) == .copy ? .copy : .move
     }
 
+    /// The place among the pinned folders whose edge `p` is at (0: before the first), or nil: on a row's middle.
+    /// The edge is a quarter of the row, as on Windows (763).
+    func pinGap(at p: NSPoint) -> Int? {
+        let rows = zip(items, rects()).filter { $0.0.kind == .pinned }.map(\.1)
+        for (i, r) in rows.enumerated() where p.x >= r.minX && p.x <= r.maxX {
+            let edge = r.height / 4
+            if p.y >= r.minY - 2, p.y < r.minY + edge { return i }
+            if p.y > r.maxY - edge, p.y <= r.maxY + 2 { return i + 1 }
+        }
+        return nil
+    }
+
     // (asked again while the pointer rests, so the edge keeps scrolling)
     override func wantsPeriodicDraggingUpdates() -> Bool { true }
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { dragOperation(sender) }
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation { dragOperation(sender) }
     override func draggingExited(_ sender: NSDraggingInfo?) {
-        dropIndex = nil
+        (dropIndex, pinGap) = (nil, nil)
         fileDrag = false
     }
 
     override func draggingEnded(_ sender: NSDraggingInfo) {
-        dropIndex = nil
+        (dropIndex, pinGap) = (nil, nil)
         fileDrag = false
     }
 
@@ -493,7 +519,7 @@ final class SidebarListView: HoverView {
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         defer {
-            dropIndex = nil
+            (dropIndex, pinGap) = (nil, nil)
             fileDrag = false
         }
         if ArchiveDrag.carries(sender) {
@@ -502,6 +528,10 @@ final class SidebarListView: HoverView {
             return true
         }
         let urls = FileListController.droppedURLs(sender)
+        if let gap = pinGap {
+            Pins.insert(Self.folders(urls), at: gap)
+            return true
+        }
         if let i = dropIndex, items[i].pinHeader {
             for d in Self.folders(urls) where !MenuActions.isPinned(d) { MenuActions.setPinned(d, true) }
             return true
@@ -563,6 +593,15 @@ final class SidebarListView: HoverView {
         let p = Palette.of(self)
         let hot = hoverPoint.flatMap(rowIndex(at:))
         let selected = owner?.selectedURL.map(SidebarView.norm)
+        if let gap = pinGap {
+            // a line where the dragged folder will be pinned
+            let rows = zip(items, rects()).filter { $0.0.kind == .pinned }.map(\.1)
+            if let r = rows.indices.contains(gap) ? rows[gap] : rows.last {
+                p.accent.setFill()
+                NSBezierPath(roundedRect: NSRect(x: r.minX + 4, y: rows.indices.contains(gap) ? r.minY - 2 : r.maxY, width: r.width - 8, height: 2),
+                             xRadius: 1, yRadius: 1).fill()
+            }
+        }
         for (i, (item, r)) in zip(items, rects()).enumerated() {
             if item.kind == .header {
                 if item.pinHeader, fileDrag {
@@ -770,6 +809,15 @@ enum Pins {
 
     static func save(_ urls: [URL]) {
         UserDefaults.standard.set(urls.map(\.path), forKey: key)
+    }
+
+    /// Pins `urls` before the pin at `i` (the count: after the last); one pinned already moves there.
+    static func insert(_ urls: [URL], at i: Int) {
+        func same(_ a: URL, _ b: URL) -> Bool { a.standardizedFileURL.path == b.standardizedFileURL.path }
+        let list = load(), i = min(max(i, 0), list.count)
+        func rest(_ part: ArraySlice<URL>) -> [URL] { part.filter { p in !urls.contains { same($0, p) } } }
+        save(rest(list[..<i]) + urls + rest(list[i...]))
+        NotificationCenter.default.post(name: .rfPinsChanged, object: nil)
     }
 
     /// `from` takes the place of `onto` (by path: the drawn list may be from before).

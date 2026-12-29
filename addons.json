@@ -178,7 +178,14 @@
           "size": 364366
         }
       },
-      "icon": "https://raw.githubusercontent.com/MertBak/battray/v2.7.0/docs/icon.png"
+      "icon": "https://raw.githubusercontent.com/MertBak/battray/v2.7.0/docs/icon.png",
+      "locales": {
+        "zh-Hans": {
+          "summary": "Windows 任务栏里的轻量电池小组件，显示无线鼠标、键盘、耳机、手柄等设备的电量",
+          "description": "BatTray 用原生 Rust + Win32 直接通过 HID、SetupAPI 和 BLE GATT 读取无线设备电量，无需安装 Armoury Crate、Synapse、G HUB、iCUE 等厂商套件。单个 exe 约 1 MB、内存约 2 MB、空闲 CPU 0%，不含 Electron 或 WebView2。支持任务栏嵌入（含 rustyfiles 四边 Dock）、多种图标样式与低电量提醒、设备重命名与自定义 HID 设备，并支持简体中文等界面语言；可选笔记本电池与 UPS，提供 --probe --json 导出供脚本或 OBS/Stream Deck 使用。无遥测，程序未签名。",
+          "usage": "安装后点击“打开”即可运行，已连接的无线设备电量直接显示在任务栏，首次启动默认开启随 Windows 启动。左键（或 Ctrl+Alt+B）打开详细电量面板，中键立即刷新，右键打开菜单（刷新、设置、显示设备开关、检查更新、退出）。首次运行若 Windows SmartScreen 提示，选择“更多信息 → 仍要运行”。设置中可调整位置、样式、通知、刷新间隔和语言；在 battray.exe 旁放空 portable.txt 可启用便携模式。"
+        }
+      }
     },
     {
       "id": "rustyeq",
@@ -220,7 +227,7 @@
     {
       "id": "rustyisland",
       "name": "rustyisland",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "license": "MIT",
       "by": "community",
       "author": "CHEYCKIT",
@@ -229,9 +236,9 @@
       "icon": "https://raw.githubusercontent.com/CHEYCKIT/rustyisland/main/assets/rustyisland.svg",
       "files": {
         "x64": {
-          "url": "https://github.com/CHEYCKIT/rustyisland/releases/download/v1.0.0/rustyisland-1.0.0-x64.zip",
-          "sha256": "a9fa6ea29ba13e90ec2ce8ef84fa67f9a8e3e0bb95fba6ae4630f15f2900f23b",
-          "size": 7217455
+          "url": "https://github.com/CHEYCKIT/rustyisland/releases/download/v1.0.1/rustyisland-1.0.1-x64.zip",
+          "sha256": "26ec3c6c6dd6da93eb988f6c223f54c40f69bcdaa5e9e0b03e7a0ca00fd82390",
+          "size": 7222129
         }
       },
       "summary": "A notch at the top of the screen: Windows notifications, music controls and a clipboard history",
@@ -672,6 +679,11 @@
           "summary": "자동으로 다시 생성되는 데이터를 정리하고, RAM 사용량과 로그인 시 시작하는 항목을 보여줍니다: 브라우저, Electron 및 WebView2 캐시, 셰이더 캐시, 임시 파일, 패키지 캐시",
           "description": "프로그램 이름 목록이 아닌 각 프로그램이 사용하는 폴더 구조로 캐시 폴더를 찾고, 몇 초 안에 크기를 합산합니다. 확인 대화 상자에서 삭제할 용량을 표시한 뒤 사용자가 선택한 항목만 제거합니다. 하나의 용량 표시 및 공간 확보 버튼과 권장 항목 및 모든 항목 목록이 있습니다. 실행 중인 프로그램은 통째로 건너뛰고 링크를 따라가지 않으며 프로필 데이터(기록, 쿠키, 암호, 세션)는 절대 건드리지 않습니다. 창에는 Memory와 Startup 페이지가 더 있습니다. Memory는 사용 중·캐시·여유 RAM, 커밋 메모리와 두 커널 풀, 비공개 메모리를 가장 많이 쓰는 프로그램 14개를 페이지를 여는 동안 2초마다 보여주며, 페이지를 연 뒤 64MB 이상이면서 25% 넘게 늘어난 프로그램에는 표시가 붙습니다. 읽기만 하며 작업 집합을 정리하거나 비우지 않습니다. Startup은 Windows가 로그인 시 시작하는 Run 키와 시작 폴더를 보여주고, 내 계정 항목은 Task Manager가 쓰는 것과 같은 StartupApproved 스탬프로 켜고 끕니다. 아무것도 삭제하지 않으며 모든 사용자 항목은 자물쇠와 함께 표시됩니다. 네트워크로 아무것도 전송하지 않고 Windows와 함께 시작하지 않으며 관리자 권한을 요구하지 않습니다. 테마, 색상, 강조 색, 글꼴, 텍스트 크기, 언어(창에서는 영어, 터키어, 독일어, 스페인어 지원) 및 HyperGlass 등 rustyfiles의 모양 설정을 따릅니다.",
           "usage": "설치 후 열기를 누르면 바로 검사합니다. Free up space(공간 확보)는 삭제할 용량을 확인한 다음 공간을 확보합니다. Scan again(다시 검사)으로 다시 검사할 수 있고 All items(모든 항목)에는 패키지 캐시와 휴지통(기본적으로 꺼짐)을 포함해 발견된 모든 캐시를 표시합니다. Memory와 Startup은 Disk와 같은 창에 있으며, Startup의 스위치는 내 계정 항목에만 적용되고 모든 사용자 항목은 관리자가 필요합니다. 설정은 %APPDATA%\\rustysweep, 정리 로그와 ui.log는 %LOCALAPPDATA%\\rustysweep에 저장되며 제거 시 두 위치 모두 정리됩니다."
+        },
+        "zh-Hans": {
+          "summary": "释放可自动回收的空间，并查看内存占用与开机启动项：浏览器、Electron 与 WebView2 缓存、着色器缓存、临时文件和包缓存",
+          "description": "按程序自身的目录结构定位缓存文件夹，而非按名称清单，几秒内汇总大小，只在一次明确列出释放量的确认后删除你勾选的项目。一个数字加一个“释放空间”按钮，并提供“推荐”和“全部项目”两个列表。正在运行的程序整体跳过，从不跟随符号链接，也绝不触碰个人资料数据（历史记录、Cookie、密码、会话）。窗口另有“内存”和“启动”两页。“内存”显示已用、缓存和空闲 RAM、已提交内存及两个内核池，以及占用私有内存最多的 14 个程序（页面打开时每 2 秒采样一次），对打开页面后增长超过 64 MB 且增幅达四分之一的程序加标记；只读取，绝不清理或压缩。“启动”列出 Windows 登录时启动的 Run 键和启动文件夹，使用与任务管理器相同的 StartupApproved 标记切换你自己的条目：不删除任何内容，所有用户的条目带锁标出。不联网、不随 Windows 启动、不需要管理员权限。外观跟随 rustyfiles：主题、颜色、强调色、字体、字号、语言（窗口内支持英语、土耳其语、德语和西班牙语）和 HyperGlass。",
+          "usage": "安装后点击“打开”，会立即扫描；“释放空间”会请你确认释放量后执行。“重新扫描”再次扫描；“全部项目”显示找到的所有缓存，包括包缓存和回收站（默认关闭）。“内存”和“启动”与“磁盘”在同一窗口；启动页开关仅用于你自己的条目，所有用户条目需要管理员。设置位于 %APPDATA%\\rustysweep；清理日志与 ui.log 位于 %LOCALAPPDATA%\\rustysweep，卸载时会一并清除。"
         }
       }
     },
@@ -712,6 +724,11 @@
           "summary": "Windows Precision Touchpad için üç ve dört parmak hareketleri.",
           "description": "Dosya Gezgini yerine rustyfiles kullanırken masaüstünü gösterin, pencereleri geri getirin ve uygulamalar arasında geçiş yapın. Glide hareketleri bilgisayarınızda işler ve ağ üzerinden veri göndermez.",
           "usage": "Hareketleri ayarlamak için Aç düğmesine basın. 1.6.1 sürümünden geçerken Güncelle ve ardından bir kez Aç düğmesine basın. Sonraki güncellemelerde çalışan Glide yeni sürüme kendiliğinden geçer. Test modunda Windows hareketleri etkin kalır."
+        },
+        "zh-Hans": {
+          "summary": "为 Windows 精确式触控板提供三指与四指手势",
+          "description": "当 rustyfiles 替代资源管理器时，可显示桌面、还原窗口和切换应用。Glide 在本机处理触控板输入，不通过网络发送任何数据。",
+          "usage": "点击“打开”配置手势。从 1.6.1 升级？请点击“更新”，然后再点一次“打开”。今后商店更新后 Glide 会自动切换版本。测试模式会暂停 Glide 动作；Windows 自带手势仍然有效。"
         }
       }
     },
@@ -735,7 +752,14 @@
       "icon": "https://github.com/ItsJhonAlex/Obriva/releases/download/v0.1.2/obriva.png",
       "summary": "A local task workspace with spaces, projects, checklists, and Kanban boards.",
       "description": "Obriva keeps spaces, projects, checklists, and Kanban boards in a local SQLite database. It follows the rustyfiles look while it runs: theme, colours, accent, font, text size, language, and window material. Existing TaskFlow data under %APPDATA%\\TaskFlow is copied into %APPDATA%\\Obriva on first launch. It sends nothing over the network.",
-      "usage": "Install it, then Open it. Create a space, add a project, and switch between Checklist and Kanban. Right-click the sidebar to collapse it or move it to another side. Data stays in %APPDATA%\\Obriva."
+      "usage": "Install it, then Open it. Create a space, add a project, and switch between Checklist and Kanban. Right-click the sidebar to collapse it or move it to another side. Data stays in %APPDATA%\\Obriva.",
+      "locales": {
+        "zh-Hans": {
+          "summary": "本地任务工作区，支持空间、项目、清单和看板",
+          "description": "Obriva 将空间、项目、清单和看板保存在本地 SQLite 数据库中。运行时跟随 rustyfiles 外观：主题、颜色、强调色、字体、字号、语言和窗口材质。首次启动时会把 %APPDATA%\\TaskFlow 中已有的 TaskFlow 数据复制到 %APPDATA%\\Obriva。不向网络发送任何数据。",
+          "usage": "安装后点击“打开”。创建空间、添加项目，并在“清单”与“看板”间切换。右键侧边栏可折叠或移到另一侧。数据保存在 %APPDATA%\\Obriva。"
+        }
+      }
     },
     {
       "id": "mrpicker",
@@ -761,6 +785,13 @@
           "url": "https://github.com/MrNizzy/mrpicker/releases/download/v0.1.0/mrpicker-0.1.0-arm64.zip",
           "sha256": "07d0d4a132a6170d11375d832e4a5b7f963d3151eadd573f790f444726fdbd60",
           "size": 433998
+        }
+      },
+      "locales": {
+        "zh-Hans": {
+          "summary": "类 PowerToys 的屏幕取色器，适配 rustyfiles",
+          "description": "用全局快捷键（默认 Ctrl+Alt+C）拾取屏幕上任意像素，并以 HEX、RGB 或 HSL 复制色值。变暗的全屏遮罩带放大镜跟随光标，不会抢走原应用的焦点。mrpicker 常驻托盘，保留 20 色历史，其设置窗口跟随 rustyfiles 外观与语言。",
+          "usage": "按 Ctrl+Alt+C（或左键点击托盘图标、在托盘菜单选“取色”）打开放大镜遮罩，再左键点击复制所取颜色。按 Esc 或右键取消。从托盘菜单打开“设置”可修改快捷键、默认格式、历史记录、开机自启和语言。命令行参数：--pick、--settings、--resident、--quit、--uninstall、--theme <system|light|dark|black>、--lang <代码>。"
         }
       }
     },
@@ -793,7 +824,14 @@
       "screenshots": [
         "https://raw.githubusercontent.com/SimplementJohn/RUSTY-RDC/v0.19.0/docs/images/rusty-files.png",
         "https://raw.githubusercontent.com/SimplementJohn/RUSTY-RDC/v0.19.0/docs/images/dock.png"
-      ]
+      ],
+      "locales": {
+        "zh-Hans": {
+          "summary": "用 Rust 实现的远程桌面连接：Windows 电脑与 SSH 服务器集中管理",
+          "description": "RUSTY-RDC 以 Windows 自带远程桌面连接的布局打开 Windows 电脑，并在终端中打开 SSH 服务器、旁边附带其文件。已保存的服务器可设置名称、颜色、徽标和标签。已打开的会话显示在屏幕边缘的停靠栏中，最多可四个并排在一个窗口。支持打开 .rdp 文件。跟随 rustyfiles 的主题、颜色、强调色、字体、字号、语言和窗口材质（含 HyperGlass），并在运行时同步。仅连接到你指定的电脑与网关时才联网，显示连接统计时会向远程桌面发送 ping。无遥测。由 rustyfiles 负责更新，自身不检查更新。独立项目，与 Microsoft 无关，仍在成长中：如遇到无响应的服务器欢迎反馈。",
+          "usage": "安装后点击“打开”，输入计算机名或在“服务器”标签保存服务器。“GitHub”标签提供外观与语言选项，若不想用 rustyfiles 风格可在此更换。设置与已保存服务器位于 %APPDATA%\\RustyRDC，已保存密码位于 Windows 凭据管理器。卸载后两者均保留。单独安装的 RUSTY-RDC 也会共用它们。"
+        }
+      }
     },
     {
       "id": "rustypad",
@@ -820,7 +858,14 @@
         "https://raw.githubusercontent.com/thebefast6239/rustypad/v0.1.1/docs/screenshots/rustypad-dark.png",
         "https://raw.githubusercontent.com/thebefast6239/rustypad/v0.1.1/docs/screenshots/rustypad-black.png",
         "https://raw.githubusercontent.com/thebefast6239/rustypad/v0.1.1/docs/screenshots/rustypad-glass.png"
-      ]
+      ],
+      "locales": {
+        "zh-Hans": {
+          "summary": "轻量原生 Windows 纯文本编辑器，跟随 RustyFiles 外观",
+          "description": "rustypad 打开、编辑并保存 UTF-8 纯文本，支持安全的原子保存、外部改动检测、撤销/重做和未保存更改提醒。它是 RustyFiles 的独立社区加载项：默认实时跟随 look.json（浅色、深色和 Black 主题、颜色、强调色、界面字体与字号、语言，以及 Solid、Mica、Mica Alt、Acrylic 或 HyperGlass 窗口材质），单独启动时回退到 Windows 系统外观。HyperGlass 使用 RustyFiles 的 rf-glass 引擎；材质不可用时回退到 Acrylic 或 Solid。rustypad 不联网、无遥测、无广告、无账户、无自更新，不修改注册表或系统；设置与本地恢复快照保存在 %APPDATA%\\rustypad 和 %LOCALAPPDATA%\\rustypad。若更新或卸载过程中进程被结束，本地恢复可保护未保存文本。程序未签名。",
+          "usage": "安装后点击“打开”即可开始空白文档。rustypad 也支持打开命令行传入的文件路径。设置位于 %APPDATA%\\rustypad\\settings.json：跟随 RustyFiles（默认）或使用本地浅色/深色/Black 主题；“自动换行”在“视图”菜单中。若保存前进程被结束，未保存文本会保留用于本地恢复。"
+        }
+      }
     },
     {
       "id": "dockplay",
@@ -845,7 +890,14 @@
       "usage": "Install it, then Open it and play something: the capsule stands beside the Dock's clock. Right click it to pick the player to follow, untick the sources to leave out (a browser, say), and for Start with Windows (off until you turn it on) and Quit.",
       "screenshots": [
         "https://raw.githubusercontent.com/maximemchlt/dockplay/v0.1.1/assets/screenshot.png"
-      ]
+      ],
+      "locales": {
+        "zh-Hans": {
+          "summary": "在 Dock 时钟旁的小胶囊中显示正在播放的内容",
+          "description": "位于 Dock 图标与时钟之间的胶囊，显示封面、标题、演奏者，以及上一首、播放/暂停、下一首。悬停可看大封面与进度条，点击可打开播放器。随 Dock 显示与隐藏，仅当程序存在 Windows 媒体会话（Spotify、浏览器、媒体播放器）时出现。以 HyperGlass 绘制，与 Dock 一致，并跟随 Dock 外观及 rustyfiles 的强调色、字体、字号与语言（英语和法语）。仅支持主显示器，Dock 位于底部或顶部时可用。不联网。",
+          "usage": "安装后点击“打开”并播放媒体：胶囊会出现在 Dock 时钟旁。右键可选择要跟随的播放器、取消勾选要排除的来源（如浏览器），以及“随 Windows 启动”（默认关闭）和“退出”。"
+        }
+      }
     },
     {
       "id": "rustypop",
@@ -885,6 +937,11 @@
           "summary": "Una tarjeta 3D animada durante unos segundos cuando se conecta un aparato",
           "description": "Conecta unos auriculares Bluetooth, un mando, una memoria USB o un ratón y durante unos segundos aparece una pequeña tarjeta con un modelo 3D animado, el nombre y, si el aparato lo informa, la batería o el espacio libre. 15 modelos en cuatro estilos (Premium, Retro, Arcilla, Holograma), seis fondos, sonidos propios y ajustes para cada tipo y cada aparato. Sigue el tema, el color de énfasis, la fuente, el tamaño del texto, el idioma y HyperGlass de rustyfiles. Escrito en Rust: ocupa unos 5 MB mientras espera y no usa CPU; todo lo 3D vive en un proceso aparte que termina con la tarjeta. No usa la red ni necesita permisos de administrador. Guarda sus ajustes en %APPDATA%\\rustypop. Iniciar con Windows está desactivado hasta que tú lo actives.",
           "usage": "Pulsa Abrir: RustyPop espera junto al reloj y la primera vez muestra sus ajustes. Conecta algo, o elige Ver una demo. Un clic en el icono junto al reloj abre los ajustes; el clic derecho permite pausarlo o salir."
+        },
+        "zh-Hans": {
+          "summary": "设备连接时弹出数秒的动画 3D 卡片",
+          "description": "连接蓝牙耳机、手柄、U 盘或鼠标时，会出现一张显示数秒的小卡片，带动画 3D 模型、设备名称，以及设备上报时的电量或剩余空间。提供 4 种风格（Premium、Retro、Clay、Hologram）共 15 个模型、6 种背景、自带音效，并可按类型和设备分别设置。跟随 rustyfiles 的主题、强调色、字体、字号、语言和 HyperGlass。用 Rust 编写：待机约 5 MB 内存、零 CPU；所有 3D 相关逻辑在独立进程中运行，随卡片结束。不联网、无需管理员权限。设置位于 %APPDATA%\\rustypop。随 Windows 启动默认关闭。",
+          "usage": "点击“打开”：RustyPop 驻留在时钟旁，首次会显示设置。连接设备或点击“查看演示”。点击时钟旁的图标打开设置，右键可暂停或退出。"
         }
       }
     },
@@ -919,7 +976,14 @@
         "https://raw.githubusercontent.com/AS82mr/HyperGit/v1.1.2/assets/history-hold-diff.png",
         "https://raw.githubusercontent.com/AS82mr/HyperGit/v1.1.2/assets/liquid-glass.png",
         "https://raw.githubusercontent.com/AS82mr/HyperGit/v1.1.2/assets/publish-and-organizer.png"
-      ]
+      ],
+      "locales": {
+        "zh-Hans": {
+          "summary": "快速 Git 侧边栏，跟随 rustyfiles 当前文件夹：暂存、提交、推送、拉取、分支、历史与差异预览",
+          "description": "HyperGit 位于屏幕边缘（顶部、左侧、右侧或浮动气泡），跟踪 rustyfiles 中打开的 Git 仓库。可查看更改、暂存或放弃单个文件、提交、修订、推送、拉取、切换或新建分支、查看提交历史、从旧提交还原单个文件、按住 Diff 预览更改，以及将文件夹发布到新的远程仓库。使用 Git Credential Manager 登录账号，读取仓库时禁用 core.fsmonitor 与 ext-diff/textconv，仅在你显式触发 Git 操作时联网。可选通过 localhost 回环（127.0.0.1，设置中可开关）与 dcIslands 同步实时仓库徽标和通知。实时跟随 rustyfiles 的 look.json（浅色、深色、黑色、颜色、强调色、字体、字号，以及通过 rf-glass 实现的 Solid、Mica、Mica Alt、Acrylic 或 HyperGlass），单独打开时使用独立主题。无遥测、无自更新，由 rustyfiles 负责更新。",
+          "usage": "安装后点击“打开”。在 rustyfiles 中打开 Git 文件夹，或从顶栏选择仓库。按 Ctrl+Alt+G 可从任意位置切换显示，Esc 折叠，或拖动胶囊吸附到顶部、左侧、右侧或浮动。按住任意 Diff 按钮左键并滚动可在不移动指针的情况下预览。设置保存在 %APPDATA%\\hypergit\\config.json；可选“随 Windows 启动”会添加 HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\HyperGitNative，可通过 --uninstall 移除。"
+        }
+      }
     },
     {
       "id": "rfgenie",
@@ -950,7 +1014,14 @@
       "screenshots": [
         "https://raw.githubusercontent.com/maximemchlt/rfgenie/v0.3.1/assets/settings.png",
         "https://raw.githubusercontent.com/maximemchlt/rfgenie/v0.3.1/assets/effects.png"
-      ]
+      ],
+      "locales": {
+        "zh-Hans": {
+          "summary": "窗口动画：精灵收进 Dock、火焰、碎玻璃等 32 种特效",
+          "description": "窗口最小化或关闭时播放动画，恢复或打开时反向播放：包括 macOS 的精灵效果（将窗口吸入 Dock 图标），以及 Simon Schneegans 等开发的 GNOME 扩展 Burn-My-Windows 的 32 种特效（火焰、矩阵、碎玻璃、传送门等）。每种特效都有可调选项与实时预览，并可按应用、对话框或电池状态配置不同方案。设置窗口跟随 rustyfiles 的主题、配色、强调色、字体、字号与语言（英语、法语、中文）；搭配 HyperGlass 时支持亚克力效果。为显示已关闭的窗口，它会记录最近使用的窗口在前台时的画面：画面只留在显存中，从不保存，也不经过网络。需要 Windows 11，Dock 位于屏幕底部。",
+          "usage": "安装后点击「打开」即可启用动画并显示设置窗口。开启一种特效后，点击旁边的眼睛图标可预览。「开机启动」位于设置底部，默认关闭，需要时再打开。当 Dock 自带的「最小化飞向 Dock」动画开启时（设置 › Dock），最小化交由它处理。"
+        }
+      }
     },
     {
       "id": "rustytree",
@@ -982,7 +1053,14 @@
         "https://raw.githubusercontent.com/gad-ass/rustytree/v2612.28.7/docs/pictures/numbered.png",
         "https://raw.githubusercontent.com/gad-ass/rustytree/v2612.28.7/docs/pictures/older-versions.png",
         "https://raw.githubusercontent.com/gad-ass/rustytree/v2612.28.7/docs/pictures/filter.png"
-      ]
+      ],
+      "locales": {
+        "zh-Hans": {
+          "summary": "查看磁盘空间被什么占用：文件夹树与方块图并排显示",
+          "description": "RustyTree 扫描磁盘或文件夹，并在扫描过程中并排显示文件夹树和矩形树图。方块按大小、文件类型或层级着色，提供最大文件、文件类型及重复内容文件列表（整组图像序列或仿真数据算作一项）。筛选器只显示你指定的文件，编号图片合并为一行和一个方块。它还会列出旧版本（如 film_v1、film_v2）、指出不匹配之处，且不自动做任何标记。“空间”可在删除前通过 rustyfiles 预览文件（1.3.3 或更高版本）。删除仅移入回收站，且需先确认；若回收站无法保留该文件则拒绝删除。跟随 rustyfiles 的主题、强调色、字体、字号、玻璃效果和语言；178 条文案中有 89 条为机器翻译。无需管理员权限；仅当你选择更快扫描 NTFS 驱动器时才请求管理员权限。不联网。程序未签名。",
+          "usage": "安装后点击“打开”，选择磁盘或文件夹。点击方块可在树中定位文件，双击可只看某个文件夹。设置中可将“用 RustyTree 扫描”加入文件夹和磁盘菜单（默认关闭）；卸载插件时会移除该项。"
+        }
+      }
     },
     {
       "id": "ripple-dock",
@@ -1009,7 +1087,14 @@
         "https://raw.githubusercontent.com/DrQwerciaks/ripple-dock/v0.1.3/assets/dock.png",
         "https://raw.githubusercontent.com/DrQwerciaks/ripple-dock/v0.1.3/assets/settings.png",
         "https://raw.githubusercontent.com/DrQwerciaks/ripple-dock/v0.1.3/assets/menu.png"
-      ]
+      ],
+      "locales": {
+        "zh-Hans": {
+          "summary": "在 rustyfiles Dock 中再加一个胶囊：带歌词的音乐、Discord 通话与无线设备电量",
+          "description": "以 Dock 自身的玻璃与高度，立于时钟旁。音乐：封面、标题、上一首、暂停、下一首，开启后可显示同步滚动的歌词。Discord：通话成员、谁在说话、谁被静音，点击即可静音或拒听。电量：每台无线设备的百分比与进度条，插电或断电时有简短提示。另有两项默认关闭的按钮：切换下一个音频输出、全局静音麦克风。各部分可单独关闭并调整顺序。向左端拉动胶囊可缩小，封面变成旋转唱片。提供 12 种主题、自定义 #hex 颜色或 theme.css 文件、封面取色，或 Ripple Island 主题。程序全屏时自动隐藏。仅在以下情况联网：歌词（歌名、歌手、专辑和时长发给 lrclib.net，默认关闭）以及连接 Discord 后（使用你自己的 Discord 应用）。其姊妹作 Ripple Island 的创意与测试来自 IAmSympathy。音乐部分基于 Rover1218 的 PixelPerch（MIT）。",
+          "usage": "安装后点击“打开”。胶囊出现在 Dock 时钟旁。右键打开菜单和设置；首次启动的窗口会说明如何连接 Discord。设置位于 %APPDATA%\\Ripple Dock；随 Windows 启动默认关闭。"
+        }
+      }
     },
     {
       "id": "kinoplay",
@@ -1035,7 +1120,14 @@
       "screenshots": [
         "https://raw.githubusercontent.com/leonsivanaDev/kinoplay/v0.1.1/docs/screenshots/home.png",
         "https://raw.githubusercontent.com/leonsivanaDev/kinoplay/v0.1.1/docs/screenshots/miniplayer.png"
-      ]
+      ],
+      "locales": {
+        "zh-Hans": {
+          "summary": "原生 Rust + GPUI 快速视频与音频播放器，毛玻璃界面（需 PATH 中有 ffmpeg 与 ffprobe）",
+          "description": "KinoPlay 是用 Rust 和 GPUI 构建的 Windows 轻量原生媒体播放器。提供带缓存的即时媒体库启动、整齐的响应式网格卡片、按日期/名称/大小排序与分组、全画布视频播放与自动隐藏控件、停靠式迷你播放器，以及 Windows“打开方式”集成。注意：需要系统 PATH 中安装 ffmpeg 与 ffprobe，用于媒体探测、解码和缩略图。",
+          "usage": "确保 ffmpeg 和 ffprobe 在 PATH 中，然后安装并打开 KinoPlay 浏览“音乐”“视频”“下载”，或在命令行传入媒体文件路径。通过“配置 → 与 RustyFiles / Windows 关联”注册“打开方式”；卸载时运行 kinoplay.exe --uninstall 移除这些注册表项。"
+        }
+      }
     }
   ]
 }

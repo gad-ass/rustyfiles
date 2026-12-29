@@ -471,7 +471,7 @@ fn sourced_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<SourcedIm
         // where WIC took 200 to 2400 ms, the same picture in the same process. Only while the folder's first tiles are
         // being made at normal priority (`Burst`): in background mode the shell is the better deal, because it decodes
         // in another process at its own priority.
-        if in_burst() && crate::pane_picture::handles(path) && let Some(b) = crate::look::decode::own_picture_thumbnail(path, size) {
+        if in_burst() && crate::pane_picture::handles(path) && !four_colour_jpeg(path) && let Some(b) = crate::look::decode::own_picture_thumbnail(path, size) {
             return Ok((b, Some(PictureSource::File)));
         }
     }
@@ -1647,6 +1647,46 @@ fn mark_rebuilt_for_gen(path: &Path, size: u32, fit: u32, kind: u8, dir_gen: u32
     map.insert((refresh_path_key(path), size, fit, kind), dir_gen);
 }
 
+/// Whether the file is a JPEG in CMYK (four colour parts), as print programs save it. Our own decoder turns those into RGB without
+/// their colour profile, far too vivid; the shell reads the profile, so it is asked for them first (issue 7627). Reads the file's
+/// header only.
+fn four_colour_jpeg(path: &Path) -> bool {
+    std::fs::File::open(path).ok().and_then(|f| jpeg_parts(&mut std::io::BufReader::new(f))) == Some(4)
+}
+
+/// How many colour parts a JPEG has, from its frame header; `None` for any other file.
+fn jpeg_parts(r: &mut (impl std::io::Read + std::io::Seek)) -> Option<u8> {
+    let mut two = [0u8; 2];
+    r.read_exact(&mut two).ok()?;
+    if two != [0xFF, 0xD8] {
+        return None;
+    }
+    // (a real file has a few dozen parts before the frame header; a broken one must not be walked for ever)
+    for _ in 0..1000 {
+        r.read_exact(&mut two).ok()?;
+        // (any number of FF may stand before a marker)
+        while two[0] == 0xFF && two[1] == 0xFF {
+            r.read_exact(&mut two[1..]).ok()?;
+        }
+        let [0xFF, marker] = two else { return None };
+        match marker {
+            0x01 | 0xD0..=0xD7 => continue,
+            0xD8..=0xDA => return None,
+            _ => {}
+        }
+        r.read_exact(&mut two).ok()?;
+        let rest = u16::from_be_bytes(two).checked_sub(2)?;
+        // (C4, C8 and CC are tables, not frame headers)
+        if matches!(marker, 0xC0..=0xCF) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
+            let mut head = [0u8; 6];
+            r.read_exact(&mut head).ok()?;
+            return Some(head[5]);
+        }
+        r.seek(std::io::SeekFrom::Current(rest.into())).ok()?;
+    }
+    None
+}
+
 /// Decodes a picture directly from disk on a manual F5 refresh, bypassing Windows' thumbnail cache and any stale EXIF
 /// embedded thumbnail for common image formats before falling back to [`get_image`].
 fn remade_thumbnail(req: &Request) -> Option<Arc<Bgra>> {
@@ -1655,7 +1695,8 @@ fn remade_thumbnail(req: &Request) -> Option<Arc<Bgra>> {
     unsafe { SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, Some(w.as_ptr().cast()), None) };
     let direct = (!req.path.is_dir()
         && matches!(req.kind, Kind::Thumbnail | Kind::ThumbnailOnly)
-        && is_common_picture(&req.path))
+        && is_common_picture(&req.path)
+        && !four_colour_jpeg(&req.path))
         .then(|| crate::look::decode::own_picture_thumbnail(&req.path, req.size))
         .flatten();
     let made = direct.or_else(|| get_image(&req.path, req.size, req.kind).ok())?;
@@ -2216,6 +2257,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert!(super::is_common_picture(Path::new("a.JPG")) && super::is_common_picture(Path::new("b.png")));
         assert!(!super::is_common_picture(Path::new("c.mp4")) && !super::is_common_picture(Path::new("d")));
+    }
+
+    /// Issue 7627: a CMYK JPEG is told by its frame header, whatever stands before it, and a broken file is just not one.
+    #[test]
+    fn a_cmyk_jpeg_is_told_by_its_header() {
+        let parts = |bytes: &[u8]| super::jpeg_parts(&mut std::io::Cursor::new(bytes));
+        let file = |frame: u8, colours: u8| {
+            let mut v = vec![0xFF, 0xD8, 0xFF, 0xE2, 0, 6, 0xFF, 0xC0, 1, 2, 0xFF, 0xC4, 0, 3, 9, 0xFF, 0xFF, frame, 0, 8 + 3 * colours, 8, 0, 16, 0, 16, colours];
+            v.resize(v.len() + 3 * colours as usize, 1);
+            v
+        };
+        assert_eq!(parts(&file(0xC0, 4)), Some(4));
+        assert_eq!((parts(&file(0xC2, 3)), parts(&file(0xC0, 1))), (Some(3), Some(1)), "progressive RGB, and grey");
+        let whole = file(0xC0, 4);
+        assert!((0..20).all(|n| parts(&whole[..n]).is_none()), "cut off before the frame header ends");
+        assert_eq!(parts(b"\x89PNG\r\n\x1a\n"), None);
+        assert_eq!(parts(&[0xFF, 0xD8, 0xFF, 0xE0, 0, 1]), None, "a length that cannot be");
+        let real = std::env::temp_dir().join(format!("rf-cmyk-{}.jpg", std::process::id()));
+        image::RgbImage::from_pixel(16, 16, image::Rgb([200, 40, 90])).save(&real).unwrap();
+        assert!(!super::four_colour_jpeg(&real));
+        assert_eq!(super::jpeg_parts(&mut std::fs::File::open(&real).unwrap()), Some(3));
+        let _ = std::fs::remove_file(&real);
     }
 
     #[test]

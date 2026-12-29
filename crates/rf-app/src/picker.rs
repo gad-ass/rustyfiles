@@ -662,9 +662,11 @@ fn open_window(pipe: File, req: Request, start: Location, cx: &mut App) {
         window_background: crate::theme::window_material(WindowBackgroundAppearance::MicaBackdrop),
         ..rf_ui::title_bar::window_options()
     };
-    // the folders open in rustyfiles' own windows come along as tabs (issue 226), after the one the dialog starts in
+    // the folders open in rustyfiles' own windows come along as tabs (issue 226), after the one the dialog starts in, unless that is
+    // switched off (issue 7446)
     let start_path = start.path().map(Path::to_path_buf);
-    let others: Vec<PathBuf> = crate::workspace::open_folders(cx)
+    let with_tabs = cx.try_global::<crate::settings::Settings>().is_none_or(|s| s.dialog_open_tabs);
+    let others: Vec<PathBuf> = if with_tabs { crate::workspace::open_folders(cx) } else { Vec::new() }
         .into_iter()
         .filter(|p| start_path.as_ref().is_none_or(|s| !s.as_os_str().eq_ignore_ascii_case(p.as_os_str())))
         .take(MORE_TABS)

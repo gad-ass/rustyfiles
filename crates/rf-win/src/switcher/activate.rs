@@ -132,7 +132,11 @@ impl ActivateOps for Win32Ops {
     }
 
     fn restore(&mut self, hwnd: isize) -> bool {
-        crate::dock::launch::restore_target_async(h(hwnd)).2
+        let taken = crate::dock::launch::restore_target_async(h(hwnd)).2;
+        if taken {
+            crate::dock::launch::see_it_on_top(hwnd);
+        }
+        taken
     }
 
     fn switch_to(&mut self, hwnd: isize) {

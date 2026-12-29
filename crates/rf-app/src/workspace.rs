@@ -3256,6 +3256,10 @@ fn is_drive_root(path: &Path, drives: &[rf_win::Drive]) -> bool {
     path.parent().is_none() || drives.iter().any(|d| d.root == path)
 }
 
+fn sidebar_drive_usage(path: &Path, drives: &[rf_win::Drive], enabled: bool) -> bool {
+    enabled && is_drive_root(path, drives)
+}
+
 /// Where a new tab asked for by the user starts: Home, or the place of the tab in front when the setting says "the current
 /// folder". Settings and the Recycle Bin are one tab per window, so "the same place again" would only go back to that tab and
 /// no tab would open (issue 358): from them a new tab starts at Home. A search place is not copied either: opening it would
@@ -5363,6 +5367,8 @@ impl Workspace {
             return;
         }
         let other = ix != self.active;
+        // (the card of the item under a pointer at rest is about the tab that goes, and only a move would close it: issue 7596)
+        crate::hover_tip::dismiss(cx);
         self.filter_arrow_used = false;
         self.active = ix;
         self.tabs[ix].opener = None;
@@ -9002,6 +9008,7 @@ impl Workspace {
             const TERMINAL: u32 = 1;
             const TERMINAL_ADMIN: u32 = 2;
             const PIN: u32 = 3;
+            const DISK_USAGE: u32 = 4;
             let row = |id: u32, label: &str| rf_win::ctxmenu::ExtraItem { id, label: label.to_string(), enabled: true };
             let mut extra = if crate::ctx_menu::can_open_terminal(&path) {
                 let (open, admin) = crate::ctx_menu::terminal_labels();
@@ -9013,11 +9020,19 @@ impl Workspace {
             // not be taken off the sidebar again (issue 7404).
             let pinned = network_pin::pin_of(&self.current_pins(cx), &path).is_some();
             extra.push(row(PIN, if pinned { t!("Kenar çubuğundan kaldır") } else { t!("Kenar çubuğuna sabitle") }));
-            let (chosen, pin_chosen) = futures::channel::oneshot::channel();
+            // Keep Windows' drive verbs alongside ours (PR 7565). Check for a network mapping on the shell thread.
+            let enabled = cx.global::<crate::settings::Settings>().menu.disk_usage;
+            let usage = sidebar_drive_usage(&path, &self.places.read(cx).drives, enabled)
+                .then(|| row(DISK_USAGE, t!("Disk kullanımını göster")));
+            let (chosen, action) = futures::channel::oneshot::channel();
             let folder = path.clone();
-            cx.spawn(async move |this, cx| {
-                if pin_chosen.await.is_ok() {
-                    let _ = this.update(cx, |ws, cx| ws.set_pinned(folder, !pinned, cx));
+            cx.spawn_in(window, async move |this, cx| {
+                if let Ok(id) = action.await {
+                    let _ = this.update_in(cx, |ws, w, cx| match id {
+                        PIN => ws.set_pinned(folder, !pinned, cx),
+                        DISK_USAGE => ws.open_tab_beside(Location::DiskUsage(folder), None, true, w, cx),
+                        _ => {}
+                    });
                 }
             })
             .detach();
@@ -9033,11 +9048,14 @@ impl Workspace {
                 };
                 #[cfg(not(windows))]
                 let pos = (0, 0);
+                if let Some(item) = usage.filter(|_| !rf_win::localized::is_network(&p2)) {
+                    extra.push(item);
+                }
                 match rf_win::ctxmenu::show_for_one(owner, &p2, pos, true, &extra) {
                     Ok(rf_win::ctxmenu::MenuOutcome::Custom(TERMINAL)) => crate::ctx_menu::open_terminal(p2.clone()),
                     Ok(rf_win::ctxmenu::MenuOutcome::Custom(TERMINAL_ADMIN)) => crate::ctx_menu::open_terminal_admin(p2.clone()),
-                    Ok(rf_win::ctxmenu::MenuOutcome::Custom(PIN)) => {
-                        let _ = chosen.send(());
+                    Ok(rf_win::ctxmenu::MenuOutcome::Custom(id)) => {
+                        let _ = chosen.send(id);
                     }
                     Ok(_) => {}
                     Err(e) => log::warn!("sidebar menu: {e:#}"),
@@ -14622,13 +14640,16 @@ fn ask_drop(sources: Vec<PathBuf>, dest: PathBuf, after: Box<dyn FnOnce(Vec<Path
     if allowed & gpui_platform_windows::dnd_hint::MOVE != 0 {
         items.push(item(t!("Buraya taşı"), L::Scissors, (false, true, false)));
     }
+    let own_rows = items.len();
+    let teracopy_wanted = cx.global::<crate::settings::Settings>().teracopy_in_drop_menu;
     if allowed & gpui_platform_windows::dnd_hint::LINK != 0 && !rf_win::ftp::is_remote(&dest) {
         items.push(item(t!("Kısayolları burada oluştur"), L::Link, (false, false, true)));
     }
     // A mapped drive may take seconds to answer a directory check.
     let probe = cx.background_spawn(async move {
         let labels = drop_extract_labels(&sources, &dest);
-        (sources, dest, labels)
+        let teracopy = if teracopy_wanted { teracopy_for(&sources, &dest) } else { None };
+        (sources, dest, labels, teracopy)
     });
     // The drop is handled while our own drag may still be ending on its thread. The menu waits for that thread to part from the
     // window input and then for one more frame. A menu opened sooner is closed by the parting (issue 2714).
@@ -14640,7 +14661,24 @@ fn ask_drop(sources: Vec<PathBuf>, dest: PathBuf, after: Box<dyn FnOnce(Vec<Path
         cx.background_executor().timer(std::time::Duration::from_millis(16)).await;
         // The window is back in the map after the drag. Record it before the pointer can move during the probe.
         let Some((handle, at)) = cx.update(window_under_cursor) else { return };
-        let (sources, dest, labels) = probe.await;
+        let (sources, dest, labels, teracopy) = probe.await;
+        // TeraCopy's rows, under the two of our own that they stand beside (issues 3930 and 615)
+        if let Some(exe) = teracopy {
+            use rf_win::fileops::Transfer;
+            let row = |label: &'static str, icon: L, kind: Transfer| {
+                let (exe, sources, dest, after) = (exe.clone(), sources.clone(), dest.clone(), after.clone());
+                fluent_menu::Item::action(label, MenuIcon::Lucide(icon), move |window, cx| {
+                    let Some(after) = after.borrow_mut().take() else { return };
+                    hand_to_teracopy(exe.clone(), kind, sources.clone(), dest.clone(), after, window, cx);
+                })
+            };
+            let mut rows = vec![row(t!("TeraCopy ile buraya kopyala"), L::Copy, Transfer::Copy)];
+            // (a move to where the items are is nothing, as it is for "Move here")
+            if allowed & gpui_platform_windows::dnd_hint::MOVE != 0 && !rf_win::dnd::is_invalid_drop(&sources, &dest) {
+                rows.push(row(t!("TeraCopy ile buraya taşı"), L::Scissors, Transfer::Move));
+            }
+            items.splice(own_rows..own_rows, rows);
+        }
         if let Some((here_label, named_label)) = labels {
             items.push(fluent_menu::Item::Separator);
             let (s1, d1) = (sources.clone(), dest.clone());
@@ -14657,6 +14695,57 @@ fn ask_drop(sources: Vec<PathBuf>, dest: PathBuf, after: Box<dyn FnOnce(Vec<Path
             let _ = handle.update(cx, |_, window, cx| {
                 fluent_menu::show(fluent_menu::Menu { quick: Vec::new(), items }, at, window, cx);
             });
+        });
+    })
+    .detach();
+}
+
+/// TeraCopy's program, when it is installed and can be given this drop. Not for items under TEMP: those are another program's (an
+/// archiver's, a browser's) or were taken out of an archive for this drag, and may be gone before TeraCopy comes to them.
+#[cfg(windows)]
+fn teracopy_for(sources: &[PathBuf], dest: &Path) -> Option<PathBuf> {
+    // (TEMP can be written short or long, see `hold_archiver_drop`)
+    let temp = std::env::temp_dir();
+    let long = std::fs::canonicalize(&temp).map_or_else(|_| temp.clone(), |c| PathBuf::from(c.to_string_lossy().trim_start_matches(r"\\?\")));
+    if !rf_win::teracopy::takes(sources, dest) || sources.iter().any(|s| s.starts_with(&temp) || s.starts_with(&long)) {
+        return None;
+    }
+    // (inside an archive; the disk is asked only when a name looks like one: a drive that sleeps would hold the menu up)
+    if crate::archive_view::dropped_from_inside(sources) || crate::archive_view::is_browsable_path_by_name(dest) && !dest.is_dir() {
+        return None;
+    }
+    rf_win::teracopy::installed()
+}
+
+/// Gives the drop to TeraCopy, which shows its progress and its questions itself. `after` hears of no items: what TeraCopy has done
+/// by then is not known, and the folder's watcher shows them as they come. The list goes with the old drops, a day later
+/// ([`sweep_old_drops`]).
+#[cfg(windows)]
+fn hand_to_teracopy(
+    exe: PathBuf,
+    kind: rf_win::fileops::Transfer,
+    sources: Vec<PathBuf>,
+    dest: PathBuf,
+    after: Box<dyn FnOnce(Vec<PathBuf>, &mut App)>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let handle = window.window_handle();
+    cx.spawn(async move |cx| {
+        let done = cx
+            .background_spawn(async move {
+                let temp = std::env::temp_dir();
+                sweep_old_drops(&temp);
+                rf_win::teracopy::hand_over(&exe, kind, &sources, &dest, &drops_dir(&temp))
+            })
+            .await;
+        cx.update(|cx| {
+            if let Err(e) = done {
+                log::warn!("drop: TeraCopy did not start: {e:#}");
+                let text = format!("{}: {e}", t!("TeraCopy başlatılamadı"));
+                let _ = handle.update(cx, |_, window, cx| crate::prompt::notice("TeraCopy", text, window, cx));
+            }
+            after(Vec::new(), cx);
         });
     })
     .detach();
@@ -17065,6 +17154,13 @@ mod tests {
         assert_eq!(super::tall_sidebar_width(true, false, false, 232.), 0., "hidden, or no room for it");
         assert_eq!(super::tall_sidebar_width(true, true, true, super::RAIL_W), 0., "the strip of icons");
         assert!(!crate::settings::Settings::default().sidebar_full_height, "off by default");
+    }
+
+    #[test]
+    fn sidebar_drive_usage_needs_a_drive_and_the_menu_switch() {
+        assert!(super::sidebar_drive_usage(Path::new("/"), &[], true));
+        assert!(!super::sidebar_drive_usage(Path::new("/"), &[], false));
+        assert!(!super::sidebar_drive_usage(Path::new("/photos"), &[], true));
     }
 
     #[test]

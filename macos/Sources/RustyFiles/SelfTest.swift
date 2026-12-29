@@ -37,6 +37,14 @@ enum SelfTest {
                 && SidebarSectionOrderView.moving(sidebarOrder, from: 1, before: 0).first == .pinned
                 && SidebarSectionOrderView.moving(sidebarOrder, from: 1, before: 2) == sidebarOrder,
               "a sidebar drop can move a section to either end or leave it in place")
+
+        check(FileListController.isDatalessFlags(0x4000_0000) && FileListController.isDatalessFlags(0x4000_0001)
+                && !FileListController.isDatalessFlags(0) && !FileListController.isDatalessFlags(0x8000_0001),
+              "only the SF_DATALESS flag marks an item as online-only")
+        check(!FileListController.isOnlineOnly(a.appendingPathComponent("big.bin").path),
+              "a local file is not treated as online-only")
+        check(!PreviewPane.hoverDetails(a.appendingPathComponent("big.bin"), folder: false).isEmpty,
+              "hover details still read metadata for local files")
         do {
             // a user's own tag list without Finder's red: a file tagged red still gets a red dot (issue 7148)
             let finderRed = NSWorkspace.shared.fileLabels.count > 6 ? NSWorkspace.shared.fileLabels[6] : ""
@@ -276,6 +284,12 @@ enum SelfTest {
             try? "text".write(to: plain.appendingPathComponent("only.txt"), atomically: true, encoding: .utf8)
             check(ThumbnailCache.folderCollage(plain.path, side: 96, scale: 2) == nil,
                   "a folder with no picturable children gets no preview (issue 3249)")
+            check(ThumbnailCache.folderCollage(pics.path, side: 96, scale: 2, onlineOnly: { _ in true }) == nil,
+                  "an online-only folder never probes its dataless children for a collage (issue 7622)")
+            check(ThumbnailCache.folderCollage(pics.path, side: 96, scale: 2, onlineOnly: { $0.hasSuffix("a.png") }) != nil,
+                  "a folder collage skips online-only children and still uses local ones (issue 7622)")
+            check(ThumbnailCache.childThumbnail(pics.appendingPathComponent("a.png").path, side: 96, scale: 2, onlineOnly: { _ in true }) == nil,
+                  "childThumbnail never probes an online-only file (issue 7622)")
             check(ItemDisplay.isPackageDirectory(named: "Demo.app", extraExtensions: [])
                     && !ItemDisplay.isPackageDirectory(named: "Demo", extraExtensions: []),
                   "a package is detected as one, so its tile keeps the package icon (issue 3249)")
@@ -812,7 +826,7 @@ enum SelfTest {
                             ArchiveDrag.current = nil
                             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
                                 check(fm.fileExists(atPath: d.appendingPathComponent("inner/note.txt").path), "a folder dragged out of an archive arrives whole")
-                                unreadable(root) { links(root) { inside(root) { symlinkBadge(root) { dualPaneMove(root) { closedWindowFreed(root) { besideName(root) { replacedPicture(root) { folderAlias(root) { ownFolderIcon(root) { listWheel(root) { hyperSearch(root) { columnsRows(root) { scrollBars(root) { dropOnPicture(root) { dropInGap(root) { showInOpenTab(root) { searchText(root) { foreignDropPromises(root) { tagDots(root) { renameTarget(root) { refusedName(root) { reopenedFolder(root) { keysWhileRenaming(root) { finish(root) } } } } } } } } } } } } } } } } } } } } } } } }
+                                unreadable(root) { links(root) { inside(root) { symlinkBadge(root) { dualPaneMove(root) { closedWindowFreed(root) { besideName(root) { replacedPicture(root) { folderAlias(root) { ownFolderIcon(root) { listWheel(root) { hyperSearch(root) { columnsRows(root) { scrollBars(root) { dropOnPicture(root) { dropInGap(root) { showInOpenTab(root) { searchText(root) { foreignDropPromises(root) { tagDots(root) { renameTarget(root) { refusedName(root) { reopenedFolder(root) { keysWhileRenaming(root) { settingsSearch { finish(root) } } } } } } } } } } } } } } } } } } } } } } } } }
                             }
                         }
                         DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
@@ -1681,7 +1695,47 @@ enum SelfTest {
                     check(dots("a.txt") == 0, "with the Tags column on the names carry no dots")
                     for (k, v) in zip(keys, was) { d.set(v, forKey: k) }
                     wc.close()
-                    done()
+                    reloadKeepsFocus(root, then: done)
+                }
+            }
+        }
+    }
+
+    /// A change on disk lists the folder again but leaves the keyboard where it is: the address being typed was closed.
+    private static func reloadKeepsFocus(_ root: URL, then done: @escaping () -> Void) {
+        let dir = root.appendingPathComponent("reload-focus"), fm = FileManager.default
+        try? fm.createDirectory(at: dir.appendingPathComponent("sub"), withIntermediateDirectories: true)
+        let mixed = dir.appendingPathComponent("mixed")
+        try? fm.createDirectory(at: mixed, withIntermediateDirectories: true)
+        for n in 0..<4 { fm.createFile(atPath: mixed.appendingPathComponent("\(n).txt").path, contents: Data("1".utf8)) }
+        let wc = AppDelegate.shared.openWindow(at: dir)
+        func later(_ next: @escaping @MainActor () -> Void) { DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { MainActor.assumeIsolated(next) } }
+        later {
+            wc.focusAddress(nil)
+            let typing = wc.window?.firstResponder is NSTextView
+            fm.createFile(atPath: dir.appendingPathComponent("new.txt").path, contents: Data("1".utf8))
+            later {
+                check(typing && wc.list.folder?.rowOf(name: "new.txt") != nil && wc.window?.firstResponder is NSTextView,
+                      "a file that appears in the folder leaves the keyboard in the address box")
+                wc.navigate(to: dir.appendingPathComponent("sub"))
+                later {
+                    check(wc.window?.firstResponder === (wc.list.viewMode.isGrid ? wc.list.tiles : wc.list.table), "a folder gone to takes the keyboard")
+                    // Adaptive layout: pictures that arrive turn the rows into tiles, and the table with the keyboard is hidden
+                    let d = UserDefaults.standard, keys = ["viewMode", "syncLayout", "adaptiveLayout"]
+                    let was = keys.map { d.object(forKey: $0) }
+                    AppSettings.syncLayout = true
+                    AppSettings.adaptiveLayout = true
+                    wc.navigate(to: mixed)
+                    later {
+                        let rows = wc.list.viewMode == .details && wc.window?.firstResponder === wc.list.table
+                        for n in 0..<8 { fm.createFile(atPath: mixed.appendingPathComponent("\(n).jpg").path, contents: Data("1".utf8)) }
+                        later {
+                            check(rows && wc.list.viewMode == .tiles && wc.window?.firstResponder === wc.list.tiles, "the list keeps the keyboard when a change on disk turns its rows into tiles")
+                            for (key, value) in zip(keys, was) { if let value { d.set(value, forKey: key) } else { d.removeObject(forKey: key) } }
+                            wc.close()
+                            done()
+                        }
+                    }
                 }
             }
         }
@@ -2316,7 +2370,47 @@ enum SelfTest {
             }
         }
         grouped()
-        done()
+        springLoading(root, then: done)
+    }
+
+    /// A folder a drag rests on opens; one the drag has left, or was given up over, does not.
+    private static func springLoading(_ root: URL, then done: @escaping () -> Void) {
+        let dir = root.appendingPathComponent("spring"), file = root.appendingPathComponent("spring-from/a.txt"), fm = FileManager.default
+        for u in [dir.appendingPathComponent("folder"), file.deletingLastPathComponent()] { try? fm.createDirectory(at: u, withIntermediateDirectories: true) }
+        fm.createFile(atPath: file.path, contents: Data("1".utf8))
+        let d = UserDefaults.standard, key = "com.apple.springing.delay", grouped = withoutGroups()
+        d.set(0.3, forKey: key)
+        var steps = [ViewMode.details, .tiles].flatMap { mode in ["rests", "leaves", "ends"].map { (mode: mode, drag: $0) } }
+        @MainActor func next() {
+            guard !steps.isEmpty else {
+                d.removeObject(forKey: key)
+                grouped()
+                return done()
+            }
+            let (mode, what) = steps.removeFirst(), (list, window) = dropList(dir, mode)
+            var opened = false
+            list.onOpenFolder = { _ in opened = true }
+            let view: NSView = mode == .details ? list.table : list.tiles
+            let row = mode == .details ? list.table.rect(ofRow: 0) : list.tiles.layoutAttributesForItem(at: IndexPath(item: 0, section: 0))?.frame ?? .zero
+            let drag = TestDrag(window: window, at: view.convert(NSPoint(x: row.minX + min(row.width / 2, 80), y: row.midY), to: nil), from: nil)
+            drag.draggingPasteboard.clearContents()
+            drag.draggingPasteboard.writeObjects([file as NSURL])
+            _ = view.draggingEntered(drag)
+            _ = view.draggingUpdated(drag)
+            if what == "leaves" { view.draggingExited(drag) }
+            // (as AppKit does: only where the view has it)
+            if what == "ends", view.responds(to: #selector(NSView.draggingEnded(_:))) { view.draggingEnded(drag) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                MainActor.assumeIsolated {
+                    check(opened == (what == "rests"), "\(mode): " + (what == "rests" ? "a folder a drag rests on opens" : what == "leaves" ? "a folder the drag has left stays closed" : "a folder stays closed when the drag over it ends"))
+                    drag.draggingPasteboard.releaseGlobally()
+                    list.onOpenFolder = nil
+                    window.orderOut(nil)
+                    next()
+                }
+            }
+        }
+        next()
     }
 
     /// 24. a file brought from elsewhere and let go between two tiles raised an exception (issue 3800):
@@ -2348,7 +2442,55 @@ enum SelfTest {
             window.orderOut(nil)
         }
         grouped()
-        done()
+        pinBetween(root, then: done)
+    }
+
+    /// A folder dropped between two pinned ones is pinned there; it went into one of the two.
+    private static func pinBetween(_ root: URL, then done: @escaping () -> Void) {
+        let dir = root.appendingPathComponent("pins"), dirs = ["one", "two", "new"].map { dir.appendingPathComponent($0) }, fm = FileManager.default
+        for u in dirs { try? fm.createDirectory(at: u, withIntermediateDirectories: true) }
+        let d = UserDefaults.standard, was = d.object(forKey: "pinned")
+        Pins.save(Array(dirs.prefix(2)))
+        let wc = AppDelegate.shared.openWindow(at: dir)
+        @MainActor func lists(_ v: NSView) -> [SidebarListView] { ((v as? SidebarListView).map { [$0] } ?? []) + v.subviews.flatMap(lists) }
+        @MainActor func names() -> [String] { Pins.load().map(\.lastPathComponent) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            MainActor.assumeIsolated {
+                let list = wc.window?.contentView.map(lists)?.first { $0.items.contains { $0.kind == .pinned } }
+                @MainActor func gap(_ i: Int) -> NSPoint? { list.flatMap { l in (0..<Int(l.bounds.height)).map { NSPoint(x: 60, y: CGFloat($0)) }.first { l.pinGap(at: $0) == i } } }
+                /// a drag of the third folder over these places, let go of at the last one
+                @MainActor func drop(_ places: [NSPoint]) {
+                    guard let list, let window = wc.window else { return }
+                    for (i, p) in places.enumerated() {
+                        let drag = TestDrag(window: window, at: list.convert(p, to: nil), from: nil)
+                        drag.draggingPasteboard.clearContents()
+                        drag.draggingPasteboard.writeObjects([dirs[2] as NSURL])
+                        let answer = i == 0 ? list.draggingEntered(drag) : list.draggingUpdated(drag)
+                        if i == places.count - 1 {
+                            if answer != [] { _ = list.performDragOperation(drag) }
+                            list.draggingEnded(drag)
+                        }
+                        drag.draggingPasteboard.releaseGlobally()
+                    }
+                }
+                let first = gap(0), second = gap(1)
+                if let first { drop([first, NSPoint(x: first.x, y: first.y - 8)]) }
+                check(names() == ["one", "two", "new"], "on the Pinned heading it is still pinned last, also when the drag came over the edge below it (got \(names()))")
+                Pins.save(Array(dirs.prefix(2)))
+                if let second { drop([second]) }
+                check(names() == ["one", "new", "two"], "a folder dropped between two pinned ones is pinned there (got \(names()))")
+                Pins.insert([dirs[1]], at: 0)
+                check(names() == ["two", "one", "new"], "one pinned already moves there")
+                d.set(was, forKey: "pinned")
+                NotificationCenter.default.post(name: .rfPinsChanged, object: nil)
+                wc.close()
+                // (dropped into a folder instead, it is moved in the background)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                    check(fm.fileExists(atPath: dirs[2].path), "and stays where it was")
+                    done()
+                }
+            }
+        }
     }
 
     /// 25. files shown from another app ("Show in Finder") go to the tab that already shows their
@@ -2590,6 +2732,26 @@ enum SelfTest {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { MainActor.assumeIsolated { poll() } }
         }
         poll()
+    }
+
+    /// 26. a search in Settings waits for a pause in the typing, then shows what was typed last (issue 7539).
+    private static func settingsSearch(then done: @escaping () -> Void) {
+        let view = SettingsView(frame: NSRect(x: 0, y: 0, width: 1000, height: 700))
+        func titles(_ q: String) -> [String] {
+            SettingsPage.allCases.flatMap { SettingsContent.rows($0).filter { $0.searchText.contains(q) }.compactMap(\.title) }
+        }
+        let before = view.demoTitles, word = String(localized: "Show hidden items").lowercased()
+        for n in 1...word.count { view.demoType(String(word.prefix(n))) }
+        check(view.demoTitles == before, "typing in the Settings search does not make the results at each letter (issue 7539)")
+        // (not `pump`: it runs inside a block of the main queue, which holds back the search's own)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+            check(!titles(word).isEmpty && view.demoTitles == titles(word), "the Settings search shows what was typed last (got \(view.demoTitles))")
+            view.demoType("")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                check(view.demoTitles == before, "an emptied Settings search shows the category again")
+                done()
+            }
+        }
     }
 
     /// The rows change while a name is being edited: the file now in that row got the name.

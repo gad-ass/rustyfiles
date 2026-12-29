@@ -191,7 +191,7 @@ impl Preview {
             self.extra
                 .as_ref()
                 .filter(|(xp, _)| *xp == path)
-                .map(|(_, x)| div().flex_1().min_w_0().h_full().overflow_hidden().child(render_extra_sized(&p, x, true)).into_any_element())
+                .map(|(_, x)| div().flex_1().min_w_0().h_full().overflow_hidden().child(render_extra_sized(&p, x, &self.folder, &path, true, cx)).into_any_element())
         };
 
         // ---- the actions column at the right (wide panes only)

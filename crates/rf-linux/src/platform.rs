@@ -1533,6 +1533,7 @@ pub mod fileactions {
         })
     }
     pub fn is_runnable(_p: &Path) -> bool { false }
+    pub fn is_program_shortcut(_p: &Path) -> bool { false }
     pub fn is_msi(_p: &Path) -> bool { false }
     pub fn is_disk_image(p: &Path) -> bool {
         p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("iso"))

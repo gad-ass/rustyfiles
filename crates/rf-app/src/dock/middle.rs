@@ -1499,7 +1499,7 @@ impl MiddleIsland {
                     return;
                 }
                 let Some(DockItem::App(app)) = me.items.get(ix) else { return };
-                let foreground = rf_win::dock::foreground_root();
+                let foreground = rf_win::dock::foreground_among(&app.windows);
                 if let rf_win::dock::ClickAction::Raise(h) = model::click_action(&rf_win::switcher::mru::last_used_first(&app.windows), foreground, rf_win::window::is_minimized(foreground)) {
                     std::thread::spawn(move || rf_win::dock::launch::activate(h));
                 }
@@ -1610,7 +1610,7 @@ impl MiddleIsland {
     /// A click on an app: what it does is `model::click_action`'s, how the icon answers is `feedback::answer`'s.
     fn click_app(&mut self, ix: usize, mut app: rf_win::dock::DockApp, cx: &mut Context<Self>) {
         self.target_for_click(&mut app, cx);
-        let foreground = rf_win::dock::foreground_root();
+        let foreground = rf_win::dock::foreground_among(&app.windows);
         let action = model::click_action(&rf_win::switcher::mru::last_used_first(&app.windows), foreground, rf_win::window::is_minimized(foreground));
         // (an app that is not running and cannot be started: nothing to do, as before)
         if action == rf_win::dock::ClickAction::Start && app.launch.is_none() {

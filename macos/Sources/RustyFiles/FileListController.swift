@@ -757,7 +757,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         }
     }
 
-    private var isFocused: Bool {
+    var isFocused: Bool {
         let r = table.window?.firstResponder
         return r === table || r === tiles
     }
@@ -1950,9 +1950,13 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
     }
 
     /// Whether an item's contents are still in the cloud (macOS marks it "dataless").
-    static func isOnlineOnly(_ path: String) -> Bool {
+    nonisolated static func isOnlineOnly(_ path: String) -> Bool {
         var st = stat()
-        return lstat(path, &st) == 0 && st.st_flags & 0x4000_0000 != 0
+        return lstat(path, &st) == 0 && isDatalessFlags(st.st_flags)
+    }
+
+    nonisolated static func isDatalessFlags(_ flags: UInt32) -> Bool {
+        flags & 0x4000_0000 != 0
     }
     /// The grid's groups: the first row of each, and its title.
     var gridStarts: [Int] = [0]
@@ -2841,7 +2845,9 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
             }
             return
         }
-        previewURLs = selectedURLs
+        // An open Quick Look panel follows selection and loads each item it is given; a dataless
+        // item handed to it is downloaded whole (issue 7622). Explicit Space-bar previews (beginQuickLook) are unchanged.
+        previewURLs = selectedURLs.filter { !Self.isOnlineOnly($0.path) }
         guard QLPreviewPanel.sharedPreviewPanelExists(), let panel = QLPreviewPanel.shared(), panel.isVisible,
             panel.dataSource === self
         else { return }
@@ -3296,7 +3302,7 @@ extension FileListController {
         }
     }
 
-    private func cancelSpringLoad() {
+    func cancelSpringLoad() {
         springTimer?.invalidate()
         springTimer = nil
         springTarget = nil

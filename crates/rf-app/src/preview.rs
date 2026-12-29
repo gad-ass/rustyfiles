@@ -107,6 +107,8 @@ pub struct Preview {
     ql_box: std::cell::Cell<(f32, f32)>,
     /// Archive top level / shortcut target for the current target.
     extra: Option<(PathBuf, Extra)>,
+    /// The file list the pane follows: a click on a row of its Folder contents selects that item there (issue 4163).
+    folder: Option<WeakEntity<crate::folder_view::FolderView>>,
     _extra_task: Option<Task<()>>,
     /// Our own audio / video player for the current target (Media Foundation, in the host
     /// window): created on the first Play, never by just selecting a file.
@@ -798,6 +800,7 @@ impl Preview {
             large: false,
             ql_box: Default::default(),
             extra: None,
+            folder: None,
             _extra_task: None,
             player: None,
             resume: None,
@@ -1813,7 +1816,8 @@ impl Preview {
         self.refreshed = true;
     }
 
-    pub(crate) fn set_browsing_target(&mut self, target: Option<(PathBuf, Entry)>, _folder: &Entity<crate::folder_view::FolderView>, cx: &mut Context<Self>) {
+    pub(crate) fn set_browsing_target(&mut self, target: Option<(PathBuf, Entry)>, folder: &Entity<crate::folder_view::FolderView>, cx: &mut Context<Self>) {
+        self.folder = Some(folder.downgrade());
         #[cfg(windows)]
         let enabled = cx.global::<crate::settings::Settings>().preview_prefetch_jpeg && std::env::var_os("RUSTYFILES_NO_PREFETCH").is_none();
         #[cfg(windows)]
@@ -1828,7 +1832,7 @@ impl Preview {
                 if !(entry.ext.eq_ignore_ascii_case("jpg") || entry.ext.eq_ignore_ascii_case("jpeg"))
                     || path.starts_with(r"\") || crate::nav_touch::may_hold_archive(path)
                     || rf_win::ftp::is_remote(path) || rf_win::sftp::is_sftp(path) || entry.is_cloud_placeholder() { return None; }
-                let [before, after] = _folder.read(cx).photo_neighbours(path)?;
+                let [before, after] = folder.read(cx).photo_neighbours(path)?;
                 let backward = after.as_ref().is_some_and(|e| self.target.as_ref().is_some_and(|(old, _)| {
                     old.parent() == path.parent() && old.file_name() == Some(std::ffi::OsStr::new(&*e.name))
                 }));
@@ -2296,21 +2300,43 @@ fn read_text_head(path: &Path) -> Option<String> {
     Some(s.lines().take(400).collect::<Vec<_>>().join("\n"))
 }
 
-/// Archive contents / shortcut target block of the pane.
-fn render_extra(p: &Palette, x: &Extra) -> AnyElement {
-    render_extra_sized(p, x, false)
-}
-
-/// `tall`: the block fills the height of its box (the pane at the bottom) instead of stopping at 300 px.
-fn render_extra_sized(p: &Palette, x: &Extra, tall: bool) -> AnyElement {
+/// Archive contents / shortcut target block of the pane. A folder's rows select the item in the file list they came from.
+fn render_extra_sized(
+    p: &Palette,
+    x: &Extra,
+    folder: &Option<WeakEntity<crate::folder_view::FolderView>>,
+    folder_path: &Path,
+    tall: bool,
+    cx: &mut Context<Preview>,
+) -> AnyElement {
     match x {
         Extra::Archive(list, total) | Extra::Folder(list, total) => {
             let title = if matches!(x, Extra::Folder(..)) { t!("Klasör içeriği") } else { t!("Arşiv içeriği") };
-            let rows = list.iter().map(|(name, dir, size)| {
+            // (an archive's items are not files on the disk: only a folder's rows open)
+            let following = matches!(x, Extra::Folder(..));
+            let rows = list.iter().enumerate().map(|(i, (name, dir, size))| {
+                let folder = folder.clone();
+                let row_path = folder_path.join(name);
+                let is_dir = *dir;
                 h_flex()
+                    .id(("pv-extra-row", i))
                     .gap_2()
                     .items_center()
                     .text_xs()
+                    .when(following && folder.is_some(), |d| {
+                        d.cursor_pointer().hover(|s| s.bg(p.hover)).on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |_, ev: &MouseDownEvent, _, cx| {
+                                // (a single click stays: selecting the item would change the pane under the pointer
+                                // before the second click arrives)
+                                if ev.click_count >= 2
+                                    && let Some(folder) = folder.clone().and_then(|f| f.upgrade())
+                                {
+                                    folder.update(cx, |v, cx| v.open_preview_row(row_path.clone(), is_dir, cx));
+                                }
+                            }),
+                        )
+                    })
                     .child(Icon::new(if *dir { L::Folder } else { L::File }).size(icon::XS).text_color(p.text_secondary))
                     .child(crate::rtl::cut_name(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap(), crate::rtl::display_text(&name)))
                     .children((!*dir).then(|| div().text_color(p.text_tertiary).child(format::size(*size))))
@@ -2675,7 +2701,7 @@ impl Preview {
         }
         if let Some((xp, x)) = &self.extra {
             if *xp == path {
-                col = col.child(render_extra(&p, x));
+                col = col.child(render_extra_sized(&p, x, &self.folder, &path, false, cx));
             }
         }
 

@@ -3741,13 +3741,19 @@ impl FolderView {
         Palette::for_pane(window, self.behind)
     }
 
+    /// Whether the "Recent changes heatmap" fills the items' boxes here: in an Open/Save window it has a switch of its own, because a
+    /// tinted tile was taken for a selected one there (issue 7623).
+    fn tints_by_age(&self, s: &crate::settings::Settings) -> bool {
+        s.heatmap && (s.heatmap_in_dialogs || !self.picking)
+    }
+
     fn render_col_rows(&mut self, range: std::ops::Range<usize>, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let list_text = crate::settings::list_text_px(window);
         let hover_select = cx.global::<crate::settings::Settings>().select_on_hover;
         let ext = ExtDisplay::from_settings(cx.global::<crate::settings::Settings>());
         let alternating = cx.global::<crate::settings::Settings>().alternating_rows;
         let go_on = stripes_go_on(cx);
-        let heat_now = cx.global::<crate::settings::Settings>().heatmap.then(now_ms);
+        let heat_now = self.tints_by_age(cx.global::<crate::settings::Settings>()).then(now_ms);
         let p = self.palette(window);
         let row_icons = icons::RowIcons::new(cx.global::<crate::settings::Settings>(), p.dark, px(COL_ROW_H));
         // Settings › "Colour file names by type" (issue 2324)
@@ -7861,7 +7867,7 @@ impl FolderView {
             renamed: self.renamed.clone(),
             hover: self.palette(window).hover,
             compare_marks: self.compare_marks(cx),
-            heat_now: cx.global::<crate::settings::Settings>().heatmap.then(now_ms),
+            heat_now: self.tints_by_age(cx.global::<crate::settings::Settings>()).then(now_ms),
             a11y: window.is_a11y_active(),
         };
         // Settings → "Alternating row colors": every other line across all the columns, under them, from the left padding to the
@@ -8148,7 +8154,7 @@ impl FolderView {
             renamed: self.renamed.clone(),
             hover: p.hover,
             compare_marks: self.compare_marks(cx),
-            heat_now: cx.global::<crate::settings::Settings>().heatmap.then(now_ms),
+            heat_now: self.tints_by_age(cx.global::<crate::settings::Settings>()).then(now_ms),
             a11y: window.is_a11y_active(),
         };
         for u in range {
@@ -8229,7 +8235,7 @@ impl FolderView {
         let mut out = Vec::with_capacity(range.len());
         let (_, slice_h) = self.grid_slices();
         let compare_marks = self.compare_marks(cx);
-        let mut g = GridCellCtx { hover_select, p, tile_w, row_h, thumb_px, style, visual_px, ext, renamed, hover: p.hover, compare_marks, heat_now: cx.global::<crate::settings::Settings>().heatmap.then(now_ms), a11y: window.is_a11y_active() };
+        let mut g = GridCellCtx { hover_select, p, tile_w, row_h, thumb_px, style, visual_px, ext, renamed, hover: p.hover, compare_marks, heat_now: self.tints_by_age(cx.global::<crate::settings::Settings>()).then(now_ms), a11y: window.is_a11y_active() };
         // the row of tiles (by its first tile) that the lines above have drawn already
         let mut drawn = None;
         let go_on = style == GridStyle::List && stripes_go_on(cx);
@@ -11583,6 +11589,27 @@ impl FolderView {
         }
     }
 
+    /// A double click on a row of the preview pane's Folder contents: that row's own item, given by its full path (issue 7620).
+    /// A folder opens in this tab; a file opens as from the list (a shortcut to a folder opens that folder).
+    pub(crate) fn open_preview_row(&mut self, path: PathBuf, is_dir: bool, cx: &mut Context<Self>) {
+        if is_dir {
+            self.navigate(Location::Path(path), cx);
+            return;
+        }
+        // (an Open/Save window hands files to its program and starts none: its list goes to the file's folder, with the file selected)
+        if self.picking {
+            if let (Some(dir), Some(name)) = (path.parent(), path.file_name()) {
+                self.set_reselect(name.to_string_lossy().into_owned());
+                self.navigate(Location::Path(dir.to_path_buf()), cx);
+            }
+            return;
+        }
+        let me = cx.entity().downgrade();
+        open_file_or_link(path, cx, move |loc, cx| {
+            let _ = me.update(cx, |v, cx| v.navigate(loc, cx));
+        });
+    }
+
     pub fn open_selected(&mut self, cx: &mut Context<Self>) {
         // (Enter: the file may be the one that plays under the pointer)
         crate::sound_tiles::stop(cx);
@@ -12500,7 +12527,7 @@ impl FolderView {
         // (see render_col_rows)
         let a11y = window.is_a11y_active();
         // (with the style "column" the age has a column of its own and the rows stay plain)
-        let heat_now = (prefs.heatmap && !heat_column(prefs)).then(now_ms);
+        let heat_now = (self.tints_by_age(prefs) && !heat_column(prefs)).then(now_ms);
         let measurable = self.location().path().is_none_or(crate::archive_view::folder_has_size);
         let folder_sizes = self.folder_sizes_here(cx) || prefs.folder_sizes_everything;
         let on_disk = prefs.folder_size_on_disk;
@@ -15539,6 +15566,9 @@ mod tile_tests {
         assert_eq!(super::acted_on_of(&none, true, Some(3), &shown), vec![3]);
         assert_eq!(super::acted_on_of(&none, false, Some(3), &shown), Vec::<u32>::new());
         assert_eq!(super::acted_on_of(&none, true, None, &shown), Vec::<u32>::new());
+        let one = HashSet::from([2]);
+        assert_eq!(super::acted_on_of(&one, true, Some(3), &shown), vec![2]);
+        assert_eq!(super::acted_on_of(&one, false, None, &[5, 3]), vec![2]);
         assert_eq!(super::acted_on_of(&marked, true, Some(3), &shown), vec![5, 2], "in the list's order");
         assert_eq!(super::acted_on_of(&marked, false, Some(3), &shown), vec![5, 2]);
         // (issue 4444) numbered files read as 1, 10, 100, 11, 2 and shown as 1, 2, 10, 11, 100: a rename takes the shown order
@@ -15696,6 +15726,10 @@ fn escape_clears_filter(selected: usize, query: &str) -> bool {
 fn acted_on_of(selected: &HashSet<u32>, cursor_acts: bool, under_cursor: Option<u32>, visible: &[u32]) -> Vec<u32> {
     if selected.is_empty() {
         return if cursor_acts { under_cursor.into_iter().collect() } else { Vec::new() };
+    }
+    // One mark needs no ordering, even when the filter hides it.
+    if selected.len() == 1 {
+        return selected.iter().copied().collect();
     }
     let mut v: Vec<u32> = visible.iter().copied().filter(|i| selected.contains(i)).collect();
     if v.len() < selected.len() {

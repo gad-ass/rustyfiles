@@ -34,6 +34,14 @@ const PORTS: [u16; 2] = [445, 139];
 
 static SEEN: Mutex<Option<HashMap<String, (Instant, bool)>>> = Mutex::new(None);
 
+/// The addresses a server answered on, by its name. Looking the name up is the slow part for a computer without a DNS entry (2 to
+/// 4 seconds), and with every answer kept for a minute a folder on a share waited that long again after each minute without use,
+/// while Windows' own session to the server was alive all along (issue 7603). So these are asked first.
+static KNOWN: Mutex<Option<HashMap<String, Vec<std::net::IpAddr>>>> = Mutex::new(None);
+/// How long a known address may take: a server on the same network answers in milliseconds, and one whose address changed must not
+/// hold the full question up for long.
+const ASK_KNOWN_FOR: Duration = Duration::from_millis(500);
+
 /// The server of a UNC path (`\\server\share\...`, `\\?\UNC\server\share\...`) or of a network drive letter, when it is one to ask.
 pub fn server_of(p: &Path) -> Option<String> {
     let s = p.to_string_lossy();
@@ -135,12 +143,24 @@ fn answers_by(server: &str, connect: Connect) -> bool {
             return ok;
         }
     }
-    let ok = ask(server, connect);
+    let ok = known_answers(&key, connect) || ask(server, connect);
     SEEN.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, (Instant::now(), ok));
     if !ok {
         log::info!("netprobe: {server} did not answer within {ASK_FOR:?}");
     }
     ok
+}
+
+/// Whether the server `key` takes a connection on an address it answered on before: no name lookup. False says nothing about the
+/// server (its address may have changed), the full question follows then.
+fn known_answers(key: &str, connect: Connect) -> bool {
+    let known = KNOWN.lock().unwrap().as_ref().and_then(|m| m.get(key).cloned());
+    known.is_some_and(|ips| matches!(any_answers(on_ports(&ips), ASK_KNOWN_FOR, connect), Tried::Took))
+}
+
+/// Every one of `ips` on every one of [`PORTS`].
+fn on_ports(ips: &[std::net::IpAddr]) -> Vec<std::net::SocketAddr> {
+    PORTS.iter().flat_map(|&port| ips.iter().map(move |&ip| std::net::SocketAddr::new(ip, port))).collect()
 }
 
 /// The question itself, on a thread of its own so a name lookup that hangs cannot hold the caller past three times [`ASK_FOR`].
@@ -160,15 +180,15 @@ fn ask(server: &str, connect: Connect) -> bool {
             }
         };
         named_there.store(true, std::sync::atomic::Ordering::Relaxed);
-        let candidates: Vec<std::net::SocketAddr> = PORTS
-            .iter()
-            .flat_map(|&port| addrs.iter().map(move |a| std::net::SocketAddr::new(a.ip(), port)))
-            .collect();
+        let ips: Vec<std::net::IpAddr> = addrs.iter().map(|a| a.ip()).collect();
         // The connection gets its own full budget, whatever the lookup above cost: a name without a DNS entry (a plain
         // workgroup computer, the common case for a mapped drive) resolves over NetBIOS or LLMNR broadcast, which alone can
         // take close to ASK_FOR; taking that out of the connection's own time left as little as nothing to answer in, so a
         // server that does answer, just not inside what was left, read as silent (reported as "accessible", #4897).
-        let tried = any_answers(candidates, ASK_FOR, connect);
+        let tried = any_answers(on_ports(&ips), ASK_FOR, connect);
+        if matches!(tried, Tried::Took) {
+            KNOWN.lock().unwrap().get_or_insert_with(HashMap::new).insert(host.to_ascii_lowercase(), ips);
+        }
         // A server can be serving the one connection it already has and refusing every further one: a router sharing a USB disk
         // (a report of 2026-12-27: eleven mapped drives on one router, each reading "the server does not answer" while Explorer,
         // on the living session, opened them all). Such a server shows in Windows' table of connections, its session to this PC
@@ -522,6 +542,27 @@ mod tests {
     #[test]
     fn a_host_that_is_there_answers_an_echo() {
         assert!(answers_ping(std::net::Ipv4Addr::LOCALHOST, Duration::from_secs(2)));
+    }
+
+    /// Issue 7603: once a server has answered, asking it again after a while does not wait for its name to be looked up again.
+    #[test]
+    fn a_server_that_answered_before_is_asked_without_a_name_lookup() {
+        fn takes(_: std::net::SocketAddr, _: Duration) -> Tried {
+            Tried::Took
+        }
+        // (an address given as the name needs no lookup: the full question remembers it)
+        assert!(ask("192.0.2.3", takes));
+        assert_eq!(KNOWN.lock().unwrap().as_ref().and_then(|m| m.get("192.0.2.3").cloned()), Some(vec!["192.0.2.3".parse().unwrap()]));
+        // (a name nothing resolves: Windows takes seconds over it, so an answer at once came from the remembered address)
+        KNOWN.lock().unwrap().get_or_insert_with(HashMap::new).insert("rf-known-zq8".into(), vec!["192.0.2.4".parse().unwrap()]);
+        let t = Instant::now();
+        assert!(answers_by("RF-Known-zq8", takes));
+        assert!(t.elapsed() < Duration::from_millis(300), "took {:?}", t.elapsed());
+        // an address that went silent decides nothing, and does not hold the full question up for its whole time
+        let t = Instant::now();
+        assert!(!known_answers("rf-known-zq8", silent));
+        assert!(t.elapsed() < ASK_KNOWN_FOR + Duration::from_millis(300), "took {:?}", t.elapsed());
+        assert!(!known_answers("rf-never-asked-zq8", takes));
     }
 
     #[test]
