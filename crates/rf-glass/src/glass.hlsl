@@ -616,12 +616,12 @@ float4 PSGlass(float4 pos : SV_Position) : SV_Target
         float shade = exp(-dz * dz) * shadeGain * aa * shadeDir * edgeRim;
         c = lerp(c, float3(1, 1, 1), alpha);
         c = lerp(c, float3(0, 0, 0), shade);
-        c = lerp(c, uVeil.rgb, uVeil.a);
         col = c;
     }
 
     float op = saturate(uEffect.x);
     float a = (cov + sh) * op;                      // the shadow is black: premultiplied colour = glass * coverage
+    col = lerp(col, uVeil.rgb, uVeil.a);            // (here, on the finished colour, so that no part of the glass can miss it)
     if (uExt.x > 0.5 && (any(isnan(col)) || any(isinf(col)) || isnan(a))) return float4(1, 0, 1, 1);
     float4 o = float4(col * (cov * op), a);
     // the lenses, in slot order; with none (count 0) the picture is exactly the window's own
