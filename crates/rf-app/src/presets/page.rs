@@ -254,7 +254,7 @@ fn row_title(name: &str) -> Option<String> {
     crate::settings_view::row_of_id(name).and_then(|r| r.1)
 }
 
-/// What a value is called, where a short word says it: a switch, a font's name.
+/// What a value is called, where a short word says it: as Settings says it, or a font's name.
 fn value_words(name: &str, value: &Value, s: &Settings) -> Option<String> {
     if let Some(words) = crate::settings_spec::value_words(name, s) {
         return Some(words);
