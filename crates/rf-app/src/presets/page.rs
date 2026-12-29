@@ -275,7 +275,7 @@ fn page_name(name: &str) -> String {
 /// What becomes of the size of the windows' text and of the sidebar's (`Review::text_sizes`). Nothing where they stay.
 fn text_lines(now: (u16, u16), to: (u16, u16)) -> Vec<String> {
     let line = |title: &str, now: u16, to: u16| {
-        let size = |n: u16| if n == 0 { t!("Pencereyle aynı").to_string() } else { format!("{n}%") };
+        let size = |n: u16| if n == 0 { t!("Pencereyle aynı").to_string() } else { crate::i18n::pct(f32::from(n)) };
         (now != to).then(|| format!("{title}: {} → {}", size(now), size(to)))
     };
     [line(t!("Yazı boyutu"), now.0, to.0), line(t!("Kenar çubuğunda yazı boyutu"), now.1, to.1)].into_iter().flatten().collect()
@@ -1361,8 +1361,9 @@ mod tests {
     #[test]
     fn the_text_size_is_said_only_where_it_changes() {
         assert!(text_lines((112, 0), (112, 0)).is_empty());
+        let pct = crate::i18n::pct;
         let both = text_lines((125, 0), (93, 87));
-        assert!(both.len() == 2 && both[0].ends_with(": 125% → 93%") && both[1].ends_with(" → 87%"), "{both:?}");
+        assert!(both.len() == 2 && both[0].ends_with(&format!(": {} → {}", pct(125.), pct(93.))) && both[1].ends_with(&format!(" → {}", pct(87.))), "{both:?}");
     }
 
     #[test]
