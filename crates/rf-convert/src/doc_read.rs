@@ -1651,6 +1651,19 @@ fn docx_runs(parent: roxmltree::Node<'_, '_>, style: &Style, spans: &mut Vec<Spa
                 }
                 docx_runs(target, style, spans, images, cx);
             }
+            // (one that stands on a line of its own on the page does here too)
+            "oMath" | "oMathPara" => {
+                let own_line = n.tag_name().name() == "oMathPara";
+                // (Word has the break beside such an equation in the file already)
+                let end_line = |spans: &mut Vec<Span>| {
+                    if own_line && spans.last().is_some_and(|s| s.text != "\n") {
+                        spans.push(Span::line_break());
+                    }
+                };
+                end_line(spans);
+                spans.extend(crate::equation::equation_spans(n, &style.span("")));
+                end_line(spans);
+            }
             _ => {}
         }
     }
@@ -2053,6 +2066,30 @@ mod tests {
         write!(z, "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body>{}</w:body></w:document>", "<w:p><w:r><w:t>shown</w:t></w:r><w:r><w:rPr><w:vanish/></w:rPr><w:t> secret</w:t><w:tab/></w:r><w:r><w:rPr><w:vanish w:val=\"0\"/></w:rPr><w:t> too</w:t></w:r></w:p>").unwrap();
         let d = docx(&z.finish().unwrap().into_inner()).unwrap();
         assert!(matches!(&d.blocks[..], [Block::Para(s)] if spans_text(s) == "shown too"), "{:?}", d.blocks);
+    }
+
+    #[test]
+    fn the_equations_of_a_word_file_are_read_where_they_stand() {
+        use std::io::Write as _;
+        let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        z.start_file("word/document.xml", zip::write::SimpleFileOptions::default()).unwrap();
+        let run = |t: &str| format!("<w:r><w:t xml:space=\"preserve\">{t}</w:t></w:r>");
+        let math = "<m:oMath><m:r><m:t>E=m</m:t></m:r><m:sSup><m:e><m:r><m:t>c</m:t></m:r></m:e><m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup></m:oMath>";
+        let body = format!(
+            "<w:p>{}{math}{}</w:p><w:p><m:oMathPara>{math}{math}</m:oMathPara></w:p><w:p>{}<m:oMathPara>{math}</m:oMathPara>{}</w:p><w:p>{}<w:r><w:br/></w:r><m:oMathPara>{}</m:oMathPara>{}</w:p><w:tbl><w:tr><w:tc><w:p>{math}</w:p></w:tc></w:tr></w:tbl>",
+            run("so "),
+            run(" holds"),
+            run("over"),
+            run("under"),
+            run("a"),
+            math.replace("</m:oMath>", "<m:r><w:br/></m:r></m:oMath>"),
+            run("b")
+        );
+        write!(z, "<w:document xmlns:w=\"w\" xmlns:m=\"m\"><w:body>{body}</w:body></w:document>").unwrap();
+        let d = docx(&z.finish().unwrap().into_inner()).unwrap();
+        let text = crate::doc_write::txt(&d, &mut Vec::new());
+        assert_eq!(text, "so E=mc² holds\n\nE=mc²\nE=mc²\n\nover\nE=mc²\nunder\n\na\nE=mc²\nb\n\nE=mc²\n");
+        assert!(matches!(&d.blocks[0], Block::Para(s) if s[1].text == "2" && s[1].level == Level::Above), "{:?}", d.blocks);
     }
 
     #[test]

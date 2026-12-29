@@ -111,11 +111,12 @@ fn pin_to_start_row(me: &Me, items: &[PathBuf], single_dir: bool, in_archive: bo
         return None;
     }
     let link = link.clone();
-    Some(Item::action(t!("Başlat'a sabitle"), icon(L::Pin), act(me, move |_, _, cx| {
+    Some(Item::action(t!("Başlat'a sabitle"), icon(L::Pin), act(me, move |_, w, cx| {
         let link = link.clone();
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(w, async move |this, cx| {
+            // (a notice: `show_error` puts its text in place of the folder's list)
             if !cx.background_spawn(async move { crate::dock::control::send_pin_path(&link) }).await {
-                let _ = this.update(cx, |v, cx| v.show_error(t!("Başlat'a sabitlenemedi.").into(), cx));
+                let _ = this.update_in(cx, |_, w, cx| crate::prompt::notice(t!("Başlat'a sabitle"), t!("Başlat'a sabitlenemedi.").into(), w, cx));
             }
         })
         .detach();
