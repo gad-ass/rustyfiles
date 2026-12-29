@@ -1828,7 +1828,11 @@ fn row(p: &Palette, s: &Settings, e: &Entry, slider: Option<AnyElement>, shell_h
         let control = match slider {
             Some(slider) if is_slider && state != RowState::Inert => slider,
             // (the slider without its widget, as in a test, shows the value)
-            _ if state == RowState::Inert || is_slider => inert_control(p, s, e),
+            _ if state == RowState::Inert || is_slider => {
+                // (a list notes its own choices; a row that cannot be used now shows only its value, and is found by them all the same)
+                crate::settings_view::note_choices(choice_names(e));
+                inert_control(p, s, e)
+            }
             _ => live_control(p, s, e),
         };
         // (the card notes its title and description for the Settings search, usable or not)
@@ -2321,6 +2325,22 @@ fn maximized_backdrop_choices() -> Vec<(DockMaximizedBackdrop, String)> {
     ]
 }
 
+/// The names of what can be chosen in an entry's list, for the Settings search; none for the other controls.
+pub(crate) fn choice_names(e: &Entry) -> Vec<String> {
+    fn names<T>(choices: Vec<(T, String)>) -> Vec<String> {
+        choices.into_iter().map(|(_, name)| name).collect()
+    }
+    match e.control {
+        Control::Magnify(..) => names(magnify_choices()),
+        Control::MaximizedBackdrop(..) => names(maximized_backdrop_choices()),
+        Control::Pick(_, _, choices) => names(choices()),
+        Control::PickU16(_, _, choices) => names(choices()),
+        Control::AppsWhere(..) => names(apps_where_choices()),
+        Control::Search(..) => names(search_choices()),
+        _ => Vec::new(),
+    }
+}
+
 /// The working control of an entry.
 fn live_control(p: &Palette, s: &Settings, e: &Entry) -> AnyElement {
     match e.control {
@@ -2646,7 +2666,7 @@ mod tests {
                 // (`dock_cc_hidden` is on this page too: what our control centre shows, a card of its own: `dock/cc_card.rs`)
                 // (`dock_app_menu_hidden` is on this page too: the rows of the icons' right-click menu, a card of its own: `dock/menu_card.rs`)
                 // (`dock_side_*` and `dock_other_*` live in the two size cards right under `dock_size`: `dock/side_card.rs`)
-                let own_cards = ["dock_weather_location", "dock_weather_fahrenheit", "dock_status_order", "dock_status_hidden", "dock_cc_hidden", "dock_app_menu_hidden", "dock_side_same", "dock_side_size", "dock_other_same", "dock_other_size"];
+                let own_cards = ["dock_weather_location", "dock_weather_fahrenheit", "dock_status_order", "dock_status_hidden", "dock_autohide_shown_on", "dock_cc_hidden", "dock_app_menu_hidden", "dock_side_same", "dock_side_size", "dock_other_same", "dock_other_size"];
                 // Clipboard history lives with Win+. in Shortcuts, including when the Dock is off
                 if name == "shell_clip_panel" {
                     assert!(uses_field(include_str!("settings_view.rs"), name));
