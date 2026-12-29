@@ -1,4 +1,5 @@
 import AppKit
+import IOKit.pwr_mgt
 import os
 
 /// Development aid (RF_SELFTEST): the file operation engine and its undo, run for real in a
@@ -28,6 +29,14 @@ enum SelfTest {
         try? "hello".write(to: a.appendingPathComponent("folder/inner/note.txt"), atomically: true, encoding: .utf8)
         let um = FileUndo.shared.manager
 
+        do {
+            let pin = SidebarView.Item(kind: .pinned, title: "Pin", icon: "folder", url: root)
+            let row = SidebarView.Item(kind: .tree, title: "Tree", icon: "folder", url: root)
+            check(SidebarListView.pinnedTreeIndex([pin, row], target: root, followTree: true) == 1, "prefer tree over pin")
+            check(SidebarListView.pinnedTreeIndex([pin, row], target: root, followTree: false) == nil, "keep pin when follow is off")
+            check(SidebarListView.pinnedTreeIndex([pin], target: root, followTree: true) == nil, "pin fallback")
+        }
+
         let sidebarOrder = AppSettings.defaultSidebarSectionOrder
         check(AppSettings.normalizedSidebarSectionOrder([]) == sidebarOrder,
               "a missing sidebar order keeps the original layout")
@@ -37,6 +46,14 @@ enum SelfTest {
                 && SidebarSectionOrderView.moving(sidebarOrder, from: 1, before: 0).first == .pinned
                 && SidebarSectionOrderView.moving(sidebarOrder, from: 1, before: 2) == sidebarOrder,
               "a sidebar drop can move a section to either end or leave it in place")
+
+        check(FileListController.isDatalessFlags(0x4000_0000) && FileListController.isDatalessFlags(0x4000_0001)
+                && !FileListController.isDatalessFlags(0) && !FileListController.isDatalessFlags(0x8000_0001),
+              "only the SF_DATALESS flag marks an item as online-only")
+        check(!FileListController.isOnlineOnly(a.appendingPathComponent("big.bin").path),
+              "a local file is not treated as online-only")
+        check(!PreviewPane.hoverDetails(a.appendingPathComponent("big.bin"), folder: false).isEmpty,
+              "hover details still read metadata for local files")
         do {
             // a user's own tag list without Finder's red: a file tagged red still gets a red dot (issue 7148)
             let finderRed = NSWorkspace.shared.fileLabels.count > 6 ? NSWorkspace.shared.fileLabels[6] : ""
@@ -276,6 +293,12 @@ enum SelfTest {
             try? "text".write(to: plain.appendingPathComponent("only.txt"), atomically: true, encoding: .utf8)
             check(ThumbnailCache.folderCollage(plain.path, side: 96, scale: 2) == nil,
                   "a folder with no picturable children gets no preview (issue 3249)")
+            check(ThumbnailCache.folderCollage(pics.path, side: 96, scale: 2, onlineOnly: { _ in true }) == nil,
+                  "an online-only folder never probes its dataless children for a collage (issue 7622)")
+            check(ThumbnailCache.folderCollage(pics.path, side: 96, scale: 2, onlineOnly: { $0.hasSuffix("a.png") }) != nil,
+                  "a folder collage skips online-only children and still uses local ones (issue 7622)")
+            check(ThumbnailCache.childThumbnail(pics.appendingPathComponent("a.png").path, side: 96, scale: 2, onlineOnly: { _ in true }) == nil,
+                  "childThumbnail never probes an online-only file (issue 7622)")
             check(ItemDisplay.isPackageDirectory(named: "Demo.app", extraExtensions: [])
                     && !ItemDisplay.isPackageDirectory(named: "Demo", extraExtensions: []),
                   "a package is detected as one, so its tile keeps the package icon (issue 3249)")
@@ -812,7 +835,7 @@ enum SelfTest {
                             ArchiveDrag.current = nil
                             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
                                 check(fm.fileExists(atPath: d.appendingPathComponent("inner/note.txt").path), "a folder dragged out of an archive arrives whole")
-                                unreadable(root) { links(root) { inside(root) { symlinkBadge(root) { dualPaneMove(root) { closedWindowFreed(root) { besideName(root) { replacedPicture(root) { folderAlias(root) { ownFolderIcon(root) { listWheel(root) { hyperSearch(root) { columnsRows(root) { scrollBars(root) { dropOnPicture(root) { dropInGap(root) { showInOpenTab(root) { searchText(root) { foreignDropPromises(root) { tagDots(root) { renameTarget(root) { refusedName(root) { reopenedFolder(root) { keysWhileRenaming(root) { finish(root) } } } } } } } } } } } } } } } } } } } } } } } }
+                                unreadable(root) { links(root) { inside(root) { symlinkBadge(root) { dualPaneMove(root) { closedWindowFreed(root) { besideName(root) { replacedPicture(root) { folderAlias(root) { ownFolderIcon(root) { listWheel(root) { hyperSearch(root) { columnsRows(root) { scrollBars(root) { dropOnPicture(root) { dropInGap(root) { showInOpenTab(root) { searchText(root) { foreignDropPromises(root) { tagDots(root) { renameTarget(root) { refusedName(root) { reopenedFolder(root) { keysWhileRenaming(root) { settingsSearch { finish(root) } } } } } } } } } } } } } } } } } } } } } } } } }
                             }
                         }
                         DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
@@ -1558,7 +1581,7 @@ enum SelfTest {
                 MainActor.assumeIsolated {
                     check(w.window == nil, "a closed window goes from memory")
                     check(w.left == nil && w.right == nil, "a closed window's two panes go from memory")
-                    archiveWork(root, then: done)
+                    archiveWork(root) { staysAwake(then: done) }
                 }
             }
         }
@@ -1617,6 +1640,49 @@ enum SelfTest {
             var failed = false
             if case .failed = card?.state { failed = true }
             check(failed && said != nil, "an archive that can't be read says so (\(said ?? "none"))")
+            StatusCenter.shared.clearFinished()
+            done()
+        }
+    }
+
+    /// The Mac is kept from idle sleep while an operation works, and only then (asked of macOS, not of the app).
+    private static func staysAwake(then done: @escaping () -> Void) {
+        func held() -> Bool {
+            var all: Unmanaged<CFDictionary>?
+            guard IOPMCopyAssertionsByProcess(&all) == kIOReturnSuccess, let byProcess = all?.takeRetainedValue() as? [NSNumber: [[String: Any]]] else { return false }
+            return (byProcess[NSNumber(value: getpid())] ?? []).contains { ($0["AssertName"] as? String)?.contains("rustyfiles is working") == true }
+        }
+        func becomes(_ on: Bool) async -> Bool {
+            let end = Date().addingTimeInterval(3)
+            while held() != on, Date() < end { try? await Task.sleep(for: .milliseconds(50)) }
+            return held() == on
+        }
+        Task { @MainActor in
+            let card = StatusCenter.shared.add(title: "awake", folder: nil, cancel: nil)
+            card.pause = { _ in }
+            try? await Task.sleep(for: .milliseconds(300))
+            check(!held(), "an operation with nothing measured yet lets the Mac sleep")
+            card.update(done: 1, total: 10)
+            var ok = await becomes(true)
+            check(ok, "one that works keeps the Mac awake")
+            card.setPaused(true)
+            ok = await becomes(false)
+            check(ok, "a paused one lets it sleep")
+            card.setPaused(false)
+            ok = await becomes(true)
+            check(ok, "resumed it keeps it awake again")
+            // what the add-on says of a download, as its loop passes it on
+            for (what, status) in [("paused in the add-on", ["status": "paused"]),
+                                   ("that has finished and only seeds", ["status": "active", "hdSeeding": true])] as [(String, [String: Any])] {
+                card.setResting(HyperDownload.rests(status))
+                let slept = await becomes(false)
+                card.setResting(HyperDownload.rests(["status": "active", "hdSeeding": false]))
+                let woke = await becomes(true)
+                check(slept && woke && !card.isPaused, "a download \(what) lets it sleep, one that goes on does not (\(slept), \(woke))")
+            }
+            card.succeed()
+            ok = await becomes(false)
+            check(ok, "one that has ended lets it sleep")
             StatusCenter.shared.clearFinished()
             done()
         }
@@ -1681,7 +1747,47 @@ enum SelfTest {
                     check(dots("a.txt") == 0, "with the Tags column on the names carry no dots")
                     for (k, v) in zip(keys, was) { d.set(v, forKey: k) }
                     wc.close()
-                    done()
+                    reloadKeepsFocus(root, then: done)
+                }
+            }
+        }
+    }
+
+    /// A change on disk lists the folder again but leaves the keyboard where it is: the address being typed was closed.
+    private static func reloadKeepsFocus(_ root: URL, then done: @escaping () -> Void) {
+        let dir = root.appendingPathComponent("reload-focus"), fm = FileManager.default
+        try? fm.createDirectory(at: dir.appendingPathComponent("sub"), withIntermediateDirectories: true)
+        let mixed = dir.appendingPathComponent("mixed")
+        try? fm.createDirectory(at: mixed, withIntermediateDirectories: true)
+        for n in 0..<4 { fm.createFile(atPath: mixed.appendingPathComponent("\(n).txt").path, contents: Data("1".utf8)) }
+        let wc = AppDelegate.shared.openWindow(at: dir)
+        func later(_ next: @escaping @MainActor () -> Void) { DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { MainActor.assumeIsolated(next) } }
+        later {
+            wc.focusAddress(nil)
+            let typing = wc.window?.firstResponder is NSTextView
+            fm.createFile(atPath: dir.appendingPathComponent("new.txt").path, contents: Data("1".utf8))
+            later {
+                check(typing && wc.list.folder?.rowOf(name: "new.txt") != nil && wc.window?.firstResponder is NSTextView,
+                      "a file that appears in the folder leaves the keyboard in the address box")
+                wc.navigate(to: dir.appendingPathComponent("sub"))
+                later {
+                    check(wc.window?.firstResponder === (wc.list.viewMode.isGrid ? wc.list.tiles : wc.list.table), "a folder gone to takes the keyboard")
+                    // Adaptive layout: pictures that arrive turn the rows into tiles, and the table with the keyboard is hidden
+                    let d = UserDefaults.standard, keys = ["viewMode", "syncLayout", "adaptiveLayout"]
+                    let was = keys.map { d.object(forKey: $0) }
+                    AppSettings.syncLayout = true
+                    AppSettings.adaptiveLayout = true
+                    wc.navigate(to: mixed)
+                    later {
+                        let rows = wc.list.viewMode == .details && wc.window?.firstResponder === wc.list.table
+                        for n in 0..<8 { fm.createFile(atPath: mixed.appendingPathComponent("\(n).jpg").path, contents: Data("1".utf8)) }
+                        later {
+                            check(rows && wc.list.viewMode == .tiles && wc.window?.firstResponder === wc.list.tiles, "the list keeps the keyboard when a change on disk turns its rows into tiles")
+                            for (key, value) in zip(keys, was) { if let value { d.set(value, forKey: key) } else { d.removeObject(forKey: key) } }
+                            wc.close()
+                            done()
+                        }
+                    }
                 }
             }
         }
@@ -2316,7 +2422,47 @@ enum SelfTest {
             }
         }
         grouped()
-        done()
+        springLoading(root, then: done)
+    }
+
+    /// A folder a drag rests on opens; one the drag has left, or was given up over, does not.
+    private static func springLoading(_ root: URL, then done: @escaping () -> Void) {
+        let dir = root.appendingPathComponent("spring"), file = root.appendingPathComponent("spring-from/a.txt"), fm = FileManager.default
+        for u in [dir.appendingPathComponent("folder"), file.deletingLastPathComponent()] { try? fm.createDirectory(at: u, withIntermediateDirectories: true) }
+        fm.createFile(atPath: file.path, contents: Data("1".utf8))
+        let d = UserDefaults.standard, key = "com.apple.springing.delay", grouped = withoutGroups()
+        d.set(0.3, forKey: key)
+        var steps = [ViewMode.details, .tiles].flatMap { mode in ["rests", "leaves", "ends"].map { (mode: mode, drag: $0) } }
+        @MainActor func next() {
+            guard !steps.isEmpty else {
+                d.removeObject(forKey: key)
+                grouped()
+                return done()
+            }
+            let (mode, what) = steps.removeFirst(), (list, window) = dropList(dir, mode)
+            var opened = false
+            list.onOpenFolder = { _ in opened = true }
+            let view: NSView = mode == .details ? list.table : list.tiles
+            let row = mode == .details ? list.table.rect(ofRow: 0) : list.tiles.layoutAttributesForItem(at: IndexPath(item: 0, section: 0))?.frame ?? .zero
+            let drag = TestDrag(window: window, at: view.convert(NSPoint(x: row.minX + min(row.width / 2, 80), y: row.midY), to: nil), from: nil)
+            drag.draggingPasteboard.clearContents()
+            drag.draggingPasteboard.writeObjects([file as NSURL])
+            _ = view.draggingEntered(drag)
+            _ = view.draggingUpdated(drag)
+            if what == "leaves" { view.draggingExited(drag) }
+            // (as AppKit does: only where the view has it)
+            if what == "ends", view.responds(to: #selector(NSView.draggingEnded(_:))) { view.draggingEnded(drag) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                MainActor.assumeIsolated {
+                    check(opened == (what == "rests"), "\(mode): " + (what == "rests" ? "a folder a drag rests on opens" : what == "leaves" ? "a folder the drag has left stays closed" : "a folder stays closed when the drag over it ends"))
+                    drag.draggingPasteboard.releaseGlobally()
+                    list.onOpenFolder = nil
+                    window.orderOut(nil)
+                    next()
+                }
+            }
+        }
+        next()
     }
 
     /// 24. a file brought from elsewhere and let go between two tiles raised an exception (issue 3800):
@@ -2348,7 +2494,55 @@ enum SelfTest {
             window.orderOut(nil)
         }
         grouped()
-        done()
+        pinBetween(root, then: done)
+    }
+
+    /// A folder dropped between two pinned ones is pinned there; it went into one of the two.
+    private static func pinBetween(_ root: URL, then done: @escaping () -> Void) {
+        let dir = root.appendingPathComponent("pins"), dirs = ["one", "two", "new"].map { dir.appendingPathComponent($0) }, fm = FileManager.default
+        for u in dirs { try? fm.createDirectory(at: u, withIntermediateDirectories: true) }
+        let d = UserDefaults.standard, was = d.object(forKey: "pinned")
+        Pins.save(Array(dirs.prefix(2)))
+        let wc = AppDelegate.shared.openWindow(at: dir)
+        @MainActor func lists(_ v: NSView) -> [SidebarListView] { ((v as? SidebarListView).map { [$0] } ?? []) + v.subviews.flatMap(lists) }
+        @MainActor func names() -> [String] { Pins.load().map(\.lastPathComponent) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            MainActor.assumeIsolated {
+                let list = wc.window?.contentView.map(lists)?.first { $0.items.contains { $0.kind == .pinned } }
+                @MainActor func gap(_ i: Int) -> NSPoint? { list.flatMap { l in (0..<Int(l.bounds.height)).map { NSPoint(x: 60, y: CGFloat($0)) }.first { l.pinGap(at: $0) == i } } }
+                /// a drag of the third folder over these places, let go of at the last one
+                @MainActor func drop(_ places: [NSPoint]) {
+                    guard let list, let window = wc.window else { return }
+                    for (i, p) in places.enumerated() {
+                        let drag = TestDrag(window: window, at: list.convert(p, to: nil), from: nil)
+                        drag.draggingPasteboard.clearContents()
+                        drag.draggingPasteboard.writeObjects([dirs[2] as NSURL])
+                        let answer = i == 0 ? list.draggingEntered(drag) : list.draggingUpdated(drag)
+                        if i == places.count - 1 {
+                            if answer != [] { _ = list.performDragOperation(drag) }
+                            list.draggingEnded(drag)
+                        }
+                        drag.draggingPasteboard.releaseGlobally()
+                    }
+                }
+                let first = gap(0), second = gap(1)
+                if let first { drop([first, NSPoint(x: first.x, y: first.y - 8)]) }
+                check(names() == ["one", "two", "new"], "on the Pinned heading it is still pinned last, also when the drag came over the edge below it (got \(names()))")
+                Pins.save(Array(dirs.prefix(2)))
+                if let second { drop([second]) }
+                check(names() == ["one", "new", "two"], "a folder dropped between two pinned ones is pinned there (got \(names()))")
+                Pins.insert([dirs[1]], at: 0)
+                check(names() == ["two", "one", "new"], "one pinned already moves there")
+                d.set(was, forKey: "pinned")
+                NotificationCenter.default.post(name: .rfPinsChanged, object: nil)
+                wc.close()
+                // (dropped into a folder instead, it is moved in the background)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                    check(fm.fileExists(atPath: dirs[2].path), "and stays where it was")
+                    done()
+                }
+            }
+        }
     }
 
     /// 25. files shown from another app ("Show in Finder") go to the tab that already shows their
@@ -2592,8 +2786,96 @@ enum SelfTest {
         poll()
     }
 
+    /// 26. a search in Settings waits for a pause in the typing, then shows what was typed last (issue 7539).
+    private static func settingsSearch(then done: @escaping () -> Void) {
+        let view = SettingsView(frame: NSRect(x: 0, y: 0, width: 1000, height: 700))
+        func titles(_ q: String) -> [String] {
+            SettingsPage.allCases.flatMap { SettingsContent.rows($0).filter { $0.searchText.contains(q) }.compactMap(\.title) }
+        }
+        let before = view.demoTitles, word = String(localized: "Show hidden items").lowercased()
+        for n in 1...word.count { view.demoType(String(word.prefix(n))) }
+        check(view.demoTitles == before, "typing in the Settings search does not make the results at each letter (issue 7539)")
+        // (not `pump`: it runs inside a block of the main queue, which holds back the search's own)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+            check(!titles(word).isEmpty && view.demoTitles == titles(word), "the Settings search shows what was typed last (got \(view.demoTitles))")
+            view.demoType("")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                check(view.demoTitles == before, "an emptied Settings search shows the category again")
+                done()
+            }
+        }
+    }
+
+    private static func renameCaret(_ root: URL, then finish: @escaping () -> Void) {
+        let defaults = UserDefaults.standard
+        let previous = defaults.object(forKey: "renameKeepCaret")
+        defaults.set(false, forKey: "renameKeepCaret")
+        let restore = withoutGroups()
+        let fm = FileManager.default
+        try? fm.createDirectory(at: root, withIntermediateDirectories: true)
+        let original = "01_Report.csv", next = "02_QA.csv"
+        for file in [original, next] { fm.createFile(atPath: root.appendingPathComponent(file).path, contents: Data(file.utf8)) }
+        let (list, window) = dropList(root, .details)
+        func end() { window.orderOut(nil); restore(); defaults.set(previous, forKey: "renameKeepCaret"); finish() }
+        guard let folder = list.folder else { check(false, "test folder"); return end() }
+        list.sortKey = .name
+        list.ascending = true
+        list.show(folder, at: root, selecting: [original])
+        list.beginRename()
+        func arrow(_ down: Bool) {
+            guard let editor = window.firstResponder as? NSTextView, let field = list.nameField(list.selectedRows.first ?? 0, make: false) else {
+                check(false, "field editor available"); return
+            }
+            let action = down ? #selector(NSResponder.moveDown(_:)) : #selector(NSResponder.moveUp(_:))
+            _ = list.control(field, textView: editor, doCommandBy: action)
+        }
+        func caret(_ at: Int) -> Bool {
+            (window.firstResponder as? NSTextView)?.selectedRange() == NSRange(location: at, length: 0)
+        }
+        if let editor = window.firstResponder as? NSTextView, let field = list.nameField(list.selectedRows.first ?? 0, make: false) {
+            check(!list.control(field, textView: editor, doCommandBy: #selector(NSResponder.moveDown(_:))), "leave arrows to the editor when disabled")
+        }
+        defaults.set(true, forKey: "renameKeepCaret")
+        arrow(false)
+        check(caret(0) && list.selectedNames == [original], "Up collapses the selection")
+        (window.firstResponder as? NSTextView)?.setSelectedRange(NSRange(location: 3, length: 0))
+        arrow(true)
+        check(caret(3) && list.selectedNames == [next], "Down preserves caret")
+        arrow(true)
+        check(caret(3) && list.selectedNames == [next], "last row does not wrap")
+        arrow(false)
+        check(caret(3) && list.selectedNames == [original], "Up preserves caret")
+        let fromEnd = FileListController.RenamePosition(original, utf16: 7, directory: false, fromEnd: true)
+        check(fromEnd.offset(in: next, directory: false) == 3, "count from the end of the stem")
+        let unicode = FileListController.RenamePosition("👩‍💻한.csv", utf16: 5, directory: false, fromEnd: false)
+        check(unicode.offset(in: "가나.txt", directory: false) == 1, "composed characters")
+        list.onReload = { [weak list] names, rename in
+            guard let list, let current = try? Folder.open(path: root.path, column: .name, ascending: true, foldersFirst: true, showHidden: false) else { return }
+            list.show(current, at: root, selecting: names)
+            list.focus()
+            if rename { list.beginRename() }
+        }
+        (window.firstResponder as? NSTextView)?.setSelectedRange(NSRange(location: 0, length: 2))
+        (window.firstResponder as? NSTextView)?.insertText("99", replacementRange: NSRange(location: NSNotFound, length: 0))
+        check(caret(2), "caret after typing")
+        arrow(true)
+        // (not `pump`: the rename's end comes over the main queue, which does not run again inside the block this test runs in)
+        func wait(_ tries: Int) {
+            if (list.isRenaming && list.selectedNames == [next]) || tries == 0 {
+                check(caret(2) && list.selectedNames == [next] && fm.fileExists(atPath: root.appendingPathComponent("99_Report.csv").path),
+                      "renaming and re-sorting keeps the intended next file")
+                return end()
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { MainActor.assumeIsolated { wait(tries - 1) } }
+        }
+        wait(60)
+    }
+
     /// The rows change while a name is being edited: the file now in that row got the name.
     private static func renameTarget(_ root: URL, then done: @escaping () -> Void) {
+        renameCaret(root.appendingPathComponent("rename-caret")) { renameTargetRest(root, then: done) }
+    }
+    private static func renameTargetRest(_ root: URL, then done: @escaping () -> Void) {
         let dir = root.appendingPathComponent("rename-target"), fm = FileManager.default, grouped = withoutGroups()
         func names() -> [String] { ((try? fm.contentsOfDirectory(atPath: dir.path)) ?? []).sorted() }
         /// `files`, with "mine.md" typed as the new name of `file` and not yet confirmed.
