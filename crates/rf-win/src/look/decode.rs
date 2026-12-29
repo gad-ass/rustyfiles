@@ -289,6 +289,9 @@ fn with_image_crate_frames(
         let (width, height) = (frames[0].0.width, frames[0].0.height);
         return Ok(Decoded { source: DecodedSource::Image, frames, orientation: 1, exif: Vec::new(), width, height });
     }
+    if format == image::ImageFormat::OpenExr {
+        super::exr_strips::check(bytes)?;
+    }
     let mut dec = reader.into_decoder()?;
     let (orientation, exif) = dec.exif_metadata().ok().flatten().map(|r| exif_fields(&r, default_orientation)).unwrap_or((default_orientation, Vec::new()));
     // DirectLook decodes JPEGs here, bypassing the pane's colour transform (#2171).
@@ -762,7 +765,13 @@ pub(crate) fn web_picture_size(path: &Path) -> Option<(u32, u32)> {
 /// A JPEG XL picture's size as shown (width, height): from the codestream's SizeHeader and the orientation in its ImageMetadata
 /// (ISO/IEC 18181-1), in a bare codestream or inside the box container (`jxlc`, or the first `jxlp`). None for anything else.
 fn jxl_size<R: Read + Seek>(r: &mut R) -> Option<(u32, u32)> {
+    jxl_header(r).map(|(size, _)| size)
+}
+
+pub(crate) fn jxl_header<R: Read + Seek>(r: &mut R) -> Option<((u32, u32), Option<(u8, bool)>)> {
     let mut sig = [0u8; 12];
+    let mut b = [0u8; 48];
+    let mut limit = b.len();
     r.read_exact(&mut sig[..2]).ok()?;
     let start = if sig[..2] == [0xff, 0x0a] {
         0
@@ -785,21 +794,24 @@ fn jxl_size<R: Read + Seek>(r: &mut R) -> Option<(u32, u32)> {
                 size = u64::from_be_bytes(l);
                 head = 16;
             }
-            match &h[4..8] {
-                b"jxlc" => found = Some(at + head),
-                b"jxlp" => found = Some(at + head + 4),
-                _ => {}
-            }
-            if found.is_some() || size < head {
+            if matches!(&h[4..8], b"jxlc" | b"jxlp") {
+                if &h[4..8] == b"jxlp" {
+                    let mut index = [0; 4];
+                    r.read_exact(&mut index).ok()?;
+                    if u32::from_be_bytes(index) & 0x7fff_ffff != 0 { return None; }
+                    head += 4;
+                }
+                if size != 0 { limit = size.checked_sub(head)?.min(limit as u64) as usize; }
+                found = Some(at.checked_add(head)?);
                 break;
             }
-            at += size;
+            if size < head { return None; }
+            at = at.checked_add(size)?;
         }
         found?
     };
-    let mut b = [0u8; 24];
     r.seek(SeekFrom::Start(start)).ok()?;
-    let n = r.read(&mut b).ok()?;
+    let n = r.read(&mut b[..limit]).ok()?;
     if n < 4 || b[..2] != [0xff, 0x0a] {
         return None;
     }
@@ -832,11 +844,51 @@ fn jxl_size<R: Read + Seek>(r: &mut R) -> Option<(u32, u32)> {
         }
     };
     // ImageMetadata: all_default, then extra_fields, then the orientation (1-8) if there are extra fields
-    let orientation = match bits(1) {
-        Some(0) if bits(1) == Some(1) => bits(3).map_or(1, |o| o + 1),
-        _ => 1,
+    let default = bits(1);
+    let extra = default == Some(0) && bits(1) == Some(1);
+    let orientation = if extra { bits(3).unwrap_or(0) + 1 } else { 1 };
+    let size = if orientation > 4 { (h, w) } else { (w, h) };
+    let depth = match default {
+        Some(1) => Some((8, false)),
+        Some(0) => jxl_sample_bits(&mut bits, extra),
+        _ => None,
     };
-    Some(if orientation > 4 { (h, w) } else { (w, h) })
+    Some((size, depth))
+}
+
+fn jxl_sample_bits(mut bits: impl FnMut(usize) -> Option<u32>, extra: bool) -> Option<(u8, bool)> {
+    // Skip optional intrinsic size, preview and animation before BitDepth.
+    if extra {
+        for preview in [false, true] {
+            if bits(1)? == 0 { continue; }
+            let small = bits(1)? != 0;
+            for axis in 0..2 {
+                if axis == 1 && bits(3)? != 0 { break; }
+                let width = match (preview, small) {
+                    (false, true) => 5,
+                    (false, false) => [9, 13, 18, 30][bits(2)? as usize],
+                    (true, true) => [0, 0, 5, 9][bits(2)? as usize],
+                    (true, false) => [6, 8, 10, 12][bits(2)? as usize],
+                };
+                bits(width)?;
+            }
+        }
+        if bits(1)? != 0 {
+            for widths in [[0, 0, 10, 30], [0, 0, 8, 10], [0, 3, 16, 32]] {
+                let width = widths[bits(2)? as usize];
+                bits(width)?;
+            }
+            bits(1)?;
+        }
+    }
+    let float = bits(1)? != 0;
+    let code = bits(2)? as usize;
+    let depth = if code == 3 { 1 + bits(6)? } else if float { [32, 16, 24][code] } else { [8, 10, 12][code] };
+    if float {
+        let exp = bits(4)? + 1;
+        if !(2..=8).contains(&exp) || !(2..=23).contains(&depth.checked_sub(exp + 1)?) { return None; }
+    } else if depth > 31 { return None; }
+    Some((depth as u8, float))
 }
 
 /// Resmi tam çözünürlükte (en uzun kenar en çok `max_side`) çözer; sırayla dener.
@@ -949,9 +1001,30 @@ pub(crate) fn own_picture_thumbnail(path: &Path, size: u32) -> Option<Bgra> {
     if std::fs::metadata(path).ok()?.len() > OWN_THUMBNAIL_MAX_FILE {
         return None;
     }
+    // (upright and in its own colours, which the image crate leaves out for a TIFF)
+    if crate::thumbs::is_tiff(path) && let Some(d) = tiff(path, size) {
+        return d.frames.into_iter().next().map(|(b, _)| b);
+    }
     let bytes = std::fs::read(path).ok()?;
     let decoded = with_image_crate_frames(&bytes, size, 1, shrink, false, false).or_else(|_| wic(path, size)).ok()?;
     decoded.frames.into_iter().next().map(|(b, _)| b)
+}
+
+/// Windows' thumbnail of a TIFF, turned as the file's orientation says. Only the file's header is read.
+pub(crate) fn tiff_upright(path: &Path, picture: Bgra) -> Bgra {
+    let Some(orientation @ 2..=8) = raw_container_orientation(path) else { return picture };
+    // (should a Windows turn it itself: a picture that stands where the file's lies is upright already)
+    if orientation >= 5
+        && image::image_dimensions(path).is_ok_and(|(w, h)| w != h && w.cmp(&h) == picture.height.cmp(&picture.width))
+    {
+        return picture;
+    }
+    let Bgra { width, height, data } = picture;
+    // (the channels' order does not matter for turning)
+    let Some(image) = RgbaImage::from_raw(width, height, data) else { return Bgra { width: 0, height: 0, data: Vec::new() } };
+    let image = orient(DynamicImage::ImageRgba8(image), orientation).into_rgba8();
+    let (width, height) = image.dimensions();
+    Bgra { width, height, data: image.into_raw() }
 }
 
 /// The largest picture file our own decoders make a thumbnail of (a 100-megapixel JPEG or a layered TIFF fits; beyond it the row
@@ -1115,6 +1188,10 @@ mod tests {
     /// JPEG XL codec (the picture then came from a thumbnail handler and the window stayed at 800 × 600).
     #[test]
     fn a_jpeg_xl_header_gives_the_picture_size() {
+        let rgb16 = [0xff, 0x0a, 0xc2, 0xa9, 0xa8, 0xfa, 0xe3, 0x27, 0x21, 0x93, 0x0b, 0x01];
+        assert_eq!(super::jxl_header(&mut std::io::Cursor::new(rgb16)), Some(((8150, 5433), Some((16, false)))));
+        assert_eq!(super::jxl_header(&mut std::io::Cursor::new(&rgb16[..7])), Some(((8150, 5433), None)));
+        assert_eq!(super::jxl_header(&mut std::io::Cursor::new([0xff, 0x0a, 0xff, 0x03])), Some(((512, 256), Some((8, false)))));
         use super::jxl_size;
         use std::io::Cursor;
         // bare codestreams made by our own encoder (rf-jxl): 1234 × 567, 64 × 64
@@ -1486,6 +1563,41 @@ mod tests {
         let tags = [(259, 3, vec![8, 0]), (317, 3, vec![2, 0]), (338, 3, vec![0, 0])];
         std::fs::write(&path, tiff_file(3, 4, &stored, &tags)).unwrap();
         assert_eq!(rgb(&decode_full(&path, 64).unwrap()), [0, 1, 2, 3, 4, 5].map(px));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A TIFF's thumbnail stands upright, whether Windows makes it or our own reader.
+    #[test]
+    fn a_tiffs_thumbnail_is_upright() {
+        let dir = std::env::temp_dir().join(format!("rf-tiff-thumb-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 96 x 64, its left half red and its right half blue
+        let pixels = [[220, 20, 20].repeat(48), [20, 20, 220].repeat(48)].concat().repeat(64);
+        // (red as the thumbnail has it: blue, green, red)
+        let red = |b: &Bgra, x: u32, y: u32| b.data[((y * b.width + x) * 4 + 2) as usize] > 128;
+        let corners = |b: &Bgra| {
+            let (r, d) = (b.width - 8, b.height - 8);
+            [(8, 8), (r, 8), (8, d), (r, d)].map(|(x, y)| red(b, x, y))
+        };
+        for (orientation, stands, upright) in [
+            (1u8, false, [true, false, true, false]),
+            (3, false, [false, true, false, true]),
+            (6, true, [true, true, false, false]),
+            (8, true, [false, false, true, true]),
+        ] {
+            let path = dir.join(format!("o{orientation}.tif"));
+            let tags = [(257, 3, vec![64, 0]), (278, 3, vec![64, 0]), (274, 3, vec![orientation, 0])];
+            std::fs::write(&path, tiff_file(96, 3, &pixels, &tags)).unwrap();
+            let windows = crate::thumbs::get_image(&path, 64, crate::thumbs::Kind::ThumbnailOnly).unwrap();
+            for b in [windows, own_picture_thumbnail(&path, 64).unwrap()] {
+                assert_eq!((b.height > b.width, corners(&b)), (stands, upright), "orientation {orientation}: {} x {}", b.width, b.height);
+                // one that already stands is not turned again
+                if stands {
+                    let again = tiff_upright(&path, b);
+                    assert_eq!((again.height > again.width, corners(&again)), (true, upright));
+                }
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
