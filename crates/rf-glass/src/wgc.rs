@@ -49,7 +49,7 @@ use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplay
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::System::Threading::GetCurrentProcessId;
-use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible};
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed};
 use windows::core::{HSTRING, IInspectable, Interface, PCWSTR};
 use windows_collections::IIterable;
 
@@ -579,6 +579,8 @@ pub(super) struct SessionMonitor {
     /// When the exclusion list was last sent while no frame made with it has been copied yet: the mirror may still hold our own windows,
     /// so nothing is drawn from it (`ready`).
     pending: Option<Instant>,
+    /// Glass windows and whether they were maximized when they were last measured (`Monitor::watch_zoom`).
+    pub(super) zoomed: Vec<(isize, bool)>,
     /// How long the last `SetWindowExclusionList` took, for the manual check.
     pub last_set_time: Duration,
 }
@@ -787,6 +789,7 @@ impl SessionMonitor {
             last_iter: None,
             mismatched: 0,
             pending: None,
+            zoomed: vec![],
             last_set_time: Duration::ZERO,
         };
         if let Some(ex) = ex {
@@ -935,6 +938,12 @@ impl SessionMonitor {
             dirty.merge(Dirty::All);
         }
         let Some(frame) = newest else { return Ok(Taken { frame: false, image: false, dirty: Dirty::none() }) };
+        // One of our windows was maximized or restored since it was measured: this picture may show it on its way, and the next turn
+        // notices the change and waits for its end.
+        if self.zoomed.iter().any(|(h, was)| IsZoomed(HWND(*h as *mut _)).as_bool() != *was) {
+            let _ = frame.Close();
+            return Ok(Taken { frame: true, image: false, dirty: Dirty::none() });
+        }
         let was = self.has_image;
         let image = self.copy_frame(g, &frame);
         let _ = frame.Close();

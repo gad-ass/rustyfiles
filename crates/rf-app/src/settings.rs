@@ -26,6 +26,8 @@ impl SettingsExt for Settings {
     fn apply_side_effects(&self) {
         rf_core::history::HOME_AS_THIS_PC.store(self.home_as_this_pc, Ordering::Relaxed);
         rf_win::dock::layout::set_radius(self.dock_corner_radius as f32);
+        rf_win::dock::layout::set_panel_radius(self.dock_panel_radius as f32);
+        rf_win::dock::layout::set_field_radius(self.dock_search_radius);
         rf_win::dock::layout::set_edge_gap(self.dock_edge_gap as f32);
         rf_win::dock::layout::set_icon_gap(self.dock_icon_gap as f32);
         rf_win::dock::preview::set_size(self.dock_preview_size.max(1) as f32 / 100.0);
@@ -57,6 +59,8 @@ impl SettingsExt for Settings {
         );
         crate::quick_search::sync(self);
         crate::usb_hotkey::sync(self);
+        #[cfg(windows)]
+        crate::dialog_jump::sync(self);
         // (the system's own short date and time for the "System" style and older dates, issue 59; set once)
         rf_core::format::set_system_format(rf_win::datefmt::short_date_time);
         rf_core::format::set_system_date(rf_win::datefmt::short_date);
@@ -1870,6 +1874,14 @@ dock_own_notifications = 3
         assert!(!Settings::default().dual_pane_status);
         let custom = Settings { dual_pane_status: true, ..Default::default() };
         assert!(Settings::parse_lenient(&toml::to_string_pretty(&custom).unwrap()).unwrap().dual_pane_status);
+    }
+
+    /// The shared address bar is there until the user takes it away.
+    #[test]
+    fn dual_pane_own_address_defaults_off_and_round_trips() {
+        assert!(!Settings::default().dual_pane_own_address);
+        let custom = Settings { dual_pane_own_address: true, ..Default::default() };
+        assert!(Settings::parse_lenient(&toml::to_string_pretty(&custom).unwrap()).unwrap().dual_pane_own_address);
     }
 
     /// The panes' own Back and Up buttons are a new way of the strip: off until the user turns them on, and kept once on.
