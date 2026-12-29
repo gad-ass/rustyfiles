@@ -886,6 +886,10 @@ fn open_main_window_handle(
     }
     #[cfg(target_os = "linux")]
     let again = ipc.is_none().then(|| (start.clone(), bounds));
+    // (the glass's graphics device is made while the window is: it is most of what a window with the glass waits for)
+    if settings::glass_available() && cx.global::<settings::Settings>().backdrop_in_use() == settings::BackdropPref::Glass {
+        rf_win::glass::warm();
+    }
     activate_main_services(cx);
     #[cfg(windows)]
     if !background::side_process() && !background::one_shot() {
