@@ -279,6 +279,8 @@ fn pending_expired(since: Option<Instant>, now: Instant) -> bool {
 fn menu_w() -> f32 {
     sized(if crate::settings::compact_menus() { 280. } else { 300. })
 }
+/// How large a row's [`Side`] button is, at every text size.
+const SIDE_BUTTON: f32 = 22.;
 /// Width needed for a compact menu level so short menus hug their longest label instead of spanning the full `max_w` (#6489).
 /// `measure` returns the rendered pixel width of a label/hint in the menu's actual font and compact text size.
 fn compact_width_from_measure(items: &[Item], quick_count: usize, max_w: f32, scale: f32, mut measure: impl FnMut(&str) -> f32) -> f32 {
@@ -292,7 +294,9 @@ fn compact_width_from_measure(items: &[Item], quick_count: usize, max_w: f32, sc
     for it in items {
         let w = match it {
             Item::Action { label, hint, side, .. } => {
-                let side_w = if side.is_some() { 22.0 * scale } else { 0.0 };
+                // (the button keeps its size at every text size, and a gap stands before it: without the gap "Open in Terminal" was cut
+                // off by a pixel or two, in a menu that still had room to be wider)
+                let side_w = if side.is_some() { SIDE_BUTTON + 8.0 * scale } else { 0.0 };
                 let hint_w = hint.as_ref().map_or(0.0, |h| 16.0 * scale + measure(h));
                 row_chrome + side_w + measure(label) + hint_w
             }
@@ -1065,6 +1069,13 @@ fn sync_popups(view: &Entity<MenuView>, cx: &mut App) -> bool {
     true
 }
 
+/// Whether Windows is asked to round a menu's window: an opaque one, on Windows 11, which does not round a popup window unasked.
+/// The plain menu (the Black theme without glass, a Windows 11 without materials) is opaque too and was never asked: the desktop's
+/// right-click menu had square corners.
+fn windows_rounds(surface: Popup, os_corners: bool, build: u32) -> bool {
+    build >= 22000 && (surface == Popup::Plain || (surface == Popup::Card && os_corners))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn open_level(
     view: Entity<MenuView>,
@@ -1108,7 +1119,7 @@ fn open_level(
         if replaces {
             rf_win::window::set_no_transitions(hwnd);
         }
-        if surface == Popup::Card && os_corners {
+        if windows_rounds(surface, os_corners, rf_win::osver::build()) {
             rf_win::window::set_rounded_no_border(hwnd);
         }
         if passive {
@@ -1221,6 +1232,7 @@ impl Render for LevelView {
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 this.menu.update(cx, |m, cx| m.on_key(ev, window, cx));
             }))
+            .children(rf_ui::wheel_pan::in_window(window, cx))
             .children(panel)
     }
 }
@@ -2111,7 +2123,7 @@ fn side_button(level: usize, ix: usize, s: &Side, p: &Palette, cx: &mut Context<
     div()
         .id(("menu-side", id))
         .relative()
-        .size(px(22.))
+        .size(px(SIDE_BUTTON))
         .rounded(px(6.))
         .flex()
         .items_center()
@@ -2469,7 +2481,7 @@ fn mnemonic_candidates(key: &str, key_char: Option<&str>, ctrl: bool, platform: 
     let single = |s: &str| {
         let mut it = s.chars();
         let ch = it.next()?;
-        (it.next().is_none() && ch.is_alphanumeric()).then(|| ch.to_lowercase().next()).flatten()
+        (it.next().is_none() && (ch.is_alphanumeric() || ch.is_ascii_punctuation())).then(|| ch.to_lowercase().next()).flatten()
     };
     let first = key_char.and_then(single);
     let second = single(key).filter(|c| Some(*c) != first);
@@ -2695,6 +2707,18 @@ mod tests {
         assert_eq!(rows(1, 0)[0].height(&m), 34.0);
     }
 
+    #[test]
+    fn every_opaque_menu_window_is_rounded_on_windows_11() {
+        use super::windows_rounds;
+        use rf_ui::look::Popup;
+        assert!(windows_rounds(Popup::Plain, false, 22631));
+        assert!(windows_rounds(Popup::Card, true, 22000));
+        // a see-through card clears its own corners; glass and the system materials are rounded elsewhere
+        assert!(!windows_rounds(Popup::Card, false, 22631));
+        assert!(!windows_rounds(Popup::Acrylic, false, 22631));
+        assert!(!windows_rounds(Popup::Plain, false, 19045));
+    }
+
     /// Issue 1877: the opaque panel's `border_1` sits inside its popup window, so a window opened at `level_height`
     /// had its bottom (and top) padding eaten by the border: the last row's highlight stood 3 px from the bottom
     /// border against 5 px at the sides. The bordered popup needs the content height plus the two border pixels;
@@ -2755,6 +2779,7 @@ mod tests {
         assert_eq!(mnemonic_candidates("g", Some("g"), true, false), [None, None]);
         assert_eq!(mnemonic_candidates("g", Some("g"), false, true), [None, None]);
         assert_eq!(mnemonic_candidates("enter", None, false, false), [None, None]);
+        assert_eq!(mnemonic_candidates("`", Some("`"), false, false), [Some('`'), None]);
     }
 
     #[test]
@@ -2913,6 +2938,20 @@ mod tests {
         assert!(hinted > 176.0 && hinted < 280.0);
         assert_eq!(super::compact_width_from_measure(&very_long, 0, 280.0, 1.0, measure), 280.0);
         assert!(super::compact_width_from_measure(&short, 6, 280.0, 1.0, measure) >= 6.0 * 36.0 + 16.0);
+        // A row with a side button and a shortcut has room for all of its label, at every text size: 4 px of panel and 8 of row at each
+        // side, the icon and three gaps of 8, all following the text, and the button and the panel's border, which do not.
+        let run: super::Run = std::rc::Rc::new(|_, _| {});
+        let mut terminal = super::Item::action("Open in Terminal", super::MenuIcon::None, |_, _| {}).hint("Ctrl+Shift+`");
+        if let super::Item::Action { side, .. } = &mut terminal {
+            *side = Some(super::Side { icon: super::L::Check, tip: "As administrator".into(), keys: None, magic: false, run });
+        }
+        for scale in [0.75f32, 0.87, 1.0, 1.25] {
+            let measure = |s: &str| s.chars().count() as f32 * 5.5 * scale;
+            let texts = measure("Open in Terminal") + measure("Ctrl+Shift+`");
+            let needed = texts + (2.0 * (4.0 + 8.0) + 16.0 + 3.0 * 8.0) * scale + super::SIDE_BUTTON + 2.0;
+            let width = super::compact_width_from_measure(&[terminal.clone()], 0, 280.0 * scale, scale, measure);
+            assert!(width >= needed, "{scale}: {width} for {needed}");
+        }
         // Submenu placement uses the parent's own width rather than the child's.
         assert_eq!(super::submenu_x_for(100., 180., 260., 0., 1920., false), 278.);
     }

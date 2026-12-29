@@ -118,7 +118,7 @@ pub(crate) enum Control {
     Calendar(fn(&Settings) -> &str, fn(&mut Settings, String)),
     /// A number from a short list (a dropdown): the islands' corner radius, the previews' size (issue 463).
     Pick(fn(&Settings) -> u8, fn(&mut Settings, u8), fn() -> Vec<(u8, String)>),
-    /// A wider number from a short list (a dropdown): the hover preview's close delay in ms (issue 6202).
+    /// A wider number from a short list (a dropdown): the hover preview delays in ms.
     PickU16(fn(&Settings) -> u16, fn(&mut Settings, u16), fn() -> Vec<(u16, String)>),
     /// A colour, `#RRGGBB`, or empty for the look's own: a few to click and one's own written in a window (as the accent colour).
     Color(fn(&Settings) -> &str, fn(&mut Settings, String)),
@@ -848,7 +848,12 @@ fn start_rows() -> Vec<Entry> {
             L::Search,
             t!("Dock'ta arama"),
             Some(t!("Sol adadaki arama: bir kutu, yalnızca simgesi ya da hiç. Logo Başlat'ı yine açar.")),
-            Control::Search(|s| s.dock_search, |s, v| s.dock_search = v),
+            Control::Search(|s| s.dock_search, |s, v| {
+                // (a width the user dragged goes along with the search, issue 7201)
+                let vertical = matches!(s.dock_position, crate::settings::DockPosition::Left | crate::settings::DockPosition::Right);
+                s.dock_left_width = crate::dock::plan::dragged_width_for_search(s.dock_left_width, s.dock_search, v, vertical);
+                s.dock_search = v;
+            }),
         ),
         e(
             "dock-search-hyper",
@@ -929,6 +934,26 @@ fn apps_rows() -> Vec<Entry> {
             t!("Önizleme boyutu"),
             Some(t!("Dock'taki bir uygulamanın üzerine gelince açılan pencere önizlemeleri.")),
             Control::Pick(|s| s.dock_preview_size, |s, v| s.dock_preview_size = v, preview_choices),
+        ),
+        e(
+            "dock-preview-open-ms",
+            "dock_preview_open_ms",
+            Apps,
+            dock,
+            L::Timer,
+            t!("Önizleme açılma gecikmesi"),
+            Some(t!("İmleç çalışan bir uygulamanın simgesine geldiğinde önizlemenin açılması için beklenecek süre. 0 ms seçerseniz hemen açılır.")),
+            Control::PickU16(|s| s.dock_preview_open_ms, |s, v| s.dock_preview_open_ms = v, preview_open_choices),
+        ),
+        e(
+            "dock-preview-switch-ms",
+            "dock_preview_switch_ms",
+            Apps,
+            dock,
+            L::Timer,
+            t!("Önizleme geçiş gecikmesi"),
+            Some(t!("İmleç başka bir simgeye geldiğinde açık önizlemenin değişmesi için beklenecek süre. 0 ms seçerseniz üzerinden geçtiğiniz her simgede değişir.")),
+            Control::PickU16(|s| s.dock_preview_switch_ms, |s, v| s.dock_preview_switch_ms = v, preview_switch_choices),
         ),
         e(
             "dock-preview-close-ms",
@@ -1803,7 +1828,11 @@ fn row(p: &Palette, s: &Settings, e: &Entry, slider: Option<AnyElement>, shell_h
         let control = match slider {
             Some(slider) if is_slider && state != RowState::Inert => slider,
             // (the slider without its widget, as in a test, shows the value)
-            _ if state == RowState::Inert || is_slider => inert_control(p, s, e),
+            _ if state == RowState::Inert || is_slider => {
+                // (a list notes its own choices; a row that cannot be used now shows only its value, and is found by them all the same)
+                crate::settings_view::note_choices(choice_names(e));
+                inert_control(p, s, e)
+            }
             _ => live_control(p, s, e),
         };
         // (the card notes its title and description for the Settings search, usable or not)
@@ -2004,7 +2033,7 @@ fn takes_over(p: &Palette, s: &Settings, shell_holds_dock: bool) -> Vec<AnyEleme
                 // (the desktop's home is the Desktop page's hero; it needs the Dock like the rest, and the shell holds it on)
                 let (on, set) = crate::desktop_page::switch_of(s, field)?;
                 if s.dock_enabled && !shell_holds_dock {
-                    crate::settings_view::switch("dock-takes-desktop", p, on, move |_, cx| settings::update(cx, |s| set(s, !on)))
+                    sw("dock-takes-desktop", p, on, set)
                 } else {
                     dimmed(div().child(inert_switch("dock-takes-desktop", p, on)), RowState::Inert).into_any_element()
                 }
@@ -2076,11 +2105,21 @@ fn preview_choices() -> Vec<(u8, String)> {
     vec![(80, t!("Küçük").into()), (100, t!("Orta boy").into()), (130, t!("Büyük").into()), (160, t!("Çok büyük").into())]
 }
 
-/// How long the hover preview stays after the pointer leaves the icon or the preview (`Settings::dock_preview_close_ms`, issue 6202).
+fn preview_open_choices() -> Vec<(u16, String)> {
+    preview_delay_choices(&[0, 25, 50, 80, 100, 150, 200, 300, 400, 500], rf_win::dock::preview::DWELL_MS)
+}
+
+fn preview_switch_choices() -> Vec<(u16, String)> {
+    preview_delay_choices(&[0, 25, 50, 80, 100, 150, 200], rf_win::dock::preview::SWAP_MS)
+}
+
 fn preview_close_choices() -> Vec<(u16, String)> {
-    let default = rf_win::dock::preview::GRACE_MS as u16;
-    [220u16, 260, 300, 400, 500]
-        .into_iter()
+    preview_delay_choices(&[220, 260, 300, 400, 500], rf_win::dock::preview::GRACE_MS)
+}
+
+fn preview_delay_choices(values: &[u16], default: u64) -> Vec<(u16, String)> {
+    let default = default as u16;
+    values.iter().copied()
         .map(|n| (n, if n == default { format!("{n} ms ({})", t!("Varsayılan")) } else { format!("{n} ms") }))
         .collect()
 }
@@ -2105,21 +2144,12 @@ fn style_of(s: &Settings) -> u8 {
 
 fn set_style(s: &mut Settings, v: u8) {
     s.dock_unified = v == 3;
-    if v == 3 {
-        s.set_dock_backdrop_always(false);
-        s.dock_maximized_backdrop = DockMaximizedBackdrop::Off;
-        return;
-    }
     match v {
-        0 => {
-            s.set_dock_backdrop_always(false);
-            s.dock_maximized_backdrop = DockMaximizedBackdrop::Off;
-        }
+        // (the look of the bar is only put aside: people who tried the islands for a moment found the merged glass in its place)
+        0 | 3 => s.drop_dock_bar(),
         1 => {
             s.set_dock_backdrop_always(false);
-            if !s.dock_maximized_backdrop.is_on() {
-                s.dock_maximized_backdrop = DockMaximizedBackdrop::MergeBar;
-            }
+            s.need_dock_bar();
             needs_for_one_bar(s);
         }
         _ => {
@@ -2295,6 +2325,22 @@ fn maximized_backdrop_choices() -> Vec<(DockMaximizedBackdrop, String)> {
     ]
 }
 
+/// The names of what can be chosen in an entry's list, for the Settings search; none for the other controls.
+pub(crate) fn choice_names(e: &Entry) -> Vec<String> {
+    fn names<T>(choices: Vec<(T, String)>) -> Vec<String> {
+        choices.into_iter().map(|(_, name)| name).collect()
+    }
+    match e.control {
+        Control::Magnify(..) => names(magnify_choices()),
+        Control::MaximizedBackdrop(..) => names(maximized_backdrop_choices()),
+        Control::Pick(_, _, choices) => names(choices()),
+        Control::PickU16(_, _, choices) => names(choices()),
+        Control::AppsWhere(..) => names(apps_where_choices()),
+        Control::Search(..) => names(search_choices()),
+        _ => Vec::new(),
+    }
+}
+
 /// The working control of an entry.
 fn live_control(p: &Palette, s: &Settings, e: &Entry) -> AnyElement {
     match e.control {
@@ -2324,7 +2370,7 @@ fn live_control(p: &Palette, s: &Settings, e: &Entry) -> AnyElement {
                 get(s),
                 maximized_backdrop_choices(),
                 move |v| !v.allowed_when_always(always),
-                Settings::set_dock_maximized_backdrop,
+                |s, v| if v.is_on() { s.set_dock_maximized_backdrop(v) } else if !s.dock_backdrop_always { s.drop_dock_bar() },
             )
         }
         Control::Pick(get, set, choices) => {
@@ -2611,6 +2657,7 @@ mod tests {
                 // (`shell_submenu` is the context menu's "Show more options" switch, nothing to do with the shell host)
                 // (the desktop's own value is the Desktop page's hero: `desktop_page.rs`)
                 // (`dock_one_switch` is the marker that the one switch's migration ran: written by the program, never shown: `settings.rs`)
+                // (`dock_bar_before` is the one bar's look put aside while there is no bar: written with the style, never shown: `Settings::drop_dock_bar`)
                 // (`dock_hide_places` is the legacy combined switch migrated into `dock_hide_recycle_bin` and `dock_hide_downloads` on load: `settings.rs`)
                 // (`dock_weather_location` is on this page too, drawn by a card of its own right after the weather city's row: `dock/weather_card.rs`,
                 // added by `page` above; it shows Windows' own permission, which an entry cannot)
@@ -2619,13 +2666,13 @@ mod tests {
                 // (`dock_cc_hidden` is on this page too: what our control centre shows, a card of its own: `dock/cc_card.rs`)
                 // (`dock_app_menu_hidden` is on this page too: the rows of the icons' right-click menu, a card of its own: `dock/menu_card.rs`)
                 // (`dock_side_*` and `dock_other_*` live in the two size cards right under `dock_size`: `dock/side_card.rs`)
-                let own_cards = ["dock_weather_location", "dock_weather_fahrenheit", "dock_status_order", "dock_status_hidden", "dock_cc_hidden", "dock_app_menu_hidden", "dock_side_same", "dock_side_size", "dock_other_same", "dock_other_size"];
+                let own_cards = ["dock_weather_location", "dock_weather_fahrenheit", "dock_status_order", "dock_status_hidden", "dock_autohide_shown_on", "dock_cc_hidden", "dock_app_menu_hidden", "dock_side_same", "dock_side_size", "dock_other_same", "dock_other_size"];
                 // Clipboard history lives with Win+. in Shortcuts, including when the Dock is off
                 if name == "shell_clip_panel" {
                     assert!(uses_field(include_str!("settings_view.rs"), name));
                     return None;
                 }
-                let ours = (name.starts_with("dock_") || name.starts_with("shell_")) && name != "shell_submenu" && name != Part::Desktop.field() && !own_cards.contains(&name) && name != "dock_one_switch" && name != "dock_hide_places";
+                let ours = (name.starts_with("dock_") || name.starts_with("shell_")) && name != "shell_submenu" && name != Part::Desktop.field() && !own_cards.contains(&name) && name != "dock_one_switch" && name != "dock_bar_before" && name != "dock_hide_places";
                 (ours && rest.contains(':') && !rest.contains('(')).then(|| name.to_string())
             })
             .collect()
@@ -2801,7 +2848,7 @@ mod tests {
         assert_eq!(ids(Section::Look), ["dock_backdrop_always", "dock_maximized_backdrop", "dock_bar_app_theme", "dock_window_titles", "dock_window_title_size", "dock_backdrop_hide_maximized", "dock_corner_radius", "dock_icon_gap", "dock_labels", "dock_text_color", "dock_windows_font", "dock_active_accent", "dock_magnify", "dock_lively", "dock_animation_speed", "dock_start_grow", "dock_lock_icons", "dock_thin_when_maximized", "dock_keep_thin_on_hover", "dock_thin_when_idle", "dock_compact_when_thin", "dock_middle_low"]);
         assert_eq!(ids(Section::Glass), ["dock_opaque", "dock_opacity", "dock_adaptive_tone", "dock_icon_shadow", "dock_performance"]);
         assert_eq!(ids(Section::Start), ["dock_apps_left", "dock_left_centre_space", "dock_left_width", "dock_own_start", "dock_start_icon", "dock_start_logo_round", "dock_start_app_overview", "dock_start_recommended", "dock_start_size", "dock_power_skip_confirmation", "shell_win_key", "dock_win_search", "dock_leave_digits", "dock_search", "dock_search_hypersearch", "dock_weather_city", "dock_weather_colors"]);
-        assert_eq!(ids(Section::Apps), ["dock_hyperisland", "dock_hyperisland_lock_keys", "dock_hyperisland_hide_music_fullscreen", "dock_hover_previews", "dock_preview_size", "dock_preview_close_ms", "dock_preview_near", "dock_preview_controls", "dock_preview_middle_close", "dock_middle_click_end_task", "dock_app_menu", "dock_middle_click_close", "dock_attention_bounce", "dock_ignore_attention", "dock_app_badges", "dock_pins_left", "dock_running_divider", "dock_all_desktops", "dock_recent_apps", "dock_hide_recycle_bin", "dock_hide_downloads", "dock_show_task_manager", "dock_task_manager_program", "dock_ignored_apps", "dock_scroll_volume", "dock_scroll_volume_step"]);
+        assert_eq!(ids(Section::Apps), ["dock_hyperisland", "dock_hyperisland_lock_keys", "dock_hyperisland_hide_music_fullscreen", "dock_hover_previews", "dock_preview_size", "dock_preview_open_ms", "dock_preview_switch_ms", "dock_preview_close_ms", "dock_preview_near", "dock_preview_controls", "dock_preview_middle_close", "dock_middle_click_end_task", "dock_app_menu", "dock_middle_click_close", "dock_attention_bounce", "dock_ignore_attention", "dock_app_badges", "dock_pins_left", "dock_running_divider", "dock_all_desktops", "dock_recent_apps", "dock_hide_recycle_bin", "dock_hide_downloads", "dock_show_task_manager", "dock_task_manager_program", "dock_ignored_apps", "dock_scroll_volume", "dock_scroll_volume_step"]);
         assert_eq!(ids(Section::AltTab), ["shell_own_switcher", "dock_switcher_hover_selects", "dock_switcher_glass", "dock_switcher_leave_grave"]);
         assert_eq!(ids(Section::Keys), ["dock_leave_win_shift_s", "dock_leave_win_v"]);
         assert_eq!(ids(Section::HyperTask), ["dock_hypertask"]);
@@ -3042,7 +3089,7 @@ mod tests {
     }
 
     /// The fields the Dock's style may write besides its own (see `style_of`, `needs_for_one_bar`).
-    const STYLE_WRITES: [&str; 5] = ["dock_backdrop_always", "dock_maximized_backdrop", "dock_unified", "dock_reserve", "dock_autohide"];
+    const STYLE_WRITES: [&str; 6] = ["dock_backdrop_always", "dock_maximized_backdrop", "dock_bar_before", "dock_unified", "dock_reserve", "dock_autohide"];
 
     /// Design 5.2 #11 for the Modified bar and the row's reset (step M9): a changed setting marks its own row and no other, and the
     /// row's "Reset to default" puts that field back and leaves every other row's field as it was.
@@ -3298,5 +3345,30 @@ mod tests {
         let off = Settings { dock_enabled: false, ..Default::default() };
         let off_extras = 2 + crate::dock::weather_card::cards(&p, &off).len() + 3 + 1;
         assert_eq!(page(&p, &off, None, None, None).len(), 1 + sections + all.len() + off_extras);
+    }
+
+    /// The bar's look was lost by a look at the islands: Blurred, then "Three islands", then one bar again gave the merged glass.
+    #[test]
+    fn one_bar_comes_back_with_the_look_it_had() {
+        use crate::settings::DockMaximizedBackdrop::{Blur, MergeBar, Off, Solid};
+        for look in [MergeBar, Blur, Solid] {
+            for bar in [1u8, 2] {
+                for between in [0u8, 3] {
+                    let mut s = Settings { dock_maximized_backdrop: look, dock_backdrop_always: bar == 2, ..Default::default() };
+                    super::set_style(&mut s, between);
+                    assert_eq!((super::style_of(&s), s.dock_maximized_backdrop), (between, Off), "no bar while the islands stand");
+                    // (and once more, from islands to islands: nothing is put aside over it)
+                    super::set_style(&mut s, 3 - between);
+                    for back in [1u8, 2] {
+                        let mut s = s.clone();
+                        super::set_style(&mut s, back);
+                        assert_eq!((super::style_of(&s), s.dock_maximized_backdrop), (back, look));
+                    }
+                }
+            }
+        }
+        let mut s = Settings::default();
+        super::set_style(&mut s, 2);
+        assert_eq!(s.dock_maximized_backdrop, MergeBar, "the first bar is the merged glass");
     }
 }

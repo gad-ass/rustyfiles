@@ -24,6 +24,8 @@ use crate::t;
 /// "Show more options" — the same idea as Files' filter list.
 const HIDDEN_VERBS: &[&str] = &[
     "open",
+    // (our own entry for Explorer's menu, `rf_win::default_fm::MENU_VERB`)
+    "rustyfiles.open",
     "opennewwindow",
     "opennewtab",
     "opennewprocess",
@@ -98,6 +100,27 @@ fn bridge_row(me: &Me, exe: &'static PathBuf, path: PathBuf) -> Item {
         })
         .detach();
     }))
+}
+
+/// "Pin to Start" for one shortcut, while the dock's own Start is in use (issue 4730). The dock does the pinning.
+#[cfg(windows)]
+fn pin_to_start_row(me: &Me, items: &[PathBuf], single_dir: bool, in_archive: bool, cx: &App) -> Option<Item> {
+    let s = cx.global::<crate::settings::Settings>();
+    let [link] = items else { return None };
+    if !(crate::dock::parts::dock_runs(s) && s.dock_own_start && rf_win::dock::startpins::takes(link, single_dir)) || in_archive || rf_win::ftp::is_remote(link) {
+        return None;
+    }
+    let link = link.clone();
+    Some(Item::action(t!("Başlat'a sabitle"), icon(L::Pin), act(me, move |_, w, cx| {
+        let link = link.clone();
+        cx.spawn_in(w, async move |this, cx| {
+            // (a notice: `show_error` puts its text in place of the folder's list)
+            if !cx.background_spawn(async move { crate::dock::control::send_pin_path(&link) }).await {
+                let _ = this.update_in(cx, |_, w, cx| crate::prompt::notice(t!("Başlat'a sabitle"), t!("Başlat'a sabitlenemedi.").into(), w, cx));
+            }
+        })
+        .detach();
+    })))
 }
 
 /// A menu action that runs on the folder view.
@@ -253,7 +276,7 @@ impl FolderView {
             if background || self.selected_is_single_dir() {
                 menu.items.push(Item::action(t!("Yapıştır"), icon(L::ClipboardPaste), act(&me, move |v, w, cx| {
                     if background { v.paste(w, cx); } else { v.paste_into_selected(w, cx); }
-                })).enabled(crate::ops::cloud_clipboard() || rf_win::clipboard::has_files()));
+                })).enabled(crate::ops::cloud_clipboard() || crate::archive_view::can_paste_files()));
             }
             if background {
                 menu.items.push(Item::action(t!("Yenile"), icon(L::RotateCw), act(&me, |v, _, cx| v.refresh(cx))));
@@ -303,7 +326,7 @@ impl FolderView {
         let Some(dir) = self.menu_dir(&items) else { return };
         let background = background || items.is_empty();
         let me = cx.entity().downgrade();
-        let menu = if background { self.background_menu(&me, &dir, cx) } else { self.items_menu(&me, &dir, &items, cx) };
+        let menu = if background { self.background_menu(&me, &dir, cx) } else { self.items_menu(&me, &dir, &items, crate::theme::Palette::for_window(window).text, cx) };
         // Shell items in the background: QueryContextMenu can take a second with slow extensions.
         let target = if background { ShellTarget::Background(dir.clone()) } else { ShellTarget::Items(items.clone()) };
         // Start the shell and Send to together. The popup waits for the merged rows (issue 1998).
@@ -581,7 +604,7 @@ impl FolderView {
         if self.location().path().is_some_and(|p| rf_win::network::server_root(p).is_some()) {
             return Vec::new();
         }
-        let paste_ok = crate::ops::cloud_clipboard() || rf_win::clipboard::can_paste();
+        let paste_ok = crate::ops::cloud_clipboard() || crate::archive_view::can_paste();
         if !with_items {
             let paste_ok = paste_ok && !self.lists_shares();
             return vec![
@@ -614,7 +637,8 @@ impl FolderView {
         quick
     }
 
-    fn items_menu(&self, me: &Me, dir: &std::path::Path, items: &[PathBuf], cx: &mut Context<Self>) -> Menu {
+    /// `text` is the menu's text colour, for the line icon of "Open" in the Explorer look.
+    fn items_menu(&self, me: &Me, dir: &std::path::Path, items: &[PathBuf], text: gpui::Hsla, cx: &mut Context<Self>) -> Menu {
         let single_dir = items.len() == 1 && self.selected_is_single_dir();
         // Members of an archive (ZIP, 7z, RAR... opened like a folder) have no file of their own: the rows that need one are left out
         // (a shortcut, running as administrator, compressing, tags, the Shelf, the terminal...), and the few that make sense take an
@@ -633,7 +657,11 @@ impl FolderView {
         let (mp, show_flatten, explorer_theme) = (prefs.menu.clone(), prefs.show_flatten, prefs.windows_file_explorer_theme);
         let mut v: Vec<Item> = Vec::new();
 
-        let open_icon = if explorer_theme {
+        // (Settings › "Plain icon beside Open" keeps the line icon in the Explorer look too, issue 6427; in the text's colour as the
+        // glyphs of the other rows, since this icon has no Windows glyph and would be drawn blue)
+        let open_icon = if explorer_theme && mp.open_plain_icon {
+            MenuIcon::Tinted(L::SquareArrowOutUpRight, text)
+        } else if explorer_theme {
             items
                 .first()
                 .and_then(|path| {
@@ -737,7 +765,7 @@ impl FolderView {
         {
             v.push(bridge_row(me, exe, file.clone()));
         }
-        if explorer_theme && (crate::ops::cloud_clipboard() || rf_win::clipboard::can_paste()) {
+        if explorer_theme && (crate::ops::cloud_clipboard() || crate::archive_view::can_paste()) {
             v.push(
                 Item::action(
                     t!("Yapıştır"),
@@ -803,6 +831,8 @@ impl FolderView {
                 cx.emit(FolderEvent::OpenInNewTab(Location::DiskUsage(d.clone())))
             })));
         }
+        #[cfg(windows)]
+        v.extend(pin_to_start_row(me, items, single_dir, in_archive, cx));
         match pin_kind(items, single_dir).filter(|_| mp.pin) {
             Some(false) => {
                 let d = target_dir.clone();
@@ -1151,7 +1181,9 @@ impl FolderView {
         let group = self.group;
         let mp = cx.global::<crate::settings::Settings>().menu.clone();
         let mut v: Vec<Item> = Vec::new();
-        v.push(Item::sub(t!("Sayfa düzeni"), icon(L::LayoutGrid), layout_items(me, mode, self.grid_style, cx)));
+        if mp.layout {
+            v.push(Item::sub(t!("Sayfa düzeni"), icon(L::LayoutGrid), layout_items(me, mode, self.grid_style, cx)));
+        }
         if mp.sort {
             let mut sort_menu = sort_items(me, sort, self.sort_offers(cx), self.property_sort_items(me, cx));
             if self.can_pin_folder_layout(cx) {
@@ -1504,8 +1536,8 @@ pub enum BarMenu {
     New,
     Sort,
     /// The "…" button: undo and redo, the selection commands, the folder's properties, Settings (issue 55: as Explorer's "See more"
-    /// menu has them).
-    More,
+    /// menu has them). First the commands the bar had no room for.
+    More(Vec<Item>),
     /// Layout + view toggles; the flags are workspace state shown as check marks.
     View { dual: bool, shelf: bool },
     /// The optional Compress button: the "Sıkıştır" submenu for the selection (discussion 677).
@@ -1524,7 +1556,7 @@ impl FolderView {
         let sort_menu = matches!(&which, BarMenu::Sort);
         let layout_menu = matches!(&which, BarMenu::View { .. });
         let original_icons = explorer_theme && (new_menu || sort_menu || layout_menu);
-        let context_style = matches!(&which, BarMenu::More) || original_icons;
+        let context_style = matches!(&which, BarMenu::More(_)) || original_icons;
         let items = match which {
             BarMenu::New if self.location().cloud_address().is_some() => vec![own_new_folder(&me), own_new_text(&me)],
             BarMenu::New => {
@@ -1581,7 +1613,7 @@ impl FolderView {
                 }
                 crate::ferry::menu_items(&sel, cx)
             }
-            BarMenu::More => {
+            BarMenu::More(no_room) => {
                 // (what it holds: `MORE_KEYS`, less what `more_left_out` takes away)
                 let (undo, redo) = crate::undo::next_labels();
                 let none = self.selected.is_empty();
@@ -1644,7 +1676,12 @@ impl FolderView {
                     // (closing the window leaves rustyfiles running with background mode or the Dock: issue 410)
                     (MORE_EXIT, Item::action(t!("Çıkış"), icon(L::LogOut), |_, cx| cx.defer(crate::background::quit_all))),
                 ];
-                crate::fluent_menu::without_stray_separators(keyed.into_iter().filter(|(k, _)| k.is_empty() || !left_out(k)).map(|(_, it)| it).collect())
+                // (the button switched off, or a page that is no folder: it stands there only for what the bar has no room for)
+                let own = self.location().path().is_some() && !st.toolbar_hidden.iter().any(|h| h == "more");
+                let mut v = no_room;
+                v.push(Item::Separator);
+                v.extend(keyed.into_iter().filter(|(k, _)| own && (k.is_empty() || !left_out(k))).map(|(_, it)| it));
+                crate::fluent_menu::without_stray_separators(v)
             }
             BarMenu::Sort => {
                 // Files' layout: Sort ▸ / Group ▸, then the folder/file order; these apply to
@@ -2755,7 +2792,9 @@ pub(crate) fn hides(saved: &str, key: &str) -> bool {
 fn is_hidden_command(it: &Item, prefs: &crate::settings::MenuPrefs, names: &[String]) -> bool {
     item_title(it).is_some_and(|t| {
         let key = command_key(&t, names).0;
-        prefs.hidden_commands.iter().any(|h| hides(h, &key))
+        // (or by its whole name: a folder called "library" is not what "Include in library" names, and it showed the command again)
+        let whole = plain_title(&t);
+        prefs.hidden_commands.iter().any(|h| hides(h, &key) || hides(h, &whole))
     })
 }
 
@@ -2865,22 +2904,41 @@ pub(crate) fn command_key(title: &str, names: &[String]) -> (String, String) {
     const MARK: char = '\u{1}';
     let mut t = title.replace('&', "");
     for n in names {
-        if t.contains(n.as_str()) {
-            t = t.replace(n.as_str(), &MARK.to_string());
+        if let Some(cut) = without_name(&t, n, MARK) {
+            t = cut;
             continue;
         }
         // a start of the name, of 6 characters or more, cut short with an ellipsis
         let cuts: Vec<usize> = n.char_indices().map(|(i, _)| i).filter(|&i| n[..i].chars().count() >= 6).collect();
         for &end in cuts.iter().rev() {
             let start = &n[..end];
-            if let Some(found) = ["...", "…"].iter().map(|e| format!("{start}{e}")).find(|cut| t.contains(cut.as_str())) {
-                t = t.replace(&found, &MARK.to_string());
+            if let Some(cut) = ["...", "…"].iter().find_map(|e| without_name(&t, &format!("{start}{e}"), MARK)) {
+                t = cut;
                 break;
             }
         }
     }
     let shown = t.replace(MARK, "…");
     (plain_title(&shown), shown)
+}
+
+/// `title` with `mark` in place of `name`, `None` where it does not have it. A name inside a longer word is not the item's: on a
+/// folder "version", "Restore previous versions" became "Restore previous …s", another command than the one hidden, and was back.
+fn without_name(title: &str, name: &str, mark: char) -> Option<String> {
+    // (only scripts that put spaces between words: a Chinese or Korean title writes its own letters right beside the name)
+    let in_word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() && c < '\u{0E00}');
+    let (first, last) = (in_word(name.chars().next()), in_word(name.chars().next_back()));
+    let (mut out, mut from) = (String::new(), 0);
+    for (at, _) in title.match_indices(name) {
+        let end = at + name.len();
+        if (first && in_word(title[..at].chars().next_back())) || (last && in_word(title[end..].chars().next())) {
+            continue;
+        }
+        out.push_str(&title[from..at]);
+        out.push(mark);
+        from = end;
+    }
+    (from > 0).then(|| out + &title[from..])
 }
 
 /// The programs' commands seen in menus since rustyfiles started (Settings › Menu lists them to be hidden): (plain name, name as
@@ -2966,7 +3024,7 @@ fn strip_bracket_key(title: &str) -> &str {
         let inner = t.strip_suffix(close)?;
         let at = inner.rfind(open)?;
         let key = &inner[at + open.len_utf8()..];
-        (key.chars().count() == 1 && key.chars().all(|c| c.is_alphanumeric())).then(|| t[..at].trim_end())
+        (key.chars().count() == 1 && key.chars().all(|c| c.is_alphanumeric() || c.is_ascii_punctuation())).then(|| t[..at].trim_end())
     };
     cut('(', ')').or_else(|| cut('（', '）')).unwrap_or(t)
 }
@@ -3126,6 +3184,31 @@ mod program_commands_tests {
         // a command without the item's name is left as it is
         assert_eq!(command_key("&Hashes", &song), ("hashes".to_string(), "Hashes".to_string()));
     }
+
+    #[test]
+    fn a_hidden_command_stays_hidden_whatever_the_folder_is_called() {
+        use super::{command_key, variable_names};
+        use std::path::{Path, PathBuf};
+        let folder = |name: &str| variable_names(&[Path::new("C:/Demo").join(name)], Path::new("C:/Demo"));
+        let left = |title: &str, saved: &str, name: &str| {
+            let prefs = MenuPrefs { hidden_commands: vec![saved.to_string()], ..Default::default() };
+            let row = vec![Item::action(title.to_string(), MenuIcon::None, |_, _| {})];
+            titles(&Pending::Ready(Rc::new(without_hidden_commands(row, &prefs, &folder(name))))).len()
+        };
+        // the name is a piece of a word of the command
+        assert_eq!(left("Restore previous &versions", "restore previous versions", "version"), 0);
+        assert_eq!(command_key("Restore previous versions", &folder("version")).1, "Restore previous versions");
+        // the name is a whole word of it
+        assert_eq!(left("Include in library", "include in library", "library"), 0);
+        // a command that does name its item, hidden on one item, stays hidden on the others
+        let saved = command_key("Compress to \"version.zip\"", &folder("version")).0;
+        assert_eq!(left("Compress to \"version.zip\"", &saved, "version"), 0);
+        assert_eq!(left("Compress to \"reports.zip\"", &saved, "reports"), 0);
+        assert_eq!(left("Compress to \"reports.7z\"", &saved, "reports"), 1);
+        // a language that writes no space beside the name
+        let song = variable_names(&[PathBuf::from("C:/Demo/song.txt")], Path::new("C:/Demo"));
+        assert_eq!(command_key("压缩到song.zip", &song).1, "压缩到….zip");
+    }
 }
 
 #[cfg(test)]
@@ -3151,6 +3234,7 @@ mod twin_tests {
         // issue 902: an East Asian menu writes the access key after the title
         assert_eq!(twins(&t(&["Bandizip"]), &t(&["Bandizip(&B)"]), false), (vec![true], vec![false]));
         assert_eq!(twins(&t(&["Bandizip"]), &t(&["Bandizip (&B)"]), false), (vec![true], vec![false]));
+        assert_eq!(twins(&t(&["Tool"]), &t(&["Tool(&`)"]), false), (vec![true], vec![false]));
         // (a real word in brackets is no access key)
         assert_eq!(twins(&t(&["Open"]), &t(&["Open (new)"]), false), (vec![true], vec![true]));
     }
