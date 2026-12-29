@@ -148,6 +148,8 @@ pub mod shell;
 #[cfg(windows)]
 mod snip;
 mod ftp_ask;
+#[cfg(target_os = "linux")]
+mod network_ask;
 mod sftp_ask;
 #[cfg(windows)]
 mod shell_view;
@@ -181,6 +183,8 @@ mod shelf_view;
 mod status_center;
 mod stopped_drives;
 mod usb_hotkey;
+#[cfg(windows)]
+mod dialog_jump;
 mod transfer_view;
 mod tags;
 mod undo;
@@ -1650,6 +1654,13 @@ pub fn main() {
         let rest: Vec<String> = std::env::args().skip(2).collect();
         std::process::exit(rf_win::desktop::shared_delete::helper_main(&rest));
     }
+    // `--dialog-jump <window> <folder>`: takes another program's Open / Save window to a folder and ends (rf_win::dialog_jump::go).
+    // Before the wait for an older copy: the window is on the screen and the user looks at it
+    #[cfg(windows)]
+    if std::env::args().nth(1).as_deref() == Some(rf_win::dialog_jump::ARG) {
+        let rest: Vec<std::ffi::OsString> = std::env::args_os().skip(2).collect();
+        std::process::exit(rf_win::dialog_jump::helper_main(&rest));
+    }
     // `--release-taskbar-autohide`: started by the beside-guard after the Dock dies (issue 4697), puts the user's own
     // taskbar auto-hide value back and exits before the single-instance wait or any window is opened.
     #[cfg(windows)]
@@ -2528,6 +2539,8 @@ pub fn main() {
         last_window::start_gpu_log();
         quick_search::init(cx);
         usb_hotkey::init(cx);
+        #[cfg(windows)]
+        dialog_jump::init(cx);
         // GPUI would quit by itself when the last window closes (QuitMode::Default on Windows):
         // that cut running copies in half and makes background mode impossible. We decide.
         cx.set_quit_mode(QuitMode::Explicit);

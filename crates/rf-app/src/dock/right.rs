@@ -626,7 +626,7 @@ impl RightIsland {
             let run = TextRun { len: s.len(), font: style_font.clone(), color: black(), background_color: None, underline: None, strikethrough: None };
             f32::from(ts.layout_line(s, px(size), &[run], None).width)
         };
-        let w = measure(&self.lines.time, plan::CLOCK_TIME_SIZE).max(measure(&self.lines.date, plan::CLOCK_DATE_SIZE)).ceil() + plan::CLOCK_PAD + 2.0;
+        let w = measure(&self.lines.time, plan::CLOCK_TIME_SIZE).max(measure(&self.lines.date, plan::CLOCK_DATE_SIZE)).ceil() + 2.0 * plan::CLOCK_PAD;
         self.clock_measure = Some((self.lines.time.clone(), self.lines.date.clone(), font, w));
     }
 
@@ -1052,7 +1052,7 @@ fn battery_button(cx: &App, pal: Palette, k: f32) -> gpui::AnyElement {
         .child(Icon::new(icon).size(px(14. * k)).text_color(color));
     if let Some(p) = snap.percent {
         b = b.child(
-            div().text_size(px(9. * k)).line_height(px(10. * k)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(color).child(SharedString::from(format!("{p}%"))),
+            div().text_size(px(9. * k)).line_height(px(10. * k)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(color).child(SharedString::from(crate::i18n::pct(f32::from(p)))),
         );
     }
     b.into_any_element()
@@ -1624,14 +1624,17 @@ impl Render for RightIsland {
         } else {
             (plan::CLOCK_H, vec![])
         };
-        let clock_w = self.clock_width();
+        // (its plate, the look of the button under the pointer, has the same room on both sides of the text. The block may be wider, for
+        // the room kept so that 9:59 -> 10:00 does not move the island: that rest is left empty before the plate, not inside it)
+        let clock_w = self.clock_measure.as_ref().map_or_else(|| self.clock_width(), |(_, _, _, w)| *w);
+        let clock_rest = self.clock_width() - clock_w;
         let clock = v_flex()
             .id("dock-clock")
             // (the gap after the separator that follows the buttons; without buttons there is no separator)
-            .when(!vertical, |d| d.ml(px(if buttons.is_empty() { 0.0 } else { plan::RIGHT_SEP_GAP } * k)).w(px(clock_w * k)))
+            .when(!vertical, |d| d.ml(px((clock_rest + if buttons.is_empty() { 0.0 } else { plan::RIGHT_SEP_GAP }) * k)).w(px(clock_w * k)))
             .when(vertical, |d| d.mt(px(if buttons.is_empty() { 0.0 } else { plan::RIGHT_SEP_GAP } * k)).w_full())
             .h(px(clock_h * k))
-            .px(px(plan::CLOCK_PAD / 2.0 * k))
+            .px(px(if vertical { plan::CLOCK_PAD / 2.0 } else { plan::CLOCK_PAD } * k))
             .when(!vertical, |d| d.items_end()).when(vertical, |d| d.items_center())
             .justify_center()
             .rounded(px(8. * k))
