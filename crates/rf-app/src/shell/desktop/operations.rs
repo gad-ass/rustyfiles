@@ -427,10 +427,10 @@ impl DesktopView {
         };
         let msg = format!("{what}: {how}");
         let this = cx.entity().downgrade();
-        crate::prompt::show(
+        crate::prompt::show_with_symbol(
+            rf_ui::IconName::Trash,
             t!("Herkes için silinsin mi?"),
             Some(msg),
-            None,
             vec![
                 crate::prompt::Button::new(t!("Herkes için sil"), crate::prompt::Kind::Danger, move |_, _, cx| {
                     if !own.is_empty() {
@@ -502,10 +502,10 @@ impl DesktopView {
         } else {
             (t!("Geri dönüşüm kutusuna taşınsın mı?"), format!("{what} {}", t!("geri dönüşüm kutusuna taşınacak.")))
         };
-        crate::prompt::show(
+        crate::prompt::show_with_symbol(
+            rf_ui::IconName::Trash,
             title,
             Some(msg),
-            None,
             vec![
                 crate::prompt::Button::new(t!("Sil"), if permanent { crate::prompt::Kind::Danger } else { crate::prompt::Kind::Primary }, move |_, _, cx| {
                     crate::status_center::delete(cx, paths.clone(), permanent);
