@@ -14,13 +14,13 @@ use crate::thumbs::Bgra;
 // (the paths are written out because the Linux build takes this file from here too)
 #[path = "frame_rows.rs"]
 mod rows;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[path = "frame_exr.rs"]
 mod exr_rows;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use exr_rows::Place;
-/// (only OpenEXR files are read in pieces, and only on Windows by this file)
-#[cfg(not(windows))]
+/// (only OpenEXR files are read in pieces, and not in the Linux app)
+#[cfg(not(any(windows, target_os = "macos")))]
 type Place = std::convert::Infallible;
 
 /// Why a frame has no picture.
@@ -68,7 +68,7 @@ pub struct Picture {
 /// A frame's file read from the disk and its header understood: how much memory the rest will take is known before it is taken.
 pub struct Opened {
     bytes: Vec<u8>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     place: exr_rows::Place,
     pass: Option<Pass>,
     format: ImageFormat,
@@ -122,7 +122,7 @@ fn format_of(ext: &str) -> Option<ImageFormat> {
 /// else. Pictures read whole wait for each other in memory: more of them than this at once are not ready sooner.
 pub fn at_once(ext: &str, cores: usize) -> usize {
     match format_of(ext) {
-        Some(ImageFormat::OpenExr) if cfg!(windows) => cores.saturating_sub(2).clamp(1, 24),
+        Some(ImageFormat::OpenExr) if cfg!(any(windows, target_os = "macos")) => cores.saturating_sub(2).clamp(1, 24),
         Some(ImageFormat::OpenExr) => (cores / 6).clamp(1, 3),
         Some(ImageFormat::Png) => cores.saturating_sub(2).clamp(1, 24),
         _ => (cores * 3 / 4).clamp(1, 12),
@@ -154,7 +154,7 @@ pub fn open(path: &Path, pass: Option<&Pass>) -> Result<Opened, Fault> {
     let fresh = meta.modified().is_ok_and(|m| SystemTime::now().duration_since(m).is_ok_and(|age| age < FRESH));
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
     let mut bytes = Vec::new();
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if format_of(ext) == Some(ImageFormat::OpenExr) {
         file.by_ref().take(8).read_to_end(&mut bytes).map_err(|e| io_fault(&e))?;
         if exr_rows::in_parts(&bytes) {
@@ -175,7 +175,7 @@ pub fn open(path: &Path, pass: Option<&Pass>) -> Result<Opened, Fault> {
 
 /// What is shown as black and as white in this frame of a layer that is no light, at the size the film is shown in (where a picture is
 /// made smaller, its darkest and its brightest points go).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub fn range(path: &Path, layer: &str, max_side: u32) -> Result<(f32, f32), Fault> {
     let frame = open(path, Some(&Pass { layer: layer.to_owned(), range: None }))?;
     let threads = crate::look::exr::threads().div_ceil(2);
@@ -184,8 +184,8 @@ pub fn range(path: &Path, layer: &str, max_side: u32) -> Result<(f32, f32), Faul
     read.ok().and_then(|(_, range)| range).ok_or_else(|| frame.bad())
 }
 
-/// (the layers of OpenEXR files are read on Windows only so far)
-#[cfg(not(windows))]
+/// (the layers of OpenEXR files are not read in the Linux app so far)
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn range(_path: &Path, _layer: &str, _max_side: u32) -> Result<(f32, f32), Fault> {
     Err(Fault::NoLayer)
 }
@@ -195,7 +195,7 @@ fn from_bytes(bytes: Vec<u8>, place: Option<Place>, ext: &str, fresh: bool, pass
     // what is in the file decides, and only a format without a mark of its own (TGA) is taken from the name
     let bad = if fresh { Fault::Unfinished } else { Fault::Damaged };
     let format = image::guess_format(&bytes).ok().or_else(|| format_of(ext).filter(|f| *f == ImageFormat::Tga)).ok_or(bad)?;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if format == ImageFormat::OpenExr {
         let place = place.unwrap_or_else(|| Place::whole(bytes.len()));
         let (size, in_rows) = exr_rows::facts(place.file(&bytes), pass).map_err(|_| bad)?.ok_or(Fault::NoLayer)?;
@@ -230,7 +230,7 @@ fn from_bytes(bytes: Vec<u8>, place: Option<Place>, ext: &str, fresh: bool, pass
     // (byte 28 of a PNG says that its rows come in another order)
     let in_rows = format == ImageFormat::Png && bytes.get(28) == Some(&0);
     Ok(Opened {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         place: Place::whole(bytes.len()),
         bytes,
         pass: None,
@@ -259,7 +259,7 @@ impl Opened {
         let max_side = max_side.max(16);
         let small = match self.format {
             ImageFormat::Png if self.in_rows => rows::png(&self.bytes, max_side, unwanted),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             ImageFormat::OpenExr => exr_rows::read(self.place.file(&self.bytes), self.pass.as_ref(), max_side, unwanted),
             _ => Err(No::NotThisWay),
         };
@@ -287,7 +287,7 @@ impl Opened {
 
     fn read_whole(&self, max_side: u32, threads: usize) -> Result<Picture, Fault> {
         let decoded = match self.format {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             ImageFormat::OpenExr => {
                 let (layer, range) = self.pass.as_ref().map_or((None, None), |p| (Some(p.layer.as_str()), p.range));
                 let ask = crate::look::exr::Request { layer, max_side, threads, range, cancel: None };

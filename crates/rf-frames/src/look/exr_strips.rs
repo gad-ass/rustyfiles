@@ -113,7 +113,6 @@ mod tests {
     use exr::prelude::*;
 
     use super::{BlockDescription, Header, MetaData, check, strip, table, unpacked};
-    use crate::look::decode::own_picture_thumbnail;
 
     /// `parts` pictures in one file, with the three ways a channel is kept in DWA: cosines (the colours), tokens (the alpha) and as it
     /// is (the depth).
@@ -141,6 +140,13 @@ mod tests {
             (packed.as_ptr() as usize - file.as_ptr() as usize, packed.len() != size.0 * size.1 * part.channels.bytes_per_pixel)
         };
         table.iter().map(find).collect()
+    }
+
+    /// The reader of a file's thumbnail (rf-win's `own_picture_thumbnail`, without Windows' codecs after it).
+    fn own_picture_thumbnail(path: &std::path::Path, size: u32) -> Option<crate::thumbs::Bgra> {
+        use crate::look::decode::{shrink, with_image_crate_frames};
+        let decoded = with_image_crate_frames(&std::fs::read(path).ok()?, size, 1, shrink, false, false).ok()?;
+        decoded.frames.into_iter().next().map(|(b, _)| b)
     }
 
     /// Whether the reader of the layers gives the first layer of a file.
