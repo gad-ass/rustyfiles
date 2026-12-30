@@ -304,6 +304,8 @@ pub struct Keys {
     pub maximized_backdrop: crate::settings::DockMaximizedBackdrop,
     /// Keep the backdrop bar active even without a maximised window (issue 984).
     pub backdrop_always: bool,
+    /// How another look of the one bar comes in: read from the settings when the look changes.
+    pub bar_change: crate::settings::DockBarChange,
     pub unified: bool,
     /// The emoji panel follows the app theme even when the One bar uses its own colours.
     pub app_theme: Option<(crate::settings::ThemePref, String, String, crate::settings::BackdropPref)>,
@@ -499,6 +501,7 @@ impl Keys {
             window_titles: s.dock_window_titles,
             maximized_backdrop: s.dock_maximized_backdrop,
             backdrop_always: s.dock_backdrop_always,
+            bar_change: s.dock_bar_change,
             unified: s.dock_unified,
             app_theme: (s.emoji_panel || s.shell_clip_panel || crate::dock::host::follows_app_theme(s)).then(|| (s.theme, s.theme_folder.clone(), s.accent_color.clone(), s.backdrop)),
             start_recommended: s.dock_start_recommended,
@@ -974,6 +977,7 @@ mod tests {
             |s| s.font = Some("Inter".into()),
             |s| s.dock_maximized_backdrop = crate::settings::DockMaximizedBackdrop::Blur,
             |s| s.dock_backdrop_always = true,
+            |s| s.dock_bar_change = crate::settings::DockBarChange::FromMiddle,
             |s| s.dock_unified = true,
             |s| s.dock_start_recommended = false,
             |s| s.dock_search_history = true,

@@ -1168,7 +1168,8 @@ mod tests {
         let mut e = bar(Style::MergeBar);
         assert!(change_the_look(&mut e, blur, DockBarChange::FromLeft, true, || true, now) && e.change.is_some());
         assert!(change_the_look(&mut e, blur, DockBarChange::FromLeft, false, || true, at(300)) && e.change.is_some());
-        assert!(!change_the_look(&mut e, solid, DockBarChange::FromLeft, false, || true, at(900)) && e.change.is_none());
+        // (the front set out at 300)
+        assert!(!change_the_look(&mut e, solid, DockBarChange::FromLeft, false, || true, at(300 + 800)) && e.change.is_none());
         assert_eq!((e.style, e.turn), (Style::Blur, 1));
         // glass that never shows a picture does not hold the change up for ever
         let mut e = bar(Style::MergeBar);
