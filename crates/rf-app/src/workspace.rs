@@ -976,7 +976,19 @@ impl Tab {
 
     /// Whether one of its panes shows Settings.
     fn shows_settings(&self, cx: &App) -> bool {
-        std::iter::once(&self.left).chain(self.right.as_ref()).any(|v| matches!(v.read(cx).location(), Location::Settings))
+        self.views().any(|v| matches!(v.read(cx).location(), Location::Settings))
+    }
+
+    /// Every folder view the tab holds. For what a view has to hear whether it is on the screen or not: its folder was renamed, its drive
+    /// goes, the session is saved.
+    fn views(&self) -> impl Iterator<Item = &Entity<FolderView>> {
+        self.panes()
+    }
+
+    /// The one or two folder views that are drawn while the tab is in front, the first pane's first. For what is about the picture on the
+    /// screen: which bars are shown, what comes back to the front.
+    fn panes(&self) -> impl Iterator<Item = &Entity<FolderView>> {
+        std::iter::once(&self.left).chain(self.right.as_ref())
     }
 }
 
@@ -1627,7 +1639,7 @@ pub(crate) fn reload_bins(cx: &mut App) {
         let Some(ws) = ws.upgrade() else { continue };
         let (views, places) = {
             let w = ws.read(cx);
-            let views: Vec<Entity<FolderView>> = w.tabs.iter().flat_map(|t| std::iter::once(t.left.clone()).chain(t.right.clone())).collect();
+            let views: Vec<Entity<FolderView>> = w.tabs.iter().flat_map(Tab::views).cloned().collect();
             (views, w.places.clone())
         };
         for v in views {
@@ -1678,7 +1690,7 @@ pub(crate) fn open_analyses(cx: &App) -> Vec<Entity<crate::disk_usage::DiskUsage
     let mut found = Vec::new();
     for ws in list.iter().filter_map(|(_, ws)| ws.upgrade()) {
         for t in &ws.read(cx).tabs {
-            found.extend(std::iter::once(&t.left).chain(&t.right).filter_map(|v| v.read(cx).analysis()));
+            found.extend(t.views().filter_map(|v| v.read(cx).analysis()));
         }
     }
     found
@@ -1689,7 +1701,7 @@ pub(crate) fn reread_cloud(folders: &std::collections::HashSet<PathBuf>, cx: &mu
     let list = cx.try_global::<OpenWorkspaces>().map(|g| g.0.clone()).unwrap_or_default();
     for (_, ws) in list {
         let Some(ws) = ws.upgrade() else { continue };
-        let views: Vec<_> = ws.read(cx).tabs.iter().flat_map(|t| std::iter::once(t.left.clone()).chain(t.right.clone())).collect();
+        let views: Vec<_> = ws.read(cx).tabs.iter().flat_map(Tab::views).cloned().collect();
         for view in views {
             if view.read(cx).location().cloud_address().is_some_and(|p| folders.contains(p)) {
                 view.update(cx, |v, cx| v.refresh(cx));
@@ -1713,7 +1725,7 @@ pub(crate) fn reread_touched(touched: &rf_core::touched::Touched, cx: &mut App) 
         let Some(ws) = ws.upgrade() else { continue };
         let (views, trees) = {
             let w = ws.read(cx);
-            let views: Vec<Entity<FolderView>> = w.tabs.iter().flat_map(|t| std::iter::once(t.left.clone()).chain(t.right.clone())).collect();
+            let views: Vec<Entity<FolderView>> = w.tabs.iter().flat_map(Tab::views).cloned().collect();
             (views, w.side_tree.views())
         };
         for v in views {
@@ -1735,7 +1747,7 @@ pub(crate) fn reread_archive(archive: &Path, cx: &mut App) {
     let list = cx.try_global::<OpenWorkspaces>().map(|g| g.0.clone()).unwrap_or_default();
     for (_, ws) in list {
         let Some(ws) = ws.upgrade() else { continue };
-        let views: Vec<Entity<FolderView>> = ws.read(cx).tabs.iter().flat_map(|t| std::iter::once(t.left.clone()).chain(t.right.clone())).collect();
+        let views: Vec<Entity<FolderView>> = ws.read(cx).tabs.iter().flat_map(Tab::views).cloned().collect();
         for v in views {
             v.update(cx, |v, cx| v.reread_archive(archive, cx));
         }
@@ -1820,7 +1832,7 @@ pub(crate) fn open_folders(cx: &App) -> Vec<PathBuf> {
             continue;
         }
         for t in &ws.tabs {
-            for v in std::iter::once(&t.left).chain(t.right.as_ref()) {
+            for v in t.views() {
                 if let Some(p) = v.read(cx).location().path() {
                     let p = p.to_path_buf();
                     if !out.iter().any(|o| o.as_os_str().eq_ignore_ascii_case(p.as_os_str())) {
@@ -1864,7 +1876,7 @@ pub(crate) fn open_folders_active_first(exclude: Option<EntityId>, cx: &App) -> 
     }
     for ws in &live {
         for t in &ws.read(cx).tabs {
-            for v in std::iter::once(&t.left).chain(t.right.as_ref()) {
+            for v in t.views() {
                 if let Some(p) = v.read(cx).location().path() {
                     push_unique(p.to_path_buf());
                 }
@@ -4329,7 +4341,7 @@ impl Workspace {
             }
         }
         for t in &self.tabs {
-            for v in std::iter::once(&t.left).chain(t.right.as_ref()) {
+            for v in t.views() {
                 v.update(cx, |v, cx| v.set_picking(patterns.clone(), pk.folders_only(), cx));
             }
         }
@@ -4347,7 +4359,7 @@ impl Workspace {
         let (tabs, panes, marks) = self.session_now(cx);
         let used = self.tabs_used(cx);
         let active = self.active;
-        let views: Vec<_> = self.tabs.iter().flat_map(|t| std::iter::once(&t.left).chain(t.right.as_ref())).cloned().collect();
+        let views: Vec<_> = self.tabs.iter().flat_map(Tab::views).cloned().collect();
         let places = views.iter().filter_map(|v| v.update(cx, |v, _| v.kept_place())).collect();
         cx.set_global(SessionScrolls(places));
         let may_save = self.may_save_session;
@@ -4402,7 +4414,7 @@ impl Workspace {
             self.open_second_pane(start + ix, loc, active, window, cx);
         }
         let places = cx.try_global::<SessionScrolls>().map(|s| s.0.clone()).unwrap_or_default();
-        for v in self.tabs[start..].iter().flat_map(|t| std::iter::once(&t.left).chain(t.right.as_ref())) {
+        for v in self.tabs[start..].iter().flat_map(Tab::views) {
             for place in &places {
                 v.update(cx, |v, _| v.put_at_place(place));
             }
@@ -4440,7 +4452,7 @@ impl Workspace {
         // made in a pane's own one, before the setting went off: files would be missing with nothing to say why)
         let own_strips = self.panes_have_toolbar(cx);
         let tab = &self.tabs[self.active];
-        if !own_strips && std::iter::once(&tab.left).chain(&tab.right).any(|v| v.read(cx).has_choices()) {
+        if !own_strips && tab.panes().any(|v| v.read(cx).has_choices()) {
             self.filter_bar = true;
         }
         if by_filter && !q.is_empty() {
@@ -4927,12 +4939,12 @@ impl Workspace {
     /// The tab (the one in front first) that shows `loc`, with This PC and Home taken for one place when `this_pc_opens_home` sends
     /// This PC to Home.
     fn tab_showing_place(&self, loc: &Location, this_pc_opens_home: bool, cx: &App) -> Option<usize> {
-        let shows = |t: &Tab| std::iter::once(&t.left).chain(t.right.as_ref()).any(|v| same_place(v.read(cx).location(), loc, this_pc_opens_home));
+        let shows = |t: &Tab| t.views().any(|v| same_place(v.read(cx).location(), loc, this_pc_opens_home));
         if self.tabs.get(self.active).is_some_and(shows) { Some(self.active) } else { self.tabs.iter().position(shows) }
     }
 
     fn tab_showing(&self, loc: &Location, cx: &App) -> Option<usize> {
-        let shows = |t: &Tab| std::iter::once(&t.left).chain(t.right.as_ref()).any(|v| v.read(cx).location() == loc);
+        let shows = |t: &Tab| t.views().any(|v| v.read(cx).location() == loc);
         if self.tabs.get(self.active).is_some_and(shows) { Some(self.active) } else { self.tabs.iter().position(shows) }
     }
 
@@ -5226,7 +5238,7 @@ impl Workspace {
     fn assign_settings_lens(&self, owner: bool, cx: &mut Context<Self>) {
         let tab = &self.tabs[self.active];
         let focused = tab.view().clone();
-        for v in std::iter::once(&tab.left).chain(tab.right.as_ref()) {
+        for v in tab.views() {
             let on = owner && *v == focused;
             if v.read(cx).lens_owner != on {
                 v.update(cx, |v, _| v.lens_owner = on);
@@ -5448,7 +5460,7 @@ impl Workspace {
     /// The panes of the active tab came to the front, with the tab or with the window (see `FolderView::shown_again`).
     fn panes_shown_again(&self, cx: &mut Context<Self>) {
         let Some(t) = self.tabs.get(self.active) else { return };
-        for pane in std::iter::once(&t.left).chain(t.right.as_ref()) {
+        for pane in t.panes() {
             pane.update(cx, |v, cx| v.shown_again(cx));
         }
     }
@@ -5758,7 +5770,7 @@ impl Workspace {
         }
         .and_then(|pc_home| {
             let panes: Vec<Vec<Location>> =
-                self.tabs.iter().map(|t| std::iter::once(&t.left).chain(t.right.as_ref()).map(|v| v.read(cx).location().clone()).collect()).collect();
+                self.tabs.iter().map(|t| t.panes().map(|v| v.read(cx).location().clone()).collect()).collect();
             untouched_new_tab(&panes, self.active, &start, pc_home)
         });
         if let Some(ix) = there {
@@ -6275,7 +6287,7 @@ impl Workspace {
     fn release_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
         // a pane inside a folder that goes holds its watcher there: it goes to the folder above the one that goes
         let views: Vec<Entity<FolderView>> =
-            self.tabs.iter().flat_map(|t| std::iter::once(t.left.clone()).chain(t.right.clone())).collect();
+            self.tabs.iter().flat_map(Tab::views).cloned().collect();
         for v in views {
             let Some(here) = v.read(cx).location().path().map(Path::to_path_buf) else { continue };
             let gone = paths.iter().find(|p| goes_with(&here, p));
@@ -6290,7 +6302,7 @@ impl Workspace {
 
     fn release_drive(&mut self, letter: char, cx: &mut Context<Self>) {
         let views: Vec<Entity<FolderView>> =
-            self.tabs.iter().flat_map(|t| std::iter::once(t.left.clone()).chain(t.right.clone())).collect();
+            self.tabs.iter().flat_map(Tab::views).cloned().collect();
         for v in views {
             let at = v.read(cx).location().clone();
             if at.path().is_some_and(|p| on_drive(p, letter)) {
@@ -6314,7 +6326,7 @@ impl Workspace {
     fn drive_gone(&mut self, letter: char, cx: &mut Context<Self>) {
         self.held_off.retain(|(l, ..)| *l != letter);
         let views: Vec<Entity<FolderView>> =
-            self.tabs.iter().flat_map(|t| std::iter::once(t.left.clone()).chain(t.right.clone())).collect();
+            self.tabs.iter().flat_map(Tab::views).cloned().collect();
         let mut moved = false;
         for v in views {
             if v.read(cx).location().path().is_some_and(|p| on_drive(p, letter)) {
@@ -6597,7 +6609,7 @@ impl Workspace {
         let mut open_rusty = open_folders_active_first(Some(cx.entity_id()), cx);
         if self.picker.is_none() {
             for t in &self.tabs {
-                for v in std::iter::once(&t.left).chain(t.right.as_ref()) {
+                for v in t.views() {
                     if let Some(p) = v.read(cx).location().path() {
                         if !open_rusty.iter().any(|o| o.as_os_str().eq_ignore_ascii_case(p.as_os_str())) {
                             open_rusty.push(p.to_path_buf());
@@ -9687,7 +9699,7 @@ impl Workspace {
 
     /// The panes of this window that show `dir` or a folder inside it, with the folder each one shows.
     fn tabs_in(&self, dir: &Path, cx: &App) -> Vec<(Entity<FolderView>, PathBuf)> {
-        let views = self.tabs.iter().flat_map(|t| std::iter::once(&t.left).chain(t.right.as_ref()));
+        let views = self.tabs.iter().flat_map(Tab::views);
         views.filter_map(|v| v.read(cx).location().path().filter(|p| goes_with(p, dir)).map(|p| (v.clone(), p.to_path_buf()))).collect()
     }
 
@@ -9698,7 +9710,7 @@ impl Workspace {
         crate::places::shown_pins_follow(cx, shown, from, to);
         self.places.update(cx, |p, cx| p.refresh(cx));
         for t in &self.tabs {
-            for v in std::iter::once(&t.left).chain(t.right.as_ref()) {
+            for v in t.views() {
                 let moved = match v.read(cx).location() {
                     Location::Path(p) => p.strip_prefix(from).ok().map(|rest| to.join(rest)),
                     _ => None,
@@ -16133,7 +16145,7 @@ impl Render for Workspace {
         // (with the address rows under it the bars stay while either pane has a list, greyed out over the other one: they went and came
         // with the pane in front, so the row moved under the pointer between a press and its release, and the click was lost)
         let shown: Vec<Location> = match &self.tabs[self.active] {
-            t if own_address => [Some(&t.left), t.right.as_ref()].into_iter().flatten().map(|v| v.read(cx).location().clone()).collect(),
+            t if own_address => t.panes().map(|v| v.read(cx).location().clone()).collect(),
             _ => vec![self.bars_pane(cx).read(cx).location().clone()],
         };
         let shows_files = shown.iter().any(lists_files);
@@ -16381,7 +16393,7 @@ impl Render for Workspace {
             // (a folder that does not refresh by itself comes first: what the list shows may be old, issue 6346)
             let tab = &self.tabs[self.active];
             let active = tab.view();
-            let panes = std::iter::once(active).chain(std::iter::once(&tab.left).chain(tab.right.as_ref()).filter(|v| *v != active));
+            let panes = std::iter::once(active).chain(tab.panes().filter(|v| *v != active));
             let not_watched = crate::notices::folder_strip(&p, panes, cx);
             not_watched.or_else(|| crate::notices::strip(&p, cx)).or_else(|| {
                 let busy = self.ops.read(cx).running() > 0;

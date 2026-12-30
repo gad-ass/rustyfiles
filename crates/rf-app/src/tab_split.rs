@@ -239,7 +239,7 @@ impl Workspace {
         (tab.left, tab.right) = if first { (view, Some(stays)) } else { (stays, Some(view)) };
         tab.right_active = !first;
         // (a comparison of the two panes ends with the pair)
-        for v in [Some(&tab.left), tab.right.as_ref()].into_iter().flatten() {
+        for v in tab.panes() {
             v.update(cx, |v, _| {
                 v.leave_split();
                 v.dual = true;
