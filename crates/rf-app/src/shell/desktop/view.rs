@@ -692,7 +692,7 @@ impl DesktopView {
     pub fn monitors_changed(&mut self, infos: Vec<rf_win::desktop::monitors::MonitorInfo>, key: &str, cx: &mut Context<Self>) {
         let Some(b) = self.backend.clone() else { return };
         let Some(canvas) = infos.iter().position(|m| m.device_key == key) else { return };
-        let next = b.with_monitors(infos, canvas);
+        let next = b.with_monitors(infos, canvas, &self.store.get());
         let old_spec = b.specs.get(b.canvas);
         let new_spec = next.specs.get(next.canvas);
         let own_geometry_changed = match (old_spec, new_spec) {
