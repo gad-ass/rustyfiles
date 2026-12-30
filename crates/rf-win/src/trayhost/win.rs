@@ -1293,4 +1293,8 @@ impl super::appbar_server::AppBarServer for Win32AppBar {
             written
         }
     }
+
+    fn full_screen(&self) -> bool {
+        crate::dock::fullscreen::foreground_is_fullscreen()
+    }
 }

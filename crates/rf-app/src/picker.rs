@@ -894,6 +894,11 @@ fn open_window(pipe: File, req: Request, start: Location, cx: &mut App) -> bool 
                 dialog_log(&format!("app picker: closed at {t} ms"));
                 break;
             }
+            // The app hides the window it asked from, and the picker with it (issue 8237, Dia's about:blank download window).
+            if owner != 0 && rf_win::window::show_without_cloaked_owner(hwnd) {
+                dialog_log(&format!("app picker at {t} ms: its owner is cloaked and hid the picker too, shown without an owner"));
+                rf_win::window::bring_to_front(hwnd);
+            }
             // For the first seconds, whoever puts the app back over the picker (the app's own
             // activation, a late show) is answered: the picker goes back above it — unless another
             // window of ours (such as a newly opened main window, issue 658) now holds the front.

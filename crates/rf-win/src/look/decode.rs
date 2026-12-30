@@ -6,6 +6,7 @@ use std::path::Path;
 use anyhow::{Context, anyhow};
 use image::{DynamicImage, ImageDecoder, RgbaImage};
 
+pub(crate) use rf_frames::look::decode::tga_size;
 pub use rf_frames::look::decode::{Decoded, DecodedSource, exr_picture, is_raw};
 use rf_frames::look::decode::{
     exif_fields, fit, orient, shrink, shrink_raw_preview, shrink_to, to_bgra, with_image_crate, with_image_crate_frames, with_image_crate_oriented,
