@@ -198,8 +198,9 @@ impl Change {
 }
 
 /// Keeps a change of the look going, or begins one: `true` while there are two looks, and then nothing else happens to the bar. Only a
-/// whole bar at rest is changed so; one that is still coming or going takes the other look as before.
-fn change_the_look(entry: &mut MonAnim, inp: MonInput, how: DockBarChange, animations_on: bool, new_glass_ready: impl FnOnce() -> bool, now: Instant) -> bool {
+/// whole bar at rest is changed so; one that is still coming or going takes the other look as before, and so does every bar while
+/// `may_begin` is not set (no animations, or no second bar may be made now). A change that is on its way goes on to its end.
+fn change_the_look(entry: &mut MonAnim, inp: MonInput, how: DockBarChange, may_begin: bool, new_glass_ready: impl FnOnce() -> bool, now: Instant) -> bool {
     if let Some(c) = &mut entry.change {
         // (a third look waits: it begins when this one is there)
         let inp = MonInput { style: entry.style, use_glass: entry.last.use_glass, dark: entry.last.dark, solid_theme: entry.last.solid_theme, ..inp };
@@ -217,7 +218,7 @@ fn change_the_look(entry: &mut MonAnim, inp: MonInput, how: DockBarChange, anima
         return true;
     }
     let whole = entry.progress >= 0.999 && entry.target >= 0.999 && entry.arming_since.is_none() && entry.disarming.is_none();
-    if !(whole && animations_on && inp.wanted && !inp.sliding && !inp.read_pending && entry.pending_style.is_none() && inp.style != entry.style) {
+    if !(whole && may_begin && inp.wanted && !inp.sliding && !inp.read_pending && entry.pending_style.is_none() && inp.style != entry.style) {
         return false;
     }
     entry.change = Some(Change { from: entry.last, how, since: now, runs: None });
@@ -726,7 +727,10 @@ pub(super) fn refresh(cx: &mut App) {
 
                     switch_the_shapes(entry, &inp, animations_on, now);
                     let (mon, turn) = (entry.mon.0, entry.turn);
-                    if change_the_look(entry, inp, how, animations_on, || band_backdrop::glass_ready(mon, turn), now) {
+                    // (a full-screen program on another monitor: a new bar is not put in its place behind the islands until that has gone, so
+                    // the one bar changes as before; issue 6391)
+                    let may_begin = animations_on && !rf_win::dock::island::topmost_suppressed();
+                    if change_the_look(entry, inp, how, may_begin, || band_backdrop::glass_ready(mon, turn), now) {
                         continue;
                     }
                     let (next_style, pending) = resolve_style_change(entry.style, inp.style, entry.is_active(), animations_on);
@@ -1273,6 +1277,12 @@ mod tests {
         assert!(change_the_look(&mut e, solid, DockBarChange::FromLeft, true, || true, at(300)) && e.style == Style::Blur && e.last.use_glass);
         assert!(!change_the_look(&mut e, solid, DockBarChange::FromLeft, true, || true, at(60 + 800)) && e.change.is_none());
         assert!(change_the_look(&mut e, solid, DockBarChange::FromLeft, true, || true, at(870)) && e.style == Style::Solid && e.turn == 2);
+        // a full-screen program came on another monitor: the change that runs goes to its end, the next one makes no second bar
+        let mut e = bar(Style::MergeBar);
+        assert!(change_the_look(&mut e, blur, DockBarChange::FromLeft, true, || true, now) && e.change.is_some());
+        assert!(change_the_look(&mut e, blur, DockBarChange::FromLeft, false, || true, at(300)) && e.change.is_some());
+        assert!(!change_the_look(&mut e, solid, DockBarChange::FromLeft, false, || true, at(900)) && e.change.is_none());
+        assert_eq!((e.style, e.turn), (Style::Blur, 1));
         // glass that never shows a picture does not hold the change up for ever
         let mut e = bar(Style::MergeBar);
         change_the_look(&mut e, blur, DockBarChange::FromLeft, true, || false, now);
