@@ -237,7 +237,7 @@ pub fn close(how: Closing, cx: &mut App) {
                     if crate::fluent_menu::is_open_for(window.window_handle().window_id(), cx) {
                         crate::fluent_menu::close(window, cx);
                     }
-                    (v.leave(), v.hwnd(), v.previous())
+                    (v.leave(cx), v.hwnd(), v.previous())
                 })
                 .ok()
         });

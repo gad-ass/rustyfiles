@@ -539,6 +539,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("shell_own_switcher", Some(DockAltTab), Hero),
     p("dock_switcher_hover_selects", Some(DockAltTab), Top),
     p("dock_switcher_glass", Some(DockAltTab), Top),
+    p("dock_switcher_motion", Some(DockAltTab), Top),
     p("dock_switcher_leave_grave", Some(DockAltTab), Top),
     // 1.3 dock/desktop
     p("shell_desktop_cover", Some(DockDesktop), Hero),

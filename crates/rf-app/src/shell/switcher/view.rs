@@ -23,7 +23,7 @@ use rf_win::switcher::session::{Session, Step};
 use rf_win::switcher::thumbs::{Dwm, Picture, ThumbSet};
 use rf_win::switcher::watch;
 
-use super::fade::Fade;
+use super::fade::{Fade, about_middle};
 use super::plate::Plate;
 use super::{Closing, keys};
 use crate::fluent_menu::{self, Item, Menu, MenuIcon};
@@ -106,6 +106,8 @@ pub struct SwitcherView {
     _reveal: Option<Task<()>>,
     /// The way in and out (`None`: there and gone at once).
     fade: Option<Fade>,
+    /// The way out of growing cards, once it has begun: they shrink as the window fades.
+    leaving: Option<Fade>,
     /// The keys come from the host's keyboard hook: only a click outside puts the window away on its own.
     hooked: bool,
     /// While a target window is being moved on a background thread, ignore transient deactivation until this deadline.
@@ -230,6 +232,7 @@ impl SwitcherView {
             revealed: false,
             _reveal: None,
             fade: None,
+            leaving: None,
             hooked,
             moving_until: None,
             icon_px,
@@ -296,8 +299,8 @@ impl SwitcherView {
     /// tenth of a second later (the popups' glass is looked at every 50 ms).
     fn reveal_when_drawn(&mut self, cx: &mut Context<Self>) {
         let since = Instant::now();
-        self.fade = Fade::wanted(self.hwnd, cx);
-        if let Some(f) = &self.fade {
+        self.fade = Fade::wanted(self.hwnd, self.layout.scale, cx);
+        if let Some(f) = &mut self.fade {
             f.before_reveal();
         }
         self._reveal = Some(cx.spawn(async move |this, cx| {
@@ -410,12 +413,16 @@ impl SwitcherView {
 
     /// The switcher closes: from here on the mouse goes through it, and it fades from what it stands at now. `None` when it was never on
     /// the screen (a quick Alt+Tab is over before it is drawn) or goes at once.
-    pub fn leave(&mut self) -> Option<Fade> {
+    pub fn leave(&mut self, cx: &mut Context<Self>) -> Option<Fade> {
         self.closing = true;
         self._reveal = None;
         self._guard = None;
         let fade = self.fade.take().filter(|_| self.revealed)?;
         rf_win::window::set_click_through(self.hwnd);
+        if fade.grows() {
+            self.leaving = Some(fade.clone());
+            cx.notify();
+        }
         Some(fade)
     }
 
@@ -575,6 +582,10 @@ impl SwitcherView {
         }
         let plan = rf_win::switcher::layout::plan(self.session.items().len(), self.work, self.layout.scale);
         self.session.fit(&plan);
+        if let Some(f) = self.fade.as_ref().filter(|_| self.revealed) {
+            self._reveal = None;
+            f.finish();
+        }
         self.layout = plan;
         self.show_pictures();
         // (moving a window sends it messages: from a task, with nothing borrowed, as at the opening)
@@ -586,6 +597,21 @@ impl SwitcherView {
         cx.notify();
     }
 
+    /// How large the cards are drawn now, as a share of their size: under 1 only while growing cards come or go.
+    fn share(&self) -> f32 {
+        self.leaving.as_ref().or(self.fade.as_ref()).map_or(1.0, Fade::share)
+    }
+
+    /// Whether the switcher comes and goes with growing cards.
+    fn grows(&self) -> bool {
+        self.leaving.as_ref().or(self.fade.as_ref()).is_some_and(Fade::grows)
+    }
+
+    /// `r`, a place in the layout, where it is drawn now.
+    fn drawn(&self, r: rf_win::dock::Rect) -> rf_win::dock::Rect {
+        about_middle(r, (self.layout.window.width(), self.layout.window.height()), self.share())
+    }
+
     /// Whether the panel is drawn for a glass behind it.
     fn on_glass(&self) -> bool {
         self.opening || self.popup.as_ref().is_some_and(|g| !g.fallback())
@@ -594,7 +620,7 @@ impl SwitcherView {
     /// The lens on the selected card.
     fn lens(&self) -> Option<rf_win::glass::LensSpec> {
         let i = self.session.selected()?;
-        let (key, card) = (self.session.items().get(i)?.hwnd, self.layout.card(i));
+        let (key, card) = (self.session.items().get(i)?.hwnd, self.drawn(self.layout.card(i)));
         Some(rf_win::glass::LensSpec {
             key: key as u64,
             rect: [card.left as f32, card.top as f32, card.width() as f32, card.height() as f32],
@@ -609,7 +635,7 @@ impl SwitcherView {
     /// frame used to vanish from the old card at once and fade in on the new one while the glass was still on its way there: the two
     /// came apart at every step.) Returns the place of the frame or plate (device px).
     fn mark(&mut self, window: &mut Window) -> Option<[f32; 4]> {
-        let Some((key, card)) = self.session.selected().and_then(|i| self.session.items().get(i).map(|it| (it.hwnd, self.layout.card(i)))) else {
+        let Some((key, card)) = self.session.selected().and_then(|i| self.session.items().get(i).map(|it| (it.hwnd, self.drawn(self.layout.card(i))))) else {
             self.plate = None;
             rf_win::glass::set_lens(self.hwnd, 0, None, false);
             return None;
@@ -617,9 +643,10 @@ impl SwitcherView {
         let animate = crate::settings::animations();
         let now = self.opened.elapsed().as_secs_f32() * 1000.0 * self.speed;
         // (the first card is marked at once: a quick Alt+Tab is over before a mark could have come up)
-        let glass = self.on_glass();
+        let (glass, grows) = (self.on_glass(), self.grows());
         let plate = self.plate.get_or_insert_with(|| Plate::at(key, card));
-        if glass {
+        // (growing cards take the mark with them: it is not to slide after them)
+        if glass || grows {
             plate.go_with_lens(key, card, now, animate);
         } else {
             plate.go(key, card, now, animate);
@@ -726,6 +753,15 @@ impl Render for SwitcherView {
                 .into_any_element();
         }
 
+        if self.grows() {
+            let (size, share) = ((self.layout.window.width(), self.layout.window.height()), self.share());
+            if let Some(set) = self.thumbs.as_mut() {
+                set.redraw(|r| about_middle(r, size, share));
+            }
+            if share < 1.0 || self.leaving.is_some() {
+                window.request_animation_frame();
+            }
+        }
         let on_glass = self.on_glass();
         if let Some([l, t, r, b]) = self.mark(window) {
             // (under the cards, so that the titles and the pictures stay above it)
@@ -743,9 +779,9 @@ impl Render for SwitcherView {
             );
         }
         for (i, item) in self.session.items().iter().enumerate() {
-            let card = self.layout.card(i);
-            let pic = self.layout.picture(i);
-            let label = self.layout.label(i);
+            let card = self.drawn(self.layout.card(i));
+            let pic = self.drawn(self.layout.picture(i));
+            let label = self.drawn(self.layout.label(i));
             let is_selected = selected == Some(i);
             let icon = self.icons.get(&item.icon_key(self.icon_px)).cloned();
             let live = matches!(self.pictures.get(i), Some(Some(Picture::Live(_))));
