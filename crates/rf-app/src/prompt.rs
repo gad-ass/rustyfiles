@@ -487,6 +487,7 @@ fn show_inner(
     cx: &mut App,
 ) {
     crate::hover_tip::dismiss(cx);
+    crate::dialog_motion::make_room(cx);
     let waiting = is_open_over(window, cx).then(|| cx.global::<Host>().0.as_ref().and_then(|h| h.2.clone()));
     let restore = gives_back(waiting, window.focused(cx));
     let parts = Parts { title: title.into(), mark, message, input, masked, multiline, choices, checks, buttons, rich, side, body, default };
@@ -797,8 +798,16 @@ pub(crate) fn active_id(cx: &App) -> Option<EntityId> {
 }
 
 pub fn close(window: &mut Window, cx: &mut App) {
-    let Some(Some((owner, _, restore, popup))) = cx.try_global::<Host>().map(|h| h.0.clone()) else { return };
+    let Some(Some((owner, view, restore, popup))) = cx.try_global::<Host>().map(|h| h.0.clone()) else { return };
     cx.set_global(Host(None));
+    if popup.is_none() {
+        // (not now: the dialog's own button may be running)
+        cx.defer(move |cx| {
+            if view.update(cx, |v, _| v.let_go()) && !is_open(cx) {
+                crate::dialog_motion::leave(owner, view.into(), cx);
+            }
+        });
+    }
     let here = window.window_handle();
     if let Some(popup) = popup {
         if popup == here {
@@ -858,6 +867,18 @@ impl DialogView {
             return Some(t.read(cx).value().to_string());
         }
         self.input.as_ref().map(|i| i.read(cx).value().to_string())
+    }
+
+    /// Answered: drops what the buttons hold. Whoever waits for an answer hears "none" when that is dropped, and must not wait for the
+    /// picture of the dialog to fade. False: the dialog cannot be kept as a picture, as a form's own fields hold more than is known here.
+    fn let_go(&mut self) -> bool {
+        for b in &mut self.buttons {
+            b.run = Rc::new(|_, _, _| Ok(()));
+        }
+        if let Some(side) = &mut self.side {
+            side.run = Rc::new(|_| true);
+        }
+        self.body.is_none()
     }
 
     /// Closes this dialog. `close` closes the one [`Host`] remembers, the last one asked. An earlier one that is a window of its own
@@ -1180,7 +1201,7 @@ impl Render for DialogView {
                             .when(!self.checks.is_empty(), |d| d.child(self.check_list(&p, cx))),
                     ))
                     .child(div().flex_shrink_0().px_6().py_4().bg(p.hover).border_t_1().border_color(p.divider).child(self.button_row(buttons, &p, cx)))
-                    .with_animation("dialog-in", Animation::new(std::time::Duration::from_millis(160)).with_easing(ease_out_quint()), move |el, t| {
+                    .with_animation("dialog-in", crate::dialog_motion::enter(), move |el, t| {
                         if windowed { el.opacity(t) } else { el.opacity(t).mt(px(10. * (1. - t))) }
                     }),
             )

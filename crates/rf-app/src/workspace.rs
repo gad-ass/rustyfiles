@@ -15873,6 +15873,7 @@ impl Render for Workspace {
         }
         self.end_tab_drag_hints(cx);
         let dialogs = self.dialogs(window, cx);
+        let leaving = crate::dialog_motion::leaving(window, cx);
         let dialog_closed = self.dialog_keyboard.open && dialogs.is_empty();
         let list = self.tabs.get(self.active).map(|t| t.view().read(cx).focus.downgrade());
         let now = window.focused(cx).map(|f| f.downgrade());
@@ -17430,7 +17431,11 @@ impl Render for Workspace {
         // The menus and drop-down lists drawn inside the window. With a dialog open they lie above it: they can be its own.
         let lists = [crate::fluent_menu::current(window, cx).map(IntoElement::into_any_element), crate::select_box::overlay(window, cx)];
         if dialogs.is_empty() {
-            return workspace.children(lists.into_iter().flatten()).into_any_element();
+            let workspace = workspace.children(lists.into_iter().flatten());
+            return match leaving {
+                Some(leaving) => div().relative().size_full().child(workspace).child(deferred(leaving).with_priority(3)).into_any_element(),
+                None => workspace.into_any_element(),
+            };
         }
         // Above the sidebar peek and the suggestions.
         let layer = div()
