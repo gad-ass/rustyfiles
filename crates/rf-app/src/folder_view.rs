@@ -2207,16 +2207,6 @@ mod visible_selection_tests {
     }
 }
 
-/// The item of the selection the list shows after a sort: the one under the cursor when it is selected, else the first selected in the
-/// list's order. None when nothing is selected.
-fn focus_in_selection(cursor: Option<usize>, selected: &HashSet<u32>, visible: &[u32]) -> Option<usize> {
-    if selected.is_empty() {
-        return None;
-    }
-    let chosen = |vi: &usize| visible.get(*vi).is_some_and(|ei| selected.contains(ei));
-    cursor.filter(chosen).or_else(|| (0..visible.len()).find(chosen))
-}
-
 #[cfg(test)]
 mod kept_selection_tests {
     use super::KeptSelection;
@@ -2236,6 +2226,16 @@ mod kept_selection_tests {
         let entries = list(&["a new one.txt", "apple.txt", "b.txt", "c.txt"]);
         assert_eq!(kept(&["b.txt", "c.txt", "d.txt"], Some("d.txt")).places(&entries, &[0, 1, 2]), (HashSet::from([2]), None, None));
     }
+}
+
+/// The item of the selection the list shows after a sort: the one under the cursor when it is selected, else the first selected in the
+/// list's order. None when nothing is selected.
+fn focus_in_selection(cursor: Option<usize>, selected: &HashSet<u32>, visible: &[u32]) -> Option<usize> {
+    if selected.is_empty() {
+        return None;
+    }
+    let chosen = |vi: &usize| visible.get(*vi).is_some_and(|ei| selected.contains(ei));
+    cursor.filter(chosen).or_else(|| (0..visible.len()).find(chosen))
 }
 
 /// Where a place in the old shown order stands in the new one: with its file when that file is still shown and at the same
@@ -11042,6 +11042,15 @@ impl FolderView {
         cx.notify();
     }
 
+    /// [`Self::select_now`] for several: the ones that are listed.
+    pub(crate) fn select_names_now(&mut self, names: Vec<String>, cx: &mut Context<Self>) {
+        self.reselect_many = Some((names, Instant::now()));
+        if !self.loading {
+            self.apply_reselect(cx);
+        }
+        cx.notify();
+    }
+
     /// What is selected now, for [`Self::select_again`].
     pub(crate) fn keep_selection(&self) -> KeptSelection {
         let name = |i: u32| self.entries.get(i as usize).map(|e| e.name.clone());
@@ -11068,15 +11077,6 @@ impl FolderView {
         // (the list may have been scrolled to something else meanwhile: the next key is for these, so they are seen)
         if let Some(vi) = self.cursor.or_else(|| self.visible.iter().position(|i| self.selected.contains(i))) {
             self.reveal_item(vi);
-        }
-        cx.notify();
-    }
-
-    /// [`Self::select_now`] for several: the ones that are listed.
-    pub(crate) fn select_names_now(&mut self, names: Vec<String>, cx: &mut Context<Self>) {
-        self.reselect_many = Some((names, Instant::now()));
-        if !self.loading {
-            self.apply_reselect(cx);
         }
         cx.notify();
     }
@@ -12389,7 +12389,7 @@ impl FolderView {
             d
         };
         h_flex()
-            .h(px(if cx.global::<crate::settings::Settings>().windows_file_explorer_theme { 32. } else { 30. }))
+            .h(px(header_height(cx.global::<crate::settings::Settings>())))
             // (the scrollbar and the room kept for it are at the right whichever way the window reads, and a padding turns round with
             // the layout: the titles stood 20 px beside their columns right to left, issue 5608)
             .map(|d| match gpui::layout_rtl() {
@@ -16340,6 +16340,12 @@ fn marquee_reach(pos: (f32, f32), area: (f32, f32, f32, f32)) -> ((f32, f32), f3
     ((pos.0.clamp(l, r.max(l)), pos.1.clamp(t, b.max(t))), over)
 }
 
+/// The height of the column header, in the interface's units. The preview pane's "2 files selected" bar beside it has the same one, so
+/// that their lower lines meet (seen under #5569).
+pub(crate) fn header_height(s: &crate::settings::Settings) -> f32 {
+    if s.windows_file_explorer_theme { 32. } else { 30. }
+}
+
 /// How fast the list scrolls under a selection box, in px a second, for a pointer `over` px past the top (negative: up) or the
 /// bottom edge: quicker the further out, between a walk and a run.
 fn marquee_scroll_speed(over: f32) -> f32 {
@@ -17168,7 +17174,8 @@ pub(crate) fn open_in_background_sorted(path: PathBuf, key: SortKey, ascending: 
                 let _ = std::fs::create_dir_all(&dir);
                 let local = dir.join(name);
                 if let Err(e) = rf_win::remote::download(&path.to_string_lossy(), &local) {
-                    log::warn!("ftp download {path:?}: {e}");
+                    // (the address can hold the server's password, and this log is what people send in with a report)
+                    log::warn!("ftp download {:?}: {e}", rf_core::history::redact_credentials(&path.to_string_lossy()));
                     return None;
                 }
                 local
