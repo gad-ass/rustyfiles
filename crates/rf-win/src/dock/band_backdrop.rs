@@ -767,9 +767,11 @@ pub fn sync(want: &[Spec]) {
         }
     }
     // the screen's corners (Start, Show desktop) stay over the bar: it covers the whole edge, the corners included (issue 4486)
-    let bands: Vec<isize> = list().iter().map(|w| w.hwnd).collect();
-    for band in bands {
-        super::corners::stay_above(band);
+    if !island::topmost_suppressed() {
+        let bands: Vec<isize> = list().iter().map(|w| w.hwnd).collect();
+        for band in bands {
+            super::corners::stay_above(band);
+        }
     }
 }
 
@@ -790,9 +792,11 @@ fn slipped(bar: isize, island: isize) -> bool {
 fn update_existing(existing: Win, spec: Spec) {
     let h = hwnd_of(existing.hwnd);
     let rect_changed = existing.spec.rect != spec.rect;
-    let z_changed = existing.spec.behind_hwnd != spec.behind_hwnd
-        || (spec.behind_hwnd != 0 && island::is_above(existing.hwnd, spec.behind_hwnd))
-        || slipped(existing.hwnd, spec.behind_hwnd);
+    let suppressed = island::topmost_suppressed();
+    let z_changed = !suppressed
+        && (existing.spec.behind_hwnd != spec.behind_hwnd
+            || (spec.behind_hwnd != 0 && island::is_above(existing.hwnd, spec.behind_hwnd))
+            || slipped(existing.hwnd, spec.behind_hwnd));
 
     match existing.kind {
         SurfaceKind::Glass => {
@@ -839,7 +843,7 @@ fn update_existing(existing: Win, spec: Spec) {
             if shape_changed || rect_changed {
                 apply_shape_region(h, spec);
             }
-            if z_changed || content_changed {
+            if !suppressed && (z_changed || content_changed) {
                 let after = insert_after(spec.behind_hwnd);
                 unsafe {
                     let _ = SetWindowPos(h, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
@@ -902,10 +906,15 @@ fn create_glass(spec: Spec) -> Option<Win> {
         let h = CreateWindowExW(ex, CLASS_GLASS, w!(""), WS_POPUP, r.left, r.top, r.width(), r.height(), None, None, Some(hinst.into()), None).ok()?;
         configure_dwm(h);
         let hwnd = h.0 as isize;
-        let after = insert_after(spec.behind_hwnd);
-        let _ = SetWindowPos(h, Some(after), r.left, r.top, r.width(), r.height(), SWP_NOACTIVATE | SWP_NOOWNERZORDER);
-        let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
-        let _ = SetWindowPos(h, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        if island::topmost_suppressed() {
+            let _ = SetWindowPos(h, None, r.left, r.top, r.width(), r.height(), SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+        } else {
+            let after = insert_after(spec.behind_hwnd);
+            let _ = SetWindowPos(h, Some(after), r.left, r.top, r.width(), r.height(), SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+            let _ = SetWindowPos(h, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        }
         if !crate::glass::attach_with(hwnd, glass_options_for(spec)) {
             let _ = DestroyWindow(h);
             return None;
@@ -925,9 +934,11 @@ fn create_layered(spec: Spec) -> Option<Win> {
         configure_dwm(h);
         paint_layered_full(h, spec);
         apply_shape_region(h, spec);
-        let after = insert_after(spec.behind_hwnd);
         let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
-        let _ = SetWindowPos(h, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        if !island::topmost_suppressed() {
+            let after = insert_after(spec.behind_hwnd);
+            let _ = SetWindowPos(h, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        }
         Some(Win { mon: spec.mon, hwnd: h.0 as isize, kind: SurfaceKind::Layered, spec })
     }
 }
