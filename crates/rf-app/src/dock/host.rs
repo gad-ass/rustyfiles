@@ -1710,6 +1710,9 @@ fn apply_visibility(mon: MonId, cx: &mut App) {
         right.update(cx, |v, cx| v.language_setting_changed(cx));
     }
     let Some(host) = cx.try_global::<Host>() else { return };
+    // Update topmost suppression before any island/corner/gap/backdrop work is queued so no
+    // secondary-monitor window re-asserts HWND_TOPMOST while a full-screen app is active on any monitor.
+    island::set_topmost_suppressed(host.docks.iter().any(|d| d.fullscreen));
     let Some(dock) = host.dock(mon) else { return };
     let visible = !host.prefs.desktop_only && !dock.fullscreen && !dock.tucked;
     let for_fullscreen = dock.fullscreen;
@@ -4042,6 +4045,7 @@ pub fn shutdown(cx: &mut App) {
     super::thin::shutdown(cx);
     super::lang_hint::shutdown(cx);
     super::panel::shutdown(cx);
+    island::set_topmost_suppressed(false);
     rf_win::dock::system::watch_all_monitors(false);
     host.secondary_watch = None;
     host.tone_watch = None;

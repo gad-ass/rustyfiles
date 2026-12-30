@@ -551,6 +551,9 @@ impl TrayWindow for Win32Window {
     }
 
     fn raise(&mut self) {
+        if crate::dock::island::topmost_suppressed() {
+            return;
+        }
         if let Some(h) = self.hwnd {
             // OUR window only; Explorer's is never touched
             unsafe {
