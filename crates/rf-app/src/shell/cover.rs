@@ -986,7 +986,7 @@ fn create(infos: &[MonitorInfo], index: usize, cx: &mut App) {
     let Some(host) = cx.try_global::<CoverHost>() else { return };
     let Some(shared) = host.shared.as_ref() else { return };
     let hosted = Hosted {
-        backend: Arc::new(shared.template.with_monitors(infos.to_vec(), index)),
+        backend: Arc::new(shared.template.with_monitors(infos.to_vec(), index, &shared.store.get())),
         store: shared.store.clone(),
         peers: shared.peers.clone(),
         note: shared.note.clone(),

@@ -195,7 +195,7 @@ impl DupesView {
         if let State::Done { out, .. } = &self.state {
             for (g, t) in out.groups.iter().zip(self.ticks.iter_mut()) {
                 if let Some(k) = keep_in(&g.files, folder) {
-                    *t = spare_system(&g.files, k);
+                    *t = k;
                 }
             }
             self.note = None;
@@ -369,10 +369,19 @@ pub(crate) fn keep_oldest(files: &[Dup]) -> Vec<bool> {
     (0..files.len()).map(|i| i != keep).collect()
 }
 
-/// Ticks that keep every copy in `folder` (directly in it) and tick the others; `None` when the group has no copy there.
+/// Keep every copy directly in the chosen folder. A group with no copy there keeps its previous selection.
 pub(crate) fn keep_in(files: &[Dup], folder: &Path) -> Option<Vec<bool>> {
-    let inside: Vec<bool> = files.iter().map(|d| d.path.parent() == Some(folder)).collect();
-    inside.iter().any(|&i| i).then(|| inside.iter().map(|&i| !i).collect())
+    let outside: Vec<bool> = files.iter().map(|d| d.path.parent() != Some(folder)).collect();
+    if !outside.contains(&false) {
+        return None;
+    }
+    // A program may clear its cache (#3251). If that is all the folder holds, keep a personal copy too.
+    let ticks = if files.iter().zip(&outside).any(|(d, &away)| !away && !d.protected) {
+        outside
+    } else {
+        keep_newest(files)
+    };
+    Some(spare_system(files, ticks))
 }
 
 /// The ticks with every protected copy left unticked ([`Dup::protected`]: under Windows, Program Files, ProgramData or AppData, in the bin,
@@ -711,6 +720,18 @@ mod tests {
         // a folder with no copy changes nothing; one only below it is not in it
         assert_eq!(keep_in(&g, Path::new(r"C:\none")), None);
         assert_eq!(keep_in(&g, Path::new(r"C:\")), None);
+    }
+
+    #[test]
+    fn keeping_a_cache_folder_also_keeps_a_personal_copy() {
+        let cache = Path::new(r"C:\AppData\Cache");
+        let mut files = vec![guarded(r"C:\AppData\Cache\a", 9), dup(r"C:\Photos\a", 1)];
+        assert_eq!(keep_in(&files, cache), Some(vec![false, false]));
+        files.push(dup(r"D:\Photos\a", 2));
+        assert_eq!(keep_in(&files, cache), Some(vec![false, true, false]));
+        assert_eq!(keep_in(&files, Path::new(r"C:\Photos")), Some(vec![false, false, true]));
+        files[1].links.push(r"C:\Photos\b".into());
+        assert_eq!(keep_in(&files, cache), Some(vec![false, false, true]));
     }
 
     #[test]
