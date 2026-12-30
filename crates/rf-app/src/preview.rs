@@ -156,6 +156,9 @@ pub struct Preview {
     settle_jpeg: Option<Task<()>>,
     #[cfg(windows)]
     adjacent: Option<Entry>,
+    /// The box `adjacent` will be fitted to, when it is a PNG: its picture is kept under it, and made for another box is never found.
+    #[cfg(windows)]
+    adjacent_bounds: Option<(u32, u32)>,
     #[cfg(windows)]
     warm: Option<Task<()>>,
     #[cfg(windows)]
@@ -933,6 +936,8 @@ impl Preview {
             #[cfg(windows)]
             adjacent: None,
             #[cfg(windows)]
+            adjacent_bounds: None,
+            #[cfg(windows)]
             warm: None,
             #[cfg(windows)]
             power_watch: None,
@@ -1028,12 +1033,13 @@ impl Preview {
                     self.free_draft(cx);
                 }
                 self.trace.shown();
-                // Only warm one adjacent JPEG after the selected photo has settled.
+                // Only warm one adjacent picture after the selected photo has settled.
                 // A selection change drops the timer before it submits more work.
                 #[cfg(windows)]
                 if want <= 1024 && copy_dir.is_none() && let Some(next) = self.adjacent.take() {
                     self.power_watch.get_or_insert_with(rf_win::sysstatus::power::watch_energy_saver);
                     let directory = dir.to_path_buf();
+                    let bounds = self.adjacent_bounds;
                     self.warm = Some(cx.spawn(async move |this, cx| {
                         cx.background_executor().timer(std::time::Duration::from_millis(110)).await;
                         let drive = directory.clone();
@@ -1044,7 +1050,7 @@ impl Preview {
                         }
                         let _ = this.update(cx, |pv, cx| {
                             if cx.global::<crate::settings::Settings>().preview_prefetch_jpeg && !pv.images.read(cx).pane_photo_cached(&directory, &next, want) {
-                                pv.images.update(cx, |cache, cx| { let _ = cache.pane_picture(&directory, &next, want, None, cx); });
+                                pv.images.update(cx, |cache, cx| { let _ = cache.pane_picture(&directory, &next, want, bounds, cx); });
                             }
                         });
                     }));
@@ -1958,7 +1964,7 @@ impl Preview {
         #[cfg(windows)]
         let next = if enabled && matches!(target_decision(&self.target, &target), TargetDecision::New) {
             target.as_ref().and_then(|(path, entry)| {
-                if !(entry.ext.eq_ignore_ascii_case("jpg") || entry.ext.eq_ignore_ascii_case("jpeg"))
+                if !crate::folder_view::is_photo(&entry.ext)
                     || path.starts_with(r"\") || crate::nav_touch::may_hold_archive(path)
                     || rf_win::ftp::is_remote(path) || rf_win::sftp::is_sftp(path) || entry.is_cloud_placeholder() { return None; }
                 let [before, after] = folder.read(cx).photo_neighbours(path)?;
@@ -2919,13 +2925,19 @@ impl Preview {
                 }
             } else {
                 let st = cx.global::<crate::settings::Settings>();
-                let bounds = if !fill && st.preview_position.is_right() {
+                let bounds = |e: &Entry| {
+                    if fill || !st.preview_position.is_right() {
+                        return None;
+                    }
                     // The column's left border and p_3 padding, and the picture's vertical inset below.
                     let width = st.preview_width - 1. - 1.5 * f32::from(window.rem_size());
-                    png_bounds(&e, width, picture_h - 12., window.scale_factor())
-                } else {
-                    None
+                    png_bounds(e, width, picture_h - 12., window.scale_factor())
                 };
+                #[cfg(windows)]
+                {
+                    self.adjacent_bounds = self.adjacent.as_ref().and_then(bounds);
+                }
+                let bounds = bounds(&e);
                 self.thumb_or_hold(&dir, &e, want, bounds, cx)
             };
             // Settings › "Windows' icons while pictures load" › "Preview pane": what has no picture shows Windows' own big icon for its
