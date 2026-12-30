@@ -341,7 +341,7 @@
     {
       "id": "rustygroups",
       "name": "RustyGroups",
-      "version": "0.10.0",
+      "version": "0.11.0",
       "license": "MIT",
       "by": "community",
       "author": "k1rkman",
@@ -349,29 +349,29 @@
       "source": "https://github.com/k1rkman/rustygroups",
       "files": {
         "x64": {
-          "url": "https://github.com/k1rkman/rustygroups/releases/download/v0.10.0/rustygroups-0.10.0-x64.zip",
-          "sha256": "a862fc0ab6f9a0b34bbf3765df67fdcad32b7b27e6b923d368be51dad84b21e9",
-          "size": 566440
+          "url": "https://github.com/k1rkman/rustygroups/releases/download/v0.11.0/rustygroups-0.11.0-x64.zip",
+          "sha256": "5898d172a0d61114eae8921dc5c3006b880d3228fc396c4ce7dae4e46df41b9e",
+          "size": 603521
         }
       },
       "uninstall": "--uninstall",
-      "icon": "https://github.com/k1rkman/rustygroups/releases/download/v0.10.0/rustygroups-256.png",
+      "icon": "https://github.com/k1rkman/rustygroups/releases/download/v0.11.0/rustygroups-256.png",
       "summary": "Named zones that group the icons of your desktop, or show a folder",
-      "description": "Named zones on the desktop that group its shortcuts, files and system icons, or show a folder. Grouped files stay in the Desktop folder: a zone only hides them on the desktop while it shows them, and they are back when it closes. Each zone has its own name, opacity and place, sticks to the screen's edges and to other zones, can roll up to its title and can stay hidden until the pointer comes over it. Icons have the size of the desktop's and go in the order you drag them to. Zones stay just above the desktop of rustyfiles (or Explorer) and under every window, also after Win+D. The zones follow rustyfiles' look while they run: theme, colours, accent, font, text size, language (English or Romanian) and window material, HyperGlass included; for the glass they read the picture of the screen, which is only drawn, never kept or sent. It uses no network.",
+      "description": "Named zones on the desktop that group its shortcuts, files and system icons, or show a folder. Grouped files stay in the Desktop folder: a zone only hides them on the desktop while it shows them, and they are back when it closes. Each zone has its own name, opacity and place, sticks to the screen's edges and to other zones, can roll up to its title and can stay hidden until the pointer comes over it. Icons have the size of the desktop's and go in the order you drag them to; pictures and documents show their thumbnail, except files that are only in the cloud, so that nothing is downloaded. Zones stay just above the desktop of rustyfiles (or Explorer) and under every window, also after Win+D. The zones follow rustyfiles' look while they run: theme, colours, accent, font, text size, language (English, German, Korean, Romanian, Simplified Chinese or a local language pack) and window material, HyperGlass included; for the glass they read the picture of the screen, which is only drawn, never kept or sent. It uses no network.",
       "usage": "Install it, then Open it: a first, empty zone shows. Drag icons from the desktop into it; This PC, the Recycle Bin and the shortcuts of all users are under right click, Add from the desktop. Drag the title to move a zone and the edges to size it; double click the title to roll it up. Right click has everything else: new zone, rename, opacity, show a folder, start with Windows (off until you turn it on) and close. Open again shows where hidden zones are. A shortcut of all users needs the administrator's consent once. Settings are in %APPDATA%\\rustygroups.",
       "screenshots": [
-        "https://raw.githubusercontent.com/k1rkman/rustygroups/v0.10.0/assets/zones.png",
-        "https://raw.githubusercontent.com/k1rkman/rustygroups/v0.10.0/assets/look.png"
+        "https://raw.githubusercontent.com/k1rkman/rustygroups/v0.11.0/assets/zones.png",
+        "https://raw.githubusercontent.com/k1rkman/rustygroups/v0.11.0/assets/look.png"
       ],
       "locales": {
         "zh-Hans": {
           "summary": "桌面图标分区整理工具：支持自定义命名分组，或直接在桌面展示指定文件夹",
-          "description": "在桌面上创建自定义分区，用于分组收纳快捷方式、文件与系统图标，或直接展示某个文件夹的内容。分组后的文件仍留在“桌面”文件夹中：分区只是在显示时将它们在原桌面隐藏，关闭分区后即恢复原位。每个分区可独立设置名称、透明度与位置，支持吸附屏幕边缘及其他分区、双击标题栏卷起，以及鼠标移入前自动隐藏。图标大小与桌面一致，并按你的拖放顺序排列。\n\n分区始终位于 rustyfiles（或文件资源管理器）桌面之上、其他所有窗口之下，按下 Win+D 显示桌面后依然保持可见。运行时会实时同步 rustyfiles 的外观：主题、配色、主题色、字体、字号、语言（英语或罗马尼亚语）及窗口材质（含 HyperGlass；毛玻璃效果仅实时读取当前屏幕画面用于绘制，绝不保存或上传）。完全不联网。",
+          "description": "在桌面上创建自定义分区，用于分组收纳快捷方式、文件与系统图标，或直接展示某个文件夹的内容。分组后的文件仍留在“桌面”文件夹中：分区只是在显示时将它们在原桌面隐藏，关闭分区后即恢复原位。每个分区可独立设置名称、透明度与位置，支持吸附屏幕边缘及其他分区、双击标题栏卷起，以及鼠标移入前自动隐藏。图标大小与桌面一致，并按你的拖放顺序排列；图片和文档会显示缩略图，仅存储在云端的文件除外，以免触发下载。\n\n分区始终位于 rustyfiles（或文件资源管理器）桌面之上、其他所有窗口之下，按下 Win+D 显示桌面后依然保持可见。运行时会实时同步 rustyfiles 的外观：主题、配色、主题色、字体、字号、语言（英语、德语、韩语、罗马尼亚语、简体中文或本地语言包）及窗口材质（含 HyperGlass；毛玻璃效果仅实时读取当前屏幕画面用于绘制，绝不保存或上传）。完全不联网。",
           "usage": "安装后点击“打开”即可看到第一个空分区。将桌面图标拖入即可收纳；“此电脑”“回收站”及所有用户共享的快捷方式可通过右键“从桌面添加”加入。拖动标题栏可移动分区，拖动边缘可调整大小，双击标题栏可卷起。右键菜单包含其余全部操作：新建分区、重命名、透明度、显示文件夹、随 Windows 启动（默认关闭）与关闭。再次点击“打开”可显示已隐藏的分区。添加所有用户共享的快捷方式时，需授予一次管理员权限。配置文件位于 %APPDATA%\\rustygroups。"
         },
         "ko-KR": {
           "summary": "바탕 화면 아이콘을 그룹화하거나 폴더를 표시하는 이름이 있는 영역",
-          "description": "바탕 화면의 바로 가기, 파일, 시스템 아이콘을 그룹으로 묶거나 폴더를 표시하는 영역입니다. 그룹화된 파일은 바탕 화면 폴더에 남습니다. 영역이 파일을 표시하는 동안에만 바탕 화면에서 숨겨지며 영역을 닫으면 다시 나타납니다. 영역마다 이름, 불투명도 및 위치를 설정할 수 있으며, 화면 가장자리 및 다른 영역에 자동으로 맞출 수 있습니다. 제목만 표시하도록 접거나 포인터를 올릴 때까지 숨길 수 있습니다. 아이콘 크기는 바탕 화면과 동일하며 끌어 놓은 순서로 정렬됩니다. 영역은 Win+D를 누른 후에도 rustyfiles(또는 Explorer)의 바탕 화면 바로 위, 모든 창 아래에 유지됩니다. 실행 중 rustyfiles의 테마, 색상, 강조 색, 글꼴, 텍스트 크기, 언어(영어 또는 루마니아어), HyperGlass를 포함한 창 배경 효과를 따릅니다. 유리 효과에 사용하는 화면 이미지는 화면에 그리기만 하며 저장하거나 전송하지 않습니다. 네트워크를 사용하지 않습니다.",
+          "description": "바탕 화면의 바로 가기, 파일, 시스템 아이콘을 그룹으로 묶거나 폴더를 표시하는 영역입니다. 그룹화된 파일은 바탕 화면 폴더에 남습니다. 영역이 파일을 표시하는 동안에만 바탕 화면에서 숨겨지며 영역을 닫으면 다시 나타납니다. 영역마다 이름, 불투명도 및 위치를 설정할 수 있으며, 화면 가장자리 및 다른 영역에 자동으로 맞출 수 있습니다. 제목만 표시하도록 접거나 포인터를 올릴 때까지 숨길 수 있습니다. 아이콘 크기는 바탕 화면과 동일하며 끌어 놓은 순서로 정렬됩니다. 사진과 문서는 미리 보기로 표시되며, 클라우드에만 있는 파일은 다운로드되지 않도록 아이콘으로 표시됩니다. 영역은 Win+D를 누른 후에도 rustyfiles(또는 Explorer)의 바탕 화면 바로 위, 모든 창 아래에 유지됩니다. 실행 중 rustyfiles의 테마, 색상, 강조 색, 글꼴, 텍스트 크기, 언어(영어, 독일어, 한국어, 루마니아어, 중국어 간체 또는 로컬 언어 팩), HyperGlass를 포함한 창 배경 효과를 따릅니다. 유리 효과에 사용하는 화면 이미지는 화면에 그리기만 하며 저장하거나 전송하지 않습니다. 네트워크를 사용하지 않습니다.",
           "usage": "설치 후 열기를 누르면 첫 번째 빈 영역이 나타납니다. 바탕 화면 아이콘을 영역에 끌어 놓으세요. 내 PC, 휴지통 및 모든 사용자의 바로 가기는 마우스 오른쪽 버튼을 클릭한 뒤 바탕 화면에서 추가 메뉴에서 찾을 수 있습니다. 제목을 끌어 이동하고 가장자리를 끌어 크기를 조절하세요. 제목을 두 번 클릭하면 접힙니다. 마우스 오른쪽 버튼 메뉴에서 새 영역, 이름 바꾸기, 불투명도, 폴더 표시, Windows와 함께 시작(직접 켤 때까지 꺼짐), 닫기를 사용할 수 있습니다. 다시 열기를 누르면 숨겨진 영역을 찾을 수 있습니다. 모든 사용자의 바로 가기를 추가하려면 관리자 동의가 한 번 필요합니다. 설정은 %APPDATA%\\rustygroups에 저장됩니다."
         }
       }
@@ -948,7 +948,7 @@
     {
       "id": "hypergit",
       "name": "HyperGit",
-      "version": "1.1.2",
+      "version": "1.1.7",
       "license": "MIT",
       "by": "community",
       "author": "AS82mr",
@@ -957,31 +957,31 @@
       "source": "https://github.com/AS82mr/HyperGit",
       "files": {
         "x64": {
-          "url": "https://github.com/AS82mr/HyperGit/releases/download/v1.1.2/hypergit-1.1.2-x64.zip",
-          "sha256": "3694f11d2a5734024f9c20ba338c0643cdcbe1ea47637baf4f173dd665e39284",
-          "size": 13177041
+          "url": "https://github.com/AS82mr/HyperGit/releases/download/v1.1.7/hypergit-1.1.7-x64.zip",
+          "sha256": "8bbea6393c2d1a31502349a1af485187d0e83485201d2dd5028e8c0e0210171c",
+          "size": 13367026
         },
         "arm64": {
-          "url": "https://github.com/AS82mr/HyperGit/releases/download/v1.1.2/hypergit-1.1.2-arm64.zip",
-          "sha256": "6e8e3b89e50a06060b53f5c8ac956c0e338b1d04a85db66f0edb7a27e4e98c36",
-          "size": 12646672
+          "url": "https://github.com/AS82mr/HyperGit/releases/download/v1.1.7/hypergit-1.1.7-arm64.zip",
+          "sha256": "4622a0aa92458e9bc39201cafca53999e706bdc8c89935501d354a35b1437ca3",
+          "size": 12841351
         }
       },
-      "icon": "https://github.com/AS82mr/HyperGit/releases/download/v1.1.2/hypergit-256.png",
+      "icon": "https://github.com/AS82mr/HyperGit/releases/download/v1.1.7/hypergit-256.png",
       "summary": "Quick Git source control sidebar that follows the active rustyfiles folder: stage, commit, push, pull, branches, history and diff preview.",
-      "description": "HyperGit sits at the edge of the screen (Top, Left, Right, or floating bubble) and tracks the Git repository open in rustyfiles. You can review changes, stage or discard individual files, commit, amend, push, pull, switch or create branches, inspect commit history, revert a single file from an older commit, hold Diff to preview changes, and publish a folder to a new remote repository. It uses Git Credential Manager for account sign-in, disables core.fsmonitor and ext-diff/textconv when reading repositories, and goes online only for explicit Git operations you trigger. Optionally syncs live repo badge and toast notifications with dcIslands over localhost loopback (127.0.0.1, toggleable in Settings). It follows rustyfiles' look.json live (light, dark, black, colors, accent, font, text size, and Solid, Mica, Mica Alt, Acrylic, or HyperGlass via rf-glass), with standalone themes when opened on its own. No telemetry and no self-updater; updates are handled by rustyfiles.",
-      "usage": "Install it, then press Open. Open a Git folder in rustyfiles or pick a repository from the top bar. Press Ctrl+Alt+G to toggle from anywhere, Esc to collapse, or drag the pill to snap it to Top, Left, Right, or Float. Hold left-click on any Diff button and scroll to preview without moving the pointer. Settings are stored in %APPDATA%\\hypergit\\config.json; optional Start with Windows adds HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\HyperGitNative and is removed by --uninstall.",
+      "description": "HyperGit sits at the edge of the screen (Top, Left, Right, or floating bubble) and tracks the Git repository open in rustyfiles. You can review changes, stage or discard individual files, write single-line or expandable multi-line commits (piped via git commit -F -), amend, push, pull, switch or create branches, inspect commit history, revert a single file from an older commit, and publish a folder to a new remote repository. Clicking any file opens a centered floating Diff Container with multi-line drag selection, horizontal scrolling for long lines, and hover-to-pin hold preview. The Repositories dropdown sorts repos by dirty/ahead status first, shows pending file counts, auto-closes on hover-out, and lets you ignore or restore unused repos. Git errors surface in expandable toasts with 1-click recovery (Pull & Push, Pull, Publish Branch, Accounts). Available in 10 languages (plus Auto from rustyfiles). It uses Git Credential Manager for account sign-in, disables core.fsmonitor and ext-diff/textconv when reading repositories, and goes online only for explicit Git operations you trigger. Optionally syncs live repo badge and toast notifications with dcIslands over localhost loopback (127.0.0.1, toggleable in Settings). It follows rustyfiles' look.json live (light, dark, black, colors, accent, font, text size, and Solid, Mica, Mica Alt, Acrylic, or HyperGlass via rf-glass), with standalone themes when opened on its own. No telemetry and no self-updater; updates are handled by rustyfiles.",
+      "usage": "Install it, then press Open. Open a Git folder in rustyfiles or pick a repository from the top bar (dirty repos sort first; click the eye-off icon to ignore unused repos). Press Ctrl+Alt+G to toggle from anywhere, Esc to collapse, or drag the pill to snap it to Top, Left, Right, or Float. Click a file row to open the floating Diff Container (drag to select text, Shift+Wheel to scroll long lines, Ctrl+C to copy), or hold the eye icon to peek. Click Body in the commit box for multi-line commit messages, and choose your language in Settings › Language (defaults to Auto). Settings are stored in %APPDATA%\\hypergit\\config.json; optional Start with Windows adds HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\HyperGitNative and is removed by --uninstall.",
       "screenshots": [
-        "https://raw.githubusercontent.com/AS82mr/HyperGit/v1.1.2/assets/hero-changes.png",
-        "https://raw.githubusercontent.com/AS82mr/HyperGit/v1.1.2/assets/history-hold-diff.png",
-        "https://raw.githubusercontent.com/AS82mr/HyperGit/v1.1.2/assets/liquid-glass.png",
-        "https://raw.githubusercontent.com/AS82mr/HyperGit/v1.1.2/assets/publish-and-organizer.png"
+        "https://raw.githubusercontent.com/AS82mr/HyperGit/v1.1.7/assets/hero-changes.png",
+        "https://raw.githubusercontent.com/AS82mr/HyperGit/v1.1.7/assets/history-hold-diff.png",
+        "https://raw.githubusercontent.com/AS82mr/HyperGit/v1.1.7/assets/liquid-glass.png",
+        "https://raw.githubusercontent.com/AS82mr/HyperGit/v1.1.7/assets/publish-and-organizer.png"
       ],
       "locales": {
         "zh-Hans": {
           "summary": "快速 Git 侧边栏，跟随 rustyfiles 当前文件夹：暂存、提交、推送、拉取、分支、历史与差异预览",
-          "description": "HyperGit 位于屏幕边缘（顶部、左侧、右侧或浮动气泡），跟踪 rustyfiles 中打开的 Git 仓库。可查看更改、暂存或放弃单个文件、提交、修订、推送、拉取、切换或新建分支、查看提交历史、从旧提交还原单个文件、按住 Diff 预览更改，以及将文件夹发布到新的远程仓库。使用 Git Credential Manager 登录账号，读取仓库时禁用 core.fsmonitor 与 ext-diff/textconv，仅在你显式触发 Git 操作时联网。可选通过 localhost 回环（127.0.0.1，设置中可开关）与 dcIslands 同步实时仓库徽标和通知。实时跟随 rustyfiles 的 look.json（浅色、深色、黑色、颜色、强调色、字体、字号，以及通过 rf-glass 实现的 Solid、Mica、Mica Alt、Acrylic 或 HyperGlass），单独打开时使用独立主题。无遥测、无自更新，由 rustyfiles 负责更新。",
-          "usage": "安装后点击“打开”。在 rustyfiles 中打开 Git 文件夹，或从顶栏选择仓库。按 Ctrl+Alt+G 可从任意位置切换显示，Esc 折叠，或拖动胶囊吸附到顶部、左侧、右侧或浮动。按住任意 Diff 按钮左键并滚动可在不移动指针的情况下预览。设置保存在 %APPDATA%\\hypergit\\config.json；可选“随 Windows 启动”会添加 HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\HyperGitNative，可通过 --uninstall 移除。"
+          "description": "HyperGit 位于屏幕边缘（顶部、左侧、右侧或浮动气泡），跟踪 rustyfiles 中打开的 Git 仓库。可查看更改、暂存或放弃单个文件、编写单行或可展开的多行提交（通过 git commit -F - 传递）、修订、推送、拉取、切换或新建分支、查看提交历史、从旧提交还原单个文件，以及将文件夹发布到新的远程仓库。点击任意文件会打开居中浮动 Diff 容器，支持多行拖拽选择、长行水平滚动与按住预览。仓库下拉列表会优先显示有未提交更改/领先落后的仓库并显示待处理数量，移出自动关闭，并支持忽略/恢复不常用仓库。Git 错误以可展开通知显示并提供一键修复（Pull & Push、Pull、Publish Branch、Accounts）。支持 10 种界面语言（并可自动跟随 rustyfiles）。使用 Git Credential Manager 登录账号，读取仓库时禁用 core.fsmonitor 与 ext-diff/textconv，仅在你显式触发 Git 操作时联网。可选通过 localhost 回环（127.0.0.1，设置中可开关）与 dcIslands 同步实时仓库徽标和通知。实时跟随 rustyfiles 的 look.json（浅色、深色、黑色、颜色、强调色、字体、字号，以及通过 rf-glass 实现的 Solid、Mica、Mica Alt、Acrylic 或 HyperGlass），单独打开时使用独立主题。无遥测、无自更新，由 rustyfiles 负责更新。",
+          "usage": "安装后点击“打开”。在 rustyfiles 中打开 Git 文件夹，或从顶栏选择仓库（有更改的仓库排在前面，可点击眼睛图标忽略不常用仓库）。按 Ctrl+Alt+G 可从任意位置切换显示，Esc 折叠，或拖动胶囊吸附到顶部、左侧、右侧或浮动。点击文件行打开浮动 Diff 容器（拖拽选择文本、Shift+滚轮水平滚动长行、Ctrl+C 复制），或按住眼睛图标预览。点击提交框中的 Body 可编写多行提交信息；在 Settings › Language 中选择语言（默认 Auto）。设置保存在 %APPDATA%\\hypergit\\config.json；可选“随 Windows 启动”会添加 HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\HyperGitNative，可通过 --uninstall 移除。"
         }
       }
     },

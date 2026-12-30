@@ -356,6 +356,7 @@ mod com {
                 app: exe_name(),
                 folder_label: String::new(),
                 folder_from_app: Some(folder_from_app),
+                not_recent: st.options.0 & FOS_DONTADDTORECENT.0 != 0,
             }
         }
     }
