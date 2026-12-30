@@ -567,18 +567,18 @@
     {
       "id": "wyspa",
       "name": "Ripple Island",
-      "version": "0.3.12",
+      "version": "0.3.13",
       "license": "MIT",
       "by": "community",
       "author": "DrQwerciaks",
       "experimental": true,
       "source": "https://github.com/DrQwerciaks/wyspa",
-      "icon": "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.12/assets/ripple-256.png",
+      "icon": "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.13/assets/ripple-256.png",
       "files": {
         "x64": {
-          "url": "https://github.com/DrQwerciaks/wyspa/releases/download/v0.3.12/wyspa-0.3.12-x64.zip",
-          "sha256": "9aed384e6204c944b272eedcf04f0540c97251c375a8e187411a330adde1de83",
-          "size": 3059893
+          "url": "https://github.com/DrQwerciaks/wyspa/releases/download/v0.3.13/wyspa-0.3.13-x64.zip",
+          "sha256": "a1f43764096022bd2785258dc181bdd072d53c03f27c4130c53fb12dab26d52e",
+          "size": 3103738
         }
       },
       "uninstall": "--uninstall",
@@ -586,12 +586,12 @@
       "description": "A small pill at the top edge of the screen that opens when you hover it. It takes rustyfiles' colours, accent, font, text size, language and HyperGlass, and follows them while it runs. Music has a large cover, volume and synced lyrics; while a music player or a music website plays, the closed island comes out a little with how far the song is, the cover and title, the lyrics flowing along as they are sung, and bars that move to that app's sound (nothing of it is kept), and it can take the cover's colour, which flows into the next song's; it can show on every screen; pushed up, the island stays away as a thin line until you pull it back; Files shows the drives, your pinned folders (they open in rustyfiles), the files opened last and how far a running copy or a HyperDownload download is; files dragged onto the island go to a folder or a drive, or stay on the shelf; the Clock tab has alarms (the island has to run for them to ring), the time and temperature in other cities, a stopwatch and a timer; then a shelf for files, clipboard history, calendar, notes, weather, screenshots and conversions, notifications by date or by app and quick controls. Its tabs can be dragged into your order, its animations can be calmer or quicker, it can stay hidden until the pointer rests at the top edge, and it asks before it deletes. More tabs can be turned on in its Settings, among them a terminal, which runs what you type in PowerShell or cmd with the rights of your account. It hides while a program is full screen. It goes online only for lyrics (title and artist, to LRCLIB), the weather in the Widgets and Clock tabs (the places you type, to Open-Meteo), calendars you add by link and, if you turn that tab on, wallpapers (Bing, Wallhaven, Lorem Picsum). The Translator tab, off until you switch it on, sends what you translate to MyMemory, which keeps it. Called Wyspa up to 0.1.0. Ideas and testing for most of 0.3.0: IAmSympathy. Built on PixelPerch by Rover1218 (MIT).",
       "usage": "Install it, then Open it. Hover the top edge of the screen. The gear at the right of its tabs opens its Settings, as does opening it again; starting with Windows is there too and off at first. Settings and data are in %APPDATA%\\Wyspa.",
       "screenshots": [
-        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.12/assets/music.png",
-        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.12/assets/files.png",
-        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.12/assets/clock.png",
-        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.12/assets/popup.png",
-        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.12/assets/clipboard.png",
-        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.12/assets/shelf.png"
+        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.13/assets/music.png",
+        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.13/assets/files.png",
+        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.13/assets/clock.png",
+        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.13/assets/popup.png",
+        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.13/assets/clipboard.png",
+        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.13/assets/shelf.png"
       ],
       "locales": {
         "zh-Hans": {
@@ -1065,18 +1065,18 @@
     {
       "id": "ripple-dock",
       "name": "Ripple Dock",
-      "version": "0.1.5",
+      "version": "0.1.6",
       "license": "MIT",
       "by": "community",
       "author": "DrQwerciaks",
       "experimental": true,
       "source": "https://github.com/DrQwerciaks/ripple-dock",
-      "icon": "https://raw.githubusercontent.com/DrQwerciaks/ripple-dock/v0.1.5/assets/icon-256.png",
+      "icon": "https://raw.githubusercontent.com/DrQwerciaks/ripple-dock/v0.1.6/assets/icon-256.png",
       "files": {
         "x64": {
-          "url": "https://github.com/DrQwerciaks/ripple-dock/releases/download/v0.1.5/rippledock-0.1.5-x64.zip",
-          "sha256": "e091d08c2d90e1a8a94fb376d07fcf7e97d6c2fbecb3f8c4d9cf13d54ddf96ca",
-          "size": 814090
+          "url": "https://github.com/DrQwerciaks/ripple-dock/releases/download/v0.1.6/rippledock-0.1.6-x64.zip",
+          "sha256": "8374ceb30368343b1f5441e2c1036e27e012ead031a27c21cef635ac59f6004d",
+          "size": 814144
         }
       },
       "uninstall": "--uninstall",
@@ -1084,9 +1084,9 @@
       "description": "It stands beside the clock in the dock's own glass and height. Music: cover, title, previous, pause, next and, if you turn them on, the song's words running along. Discord: who is in the call, who speaks and who is muted, mute and deafen with a click. Batteries: percent and a bar for each wireless device, with two short notes and a word when one gets its cable or loses it. Two more buttons, off until you turn them on: the sound to the next output, and the microphone muted for every program. Each part can be turned off and put in your order. Pull the pill by its left end and it becomes small, with the cover as a turning record. Twelve themes, your own #hex colours or a theme.css file, the cover's colour, or Ripple Island's theme. It hides while a program is full screen. It goes online only for lyrics (title, artist, album and length, to lrclib.net; off until you turn them on) and for Discord once you connect it, with a Discord app of your own. Ideas and testing for its sister, Ripple Island: IAmSympathy. The music part comes from PixelPerch by Rover1218 (MIT).",
       "usage": "Install it, then Open it. The pill appears beside the clock in the dock. Right-click it for the menu and Settings; the window at the first start shows how to connect Discord. Settings are in %APPDATA%\\Ripple Dock; starting with Windows is off at first.",
       "screenshots": [
-        "https://raw.githubusercontent.com/DrQwerciaks/ripple-dock/v0.1.5/assets/dock.png",
-        "https://raw.githubusercontent.com/DrQwerciaks/ripple-dock/v0.1.5/assets/settings.png",
-        "https://raw.githubusercontent.com/DrQwerciaks/ripple-dock/v0.1.5/assets/menu.png"
+        "https://raw.githubusercontent.com/DrQwerciaks/ripple-dock/v0.1.6/assets/dock.png",
+        "https://raw.githubusercontent.com/DrQwerciaks/ripple-dock/v0.1.6/assets/settings.png",
+        "https://raw.githubusercontent.com/DrQwerciaks/ripple-dock/v0.1.6/assets/menu.png"
       ],
       "locales": {
         "zh-Hans": {
@@ -1140,7 +1140,7 @@
     {
       "id": "cueway",
       "name": "Cueway",
-      "version": "1.7.8",
+      "version": "1.7.9",
       "license": "MIT",
       "by": "community",
       "author": "mr-glemsi",
@@ -1148,25 +1148,25 @@
       "source": "https://github.com/mr-glemsi/Cueway",
       "files": {
         "x64": {
-          "url": "https://github.com/mr-glemsi/Cueway/releases/download/v1.7.8/cueway-1.7.8-x64.zip",
-          "sha256": "8f319a4e180685258f43d5f48f50399d2e96ab6804a747f53f51bb414920b1f9",
-          "size": 4510573
+          "url": "https://github.com/mr-glemsi/Cueway/releases/download/v1.7.9/cueway-1.7.9-x64.zip",
+          "sha256": "46c8fcbc923b48e97ac0f6358a2d199e0de834368069b847b1d5c82741429bcc",
+          "size": 4521330
         }
       },
       "uninstall": "--uninstall",
-      "icon": "https://raw.githubusercontent.com/mr-glemsi/Cueway/v1.7.8/packaging/rustyfiles/cueway-256.png",
+      "icon": "https://raw.githubusercontent.com/mr-glemsi/Cueway/v1.7.9/packaging/rustyfiles/cueway-256.png",
       "summary": "Route media keys to your preferred player and control audio per app or browser tab.",
-      "description": "Cueway lets you set an explicit priority order for Windows media players and individual browser tabs so Play/Pause, Next, and Previous always control the player you expect. It includes per-application and per-tab volume sliders, session locking, smart audio ducking (for competing players or active microphone calls), auto-pause and resume, quick system tray controls, audio output device switching per app, headphone disconnect guard, fullscreen game guard, sleep timer, and customizable global hotkeys. Built with .NET 10 Native AOT for low resource usage.\n\nAppearance: Follows rustyfiles' look.json live (light, dark, and black themes, palette colors, accent, interface font, text size, language across 13 supported locales, and Mica, Mica Alt, Acrylic, Solid, and HyperGlass materials via rf-glass). For HyperGlass, the glass layer reads the live screen behind the window solely for local rendering and never stores or transmits screen data. You can switch to any built-in Cueway preset or Theme Studio palette in Themes (and pick Auto, Solid, Mica, Mica Alt, Acrylic, or HyperGlass window materials) or click the RustyFiles tile to return to live sync.\n\nNetwork: The RustyFiles edition never checks for updates or downloads files on its own—updates are managed exclusively by rustyfiles. It binds a loopback-only WebSocket server on 127.0.0.1:47621 (accepting only browser extension origins) for the optional Cueway Companion browser extension. External browser links are opened only when you click an extension store button in Settings.\n\nBrowser session scanning: To detect open tabs without Cueway Companion, Cueway reads local Chromium (Sessions) and Firefox/Gecko (recovery.jsonlz4) session files, which contain the URLs and titles of open tabs. Only tabs from supported sites (or tabs actively playing audio in Firefox-based browsers) are retained in memory, and no browsing data leaves your computer.",
+      "description": "Cueway lets you set an explicit priority order for Windows media players and individual browser tabs so Play/Pause, Next, and Previous always control the player you expect. It includes per-application and per-tab volume sliders, session locking, smart audio ducking (for competing players or active microphone calls), auto-pause and resume, quick system tray controls, audio output device switching per app, headphone disconnect guard, fullscreen game guard, sleep timer, and customizable global hotkeys. Built with .NET 10 Native AOT for low resource usage.\n\nAppearance: Follows rustyfiles' look.json live (light, dark, and black themes, palette colors, accent, interface font, text size, language across 13 supported locales, and Mica, Mica Alt, Acrylic, Solid, and HyperGlass materials via rf-glass). For HyperGlass, the glass layer reads the live screen behind the window solely for local rendering and never stores or transmits screen data. You can switch to any built-in Cueway preset or Theme Studio palette in Themes (and pick Auto, Solid, Mica, Mica Alt, Acrylic, or HyperGlass window materials) or click the RustyFiles tile to return to live sync.\n\nNetwork: The RustyFiles edition never checks for updates or downloads files on its own—updates are managed exclusively by rustyfiles. It binds a loopback-only WebSocket server on 127.0.0.1:47621 (accepting only browser extension origins) for the optional Cueway Companion browser extension. External browser links are opened only when you click an extension store button in Settings.\n\nBrowser session scanning: To detect open tabs without Cueway Companion, Cueway can read local Chromium (Sessions) and Firefox/Gecko (recovery.jsonlz4) session files, which contain the URLs and titles of open tabs. Only tabs from supported sites (or tabs actively playing audio in Firefox-based browsers) are retained in memory, and no browsing data leaves your computer. Enabled by default and can be turned off anytime in Settings > Scan browser sessions; turning it off stops all session file reads and clears session-scan caches while Cueway Companion continues to work independently.",
       "usage": "Install Cueway, then click Open. Start playback in your media apps and reorder their priority in the main window or by dragging cards in the system tray flyout. Left-click the tray icon for quick controls, double-click to open the full panel, or right-click for lock, sleep timer, and settings. For individual browser tab control, optionally install Cueway Companion from Settings > Browser Extension. Windows startup is off by default and can be enabled in Settings > System & Startup. Settings are stored in %APPDATA%\\Cueway\\cueway_state.json and preserved across updates.",
       "screenshots": [
-        "https://raw.githubusercontent.com/mr-glemsi/Cueway/v1.7.8/Assets/preview.png",
-        "https://raw.githubusercontent.com/mr-glemsi/Cueway/v1.7.8/Assets/preview-apps.png",
-        "https://raw.githubusercontent.com/mr-glemsi/Cueway/v1.7.8/Assets/preview-themes.png"
+        "https://raw.githubusercontent.com/mr-glemsi/Cueway/v1.7.9/Assets/preview.png",
+        "https://raw.githubusercontent.com/mr-glemsi/Cueway/v1.7.9/Assets/preview-apps.png",
+        "https://raw.githubusercontent.com/mr-glemsi/Cueway/v1.7.9/Assets/preview-themes.png"
       ],
       "locales": {
         "tr": {
           "summary": "Medya tuşlarını tercih ettiğiniz oynatıcıya yönlendirin; uygulama ve tarayıcı sekmesi bazlı sesi kontrol edin.",
-          "description": "Cueway, Windows medya oynatıcıları ve tekil tarayıcı sekmeleri için net bir öncelik sırası belirlemenizi sağlar; böylece Oynat/Duraklat, Sonraki ve Önceki tuşları her zaman istediğiniz oynatıcıyı kontrol eder. Uygulama ve sekme bazlı ses kaydırıcıları, medya hedefi kilitleme, akıllı ses kısma (başka oynatıcı veya mikrofon aktifken), otomatik duraklatma/devam ettirme, hızlı sistem tepsisi kontrolleri, uygulama bazlı ses çıkış cihazı değiştirme, kulaklık kopma koruması, tam ekran oyun koruması, uyku zamanlayıcısı ve özelleştirilebilir genel kısayollar sunar. Düşük kaynak tüketimi için .NET 10 Native AOT ile derlenmiştir.\n\nGörünüm: rustyfiles'ın look.json dosyasını canlı takip eder (açık, koyu ve saf siyah tema, renk paleti, vurgu rengi, arayüz yazı tipi, metin boyutu, 13 desteklenen dil ve rf-glass üzerinden Mica, Mica Alt, Acrylic, Solid ve HyperGlass pencere materyalleri). HyperGlass efekti yalnızca yerel çizim için pencere arkasındaki ekranı okur; hiçbir ekran görüntüsü saklanmaz veya gönderilmez. Temalar sekmesinde ilk kart olan RustyFiles kartı varsayılan olarak canlı senkronize gelir; dilediğinizde diğer Cueway temalarına veya Theme Studio'ya geçebilir ve Pencere Materyali çubuğundan (Otomatik, Solid, Mica, Mica Alt, Acrylic, HyperGlass) istediğiniz materyali seçebilirsiniz.\n\nAğ: RustyFiles sürümü kendi kendine güncelleme kontrolü yapmaz veya dosya indirmez; güncellemeler tamamen rustyfiles tarafından yönetilir. İsteğe bağlı Cueway Companion tarayıcı eklentisi için yalnızca yerel 127.0.0.1:47621 WebSocket sunucusu (yalnızca eklenti kökenlerine izin vererek) çalıştırır. Harici mağaza bağlantıları yalnızca Ayarlar'da ilgili eklenti düğmesine tıkladığınızda tarayıcınızda açılır.\n\nTarayıcı oturumu taraması: Cueway, Cueway Companion olmadan açık sekmeleri algılamak için açık sekmelerin adreslerini ve başlıklarını içeren yerel Chromium (Sessions) ve Firefox/Gecko (recovery.jsonlz4) oturum dosyalarını okur. Yalnızca desteklenen sitelere ait sekmeler (veya Firefox tabanlı tarayıcılarda aktif ses çalan sekmeler) bellekte tutulur ve hiçbir tarama verisi bilgisayarınızdan dışarı gönderilmez.",
+          "description": "Cueway, Windows medya oynatıcıları ve tekil tarayıcı sekmeleri için net bir öncelik sırası belirlemenizi sağlar; böylece Oynat/Duraklat, Sonraki ve Önceki tuşları her zaman istediğiniz oynatıcıyı kontrol eder. Uygulama ve sekme bazlı ses kaydırıcıları, medya hedefi kilitleme, akıllı ses kısma (başka oynatıcı veya mikrofon aktifken), otomatik duraklatma/devam ettirme, hızlı sistem tepsisi kontrolleri, uygulama bazlı ses çıkış cihazı değiştirme, kulaklık kopma koruması, tam ekran oyun koruması, uyku zamanlayıcısı ve özelleştirilebilir genel kısayollar sunar. Düşük kaynak tüketimi için .NET 10 Native AOT ile derlenmiştir.\n\nGörünüm: rustyfiles'ın look.json dosyasını canlı takip eder (açık, koyu ve saf siyah tema, renk paleti, vurgu rengi, arayüz yazı tipi, metin boyutu, 13 desteklenen dil ve rf-glass üzerinden Mica, Mica Alt, Acrylic, Solid ve HyperGlass pencere materyalleri). HyperGlass efekti yalnızca yerel çizim için pencere arkasındaki ekranı okur; hiçbir ekran görüntüsü saklanmaz veya gönderilmez. Temalar sekmesinde ilk kart olan RustyFiles kartı varsayılan olarak canlı senkronize gelir; dilediğinizde diğer Cueway temalarına veya Theme Studio'ya geçebilir ve Pencere Materyali çubuğundan (Otomatik, Solid, Mica, Mica Alt, Acrylic, HyperGlass) istediğiniz materyali seçebilirsiniz.\n\nAğ: RustyFiles sürümü kendi kendine güncelleme kontrolü yapmaz veya dosya indirmez; güncellemeler tamamen rustyfiles tarafından yönetilir. İsteğe bağlı Cueway Companion tarayıcı eklentisi için yalnızca yerel 127.0.0.1:47621 WebSocket sunucusu (yalnızca eklenti kökenlerine izin vererek) çalıştırır. Harici mağaza bağlantıları yalnızca Ayarlar'da ilgili eklenti düğmesine tıkladığınızda tarayıcınızda açılır.\n\nTarayıcı oturumu taraması: Cueway, Cueway Companion olmadan açık sekmeleri algılamak için açık sekmelerin adreslerini ve başlıklarını içeren yerel Chromium (Sessions) ve Firefox/Gecko (recovery.jsonlz4) oturum dosyalarını okuyabilir. Yalnızca desteklenen sitelere ait sekmeler (veya Firefox tabanlı tarayıcılarda aktif ses çalan sekmeler) bellekte tutulur ve hiçbir tarama verisi bilgisayarınızdan dışarı gönderilmez. Varsayılan olarak açıktır ve Ayarlar > Tarayıcı oturumlarını tara üzerinden istenildiği zaman kapatılabilir; kapatıldığında tüm oturum dosyası okumaları durur ve tarama önbellekleri temizlenir, Cueway Companion eklentisi bağımsız olarak çalışmaya devam eder.",
           "usage": "Cueway'i yükleyin ve Aç'a tıklayın. Medya uygulamalarınızda oynatmayı başlatın ve ana pencerede ya da tepsi açılır penceresinde kartları sürükleyerek öncelik sırasını belirleyin. Hızlı kontrol için tepsi simgesine sol tıklayın, ana panel için çift tıklayın veya kilit, uyku zamanlayıcısı ve ayarlar için sağ tıklayın. Tekil tarayıcı sekmesi kontrolü için Ayarlar > Tarayıcı Eklentisi bölümünden isteğe bağlı Cueway Companion eklentisini kurabilirsiniz. Windows başlangıcı varsayılan olarak kapalıdır ve Ayarlar > Sistem ve Başlangıç'tan etkinleştirilebilir. Ayarlar %APPDATA%\\Cueway\\cueway_state.json dosyasında saklanır ve güncellemelerde korunur."
         }
       }
@@ -1321,6 +1321,35 @@
           "summary": "Visor de fotos y vídeos pequeño y rápido"
         }
       }
+    },
+    {
+      "id": "toolbx-plus",
+      "name": "toolbx+",
+      "version": "0.6.0",
+      "license": "MIT",
+      "by": "community",
+      "author": "UCursor",
+      "experimental": true,
+      "source": "https://github.com/UCursor/toolbx-plus",
+      "files": {
+        "x64": {
+          "url": "https://github.com/UCursor/toolbx-plus/releases/download/v0.6.0/toolbx-plus-0.6.0-x64.zip",
+          "sha256": "c36ac7156395198ffdd75765163cb703092ce74e72b8fe2024b097e67bc66123",
+          "size": 536291
+        }
+      },
+      "uninstall": "--uninstall",
+      "icon": "https://raw.githubusercontent.com/UCursor/toolbx-plus/v0.6.0/assets/toolbx-plus-256.png",
+      "summary": "Offline color picker, UI-wrapping screen ruler, smooth screen zoom, hold-key shortcut guide, and app launcher for rustyfiles.",
+      "description": "A fast, lightweight, 100% offline native Rust utility add-on for rustyfiles. Includes an exact 1:1 color picker with wheel zoom and format cycling, a UI Automation screen ruler that wraps elements and measures point-to-point distances, smooth fixed-point bilinear whole-screen zoom, a translucent Ctrl/Alt hold shortcut guide showing Windows and toolbx+ shortcuts, and a searchable Start Menu app launcher with real icons. Follows rustyfiles' look.json live (Dark, Light, Black, Mica, Acrylic, Glass, accent, and font) with zero network calls, zero telemetry, and no WebView runtime.",
+      "usage": "Install it and open it from rustyfiles or the tray icon. Defaults: Alt+Q Color Picker, Alt+W Screen Ruler, Alt+E Screen Zoom, Alt+D App Launcher. Every shortcut can be rebound or turned off individually. Hold Ctrl or Alt without moving the mouse to view the shortcut guide; moving the mouse cancels it immediately. --uninstall removes the start-with-Windows entry and Start Menu shortcut; add --purge to remove saved data.",
+      "screenshots": [
+        "https://raw.githubusercontent.com/UCursor/toolbx-plus/v0.6.0/assets/screenshots/onboarding.png",
+        "https://raw.githubusercontent.com/UCursor/toolbx-plus/v0.6.0/assets/screenshots/tools.png",
+        "https://raw.githubusercontent.com/UCursor/toolbx-plus/v0.6.0/assets/screenshots/picker.png",
+        "https://raw.githubusercontent.com/UCursor/toolbx-plus/v0.6.0/assets/screenshots/appearance.png",
+        "https://raw.githubusercontent.com/UCursor/toolbx-plus/v0.6.0/assets/screenshots/shortcuts.png"
+      ]
     }
   ]
 }

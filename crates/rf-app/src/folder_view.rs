@@ -7249,7 +7249,10 @@ impl FolderView {
             !e.is_dir() && matches!(icons::category(e), icons::Category::Image | icons::Category::Video)
         };
         let aspect = |vi: usize| aspects.get(&entries[visible[vi] as usize].name).copied().unwrap_or(1.);
-        let l = std::rc::Rc::new(photos::layout(&sections, self.visible.len(), is_pic, aspect, width.floor(), target));
+        let by_name = !self.props.sort_active() && matches!(self.sort.key, SortKey::Name | SortKey::Path);
+        let folders_first = self.sort.dirs_first && (by_name || !rf_core::sort::folders_first_by_name_only());
+        let leading_folder = |vi: usize| folders_first && entries[visible[vi] as usize].is_dir();
+        let l = std::rc::Rc::new(photos::layout(&sections, self.visible.len(), leading_folder, is_pic, aspect, width.floor(), target));
         self.photo_layout = Some((key, l.clone()));
         l
     }

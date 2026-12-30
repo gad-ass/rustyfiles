@@ -870,6 +870,13 @@ impl FolderView {
             }
             None => {}
         }
+        // a server's share, in the short menu too: Windows' own window with the address filled in (issue 1666)
+        if single_dir && let Some(share) = rf_win::network::share_root(&target_dir) {
+            v.push(Item::action(t!("Ağ sürücüsüne bağlan…"), icon(L::Network), move |w, _| {
+                let (owner, share) = (crate::workspace::Workspace::hwnd(w).unwrap_or(0), share.clone());
+                std::thread::spawn(move || rf_win::network::map_share_dialog(owner, &share));
+            }));
+        }
         // a folder of the user's own in the sidebar's Drives section (issue 408)
         if full && single_dir && crate::archive_view::split(&target_dir).is_none() && target_dir.parent().is_some() {
             let d = target_dir.clone();

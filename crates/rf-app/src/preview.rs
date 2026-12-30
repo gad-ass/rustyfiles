@@ -297,7 +297,10 @@ struct PlayerUi {
     /// Play was pressed at least once: a video now shows in the host window.
     started: bool,
     video: Option<RdVideo>,
+    /// The sound our own player plays now (see `own_sound`); let go while it is paused.
+    sound: Option<crate::sound_helper::Playing>,
     /// rustdecoder cannot play this video (the graphics card does not decode it, say): Windows' own player does, as in DirectLook.
+    /// The same for a sound our own player could not begin.
     mf: bool,
     failed: bool,
     /// The video's screen rect last sent to the host.
@@ -313,7 +316,7 @@ struct PlayerUi {
 impl PlayerUi {
     /// Whether this plays in the preview host (audio, and a video of Windows' player), not in a window of its own.
     fn in_host(&self) -> bool {
-        self.started && (self.rect.is_none() || self.mf)
+        self.started && (self.mf || (self.rect.is_none() && !own_sound(&self.path)))
     }
 
     /// Leaves the file to Windows' player: the next frame starts it in the same place.
@@ -336,6 +339,23 @@ impl PlayerUi {
         self._poll = None;
     }
 }
+
+/// Whether a sound is played by our own player (in its helper process) and not by Windows'.
+///
+/// WHY (issue 8090): Windows plays OGG only with the Web Media Extensions, which Windows LTSC comes without. Play did nothing there,
+/// while the same file played in DirectLook, which has always used our player.
+fn own_sound(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("ogg") || e.eq_ignore_ascii_case("opus"))
+}
+
+/// Where (0 to 1) a sound of our own player goes on from: not from the end, there it starts over.
+fn sound_from(position: f64, duration: f64) -> Option<f32> {
+    let place = position / duration;
+    (duration > 0.0 && place > 0.0 && place < SOUND_END).then_some(place as f32)
+}
+
+/// From here on a sound has played to its end.
+const SOUND_END: f64 = 0.999;
 
 /// A screen rectangle as the preview host takes it.
 #[cfg(windows)]
@@ -1529,7 +1549,7 @@ impl Preview {
         let Some((path, _)) = self.target.clone() else { return };
         let Some(media) = self.real_of(&path) else { return };
         let resume_at = self.resume.as_ref().filter(|r| r.0 == path).map(|r| r.1);
-        let pl = self.player.get_or_insert_with(|| PlayerUi { path: path.clone(), started: false, video: None, mf: false, failed: false, rect: None, state: None, bar: Default::default(), resume_at, _poll: None });
+        let pl = self.player.get_or_insert_with(|| PlayerUi { path: path.clone(), started: false, video: None, sound: None, mf: false, failed: false, rect: None, state: None, bar: Default::default(), resume_at, _poll: None });
         if video && !pl.mf {
             if let Some(player) = &pl.video {
                 player.toggle();
@@ -1538,6 +1558,27 @@ impl Preview {
                 pl.started = true;
                 pl.failed = false;
             }
+            cx.notify();
+            return;
+        }
+        if !video && !pl.mf && own_sound(&path) {
+            if pl.sound.take().is_some() {
+                // (the helper lets the file go; Play opens it again at this place)
+                if let Some(st) = pl.state.as_mut() {
+                    st.playing = false;
+                }
+                pl._poll = None;
+                cx.notify();
+                return;
+            }
+            let left = self.resume.as_ref().filter(|r| r.0 == path).map(|r| (r.1, r.2));
+            let from = pl.state.map(|s| (s.position, s.duration)).or(left).and_then(|(at, len)| sound_from(at, len));
+            pl.started = true;
+            pl.sound = crate::sound_helper::play(media.clone(), 1.0);
+            if let (Some(sound), Some(place)) = (&pl.sound, from) {
+                sound.seek(place);
+            }
+            self.poll_sound(media, owner, cx);
             cx.notify();
             return;
         }
@@ -1553,6 +1594,70 @@ impl Preview {
             rf_win::preview_host::begin_show(owner);
             rf_win::sta::run_preview(move |_| rf_win::preview_host::media_play_from(owner, &media, None, from));
         }
+        self.poll_host(cx);
+        cx.notify();
+    }
+
+    /// Follows our own player's sound for the bar and the time, until it stops.
+    fn poll_sound(&mut self, media: PathBuf, owner: isize, cx: &mut Context<Self>) {
+        const EVERY: std::time::Duration = std::time::Duration::from_millis(100);
+        /// A file that has not begun after this many looks (5 s) is left to Windows' player.
+        const LOOKS: u32 = 50;
+        let Some(pl) = self.player.as_mut() else { return };
+        pl._poll = Some(cx.spawn(async move |this, cx| {
+            let mut waited = 0u32;
+            loop {
+                cx.background_executor().timer(EVERY).await;
+                let media = media.clone();
+                let alive = this.update(cx, |pv, cx| {
+                    let Some(pl) = pv.player.as_mut() else { return false };
+                    let Some(sound) = &pl.sound else {
+                        // (the helper's thread could not be started)
+                        pl._poll = None;
+                        pv.sound_to_windows(media, owner, cx);
+                        return false;
+                    };
+                    let begun = sound.place().map(|place| (f64::from(place), f64::from(sound.seconds())));
+                    let over = sound.over();
+                    let before = pl.state;
+                    let mut goes_on = !over;
+                    match begun {
+                        Some((place, seconds)) => {
+                            goes_on &= place < SOUND_END;
+                            pl.state = Some(rf_win::preview_host::MediaState { playing: goes_on, position: place * seconds, duration: seconds });
+                        }
+                        None => {
+                            waited += 1;
+                            goes_on &= waited < LOOKS;
+                        }
+                    }
+                    if !goes_on {
+                        pl.sound = None;
+                        pl._poll = None; // drops this task after the update
+                    }
+                    if pl.state != before || !goes_on {
+                        cx.notify();
+                    }
+                    if !goes_on && begun.is_none() {
+                        pv.sound_to_windows(media, owner, cx);
+                    }
+                    goes_on
+                });
+                if !matches!(alive, Ok(true)) {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// Our own player could not begin this sound: Windows' player gets it, as it did before there was a choice.
+    fn sound_to_windows(&mut self, media: PathBuf, owner: isize, cx: &mut Context<Self>) {
+        let Some(pl) = self.player.as_mut() else { return };
+        log::info!("preview: our own player did not begin this sound; Windows' player is asked");
+        pl.mf = true;
+        let from = pl.resume_at.take();
+        rf_win::preview_host::begin_show(owner);
+        rf_win::sta::run_preview(move |_| rf_win::preview_host::media_play_from(owner, &media, None, from));
         self.poll_host(cx);
         cx.notify();
     }
@@ -1807,6 +1912,10 @@ impl Preview {
                             if let Some(pl) = this.player.as_mut().filter(|pl| pl.started) {
                                 if let Some(player) = &pl.video {
                                     player.seek_fraction(f);
+                                } else if let Some(sound) = &pl.sound {
+                                    sound.seek(f as f32);
+                                } else if own_sound(&pl.path) && !pl.mf {
+                                    // (paused: Play goes on from the place set below)
                                 } else if !video || pl.mf {
                                     rf_win::sta::run_preview(move |_| rf_win::preview_host::media_seek(f));
                                 }
@@ -3601,6 +3710,13 @@ mod tests {
     #[test]
     fn a_file_stopped_part_way_goes_on_from_there_and_one_at_either_end_starts_over() {
         assert_eq!(left_at(95.5, 240.0), Some(95.5));
+        // a sound of our own player goes on from its place, and starts over at its end
+        assert_eq!(super::sound_from(60.0, 240.0), Some(0.25));
+        assert_eq!(super::sound_from(240.0, 240.0), None);
+        assert_eq!(super::sound_from(0.0, 240.0), None);
+        assert_eq!(super::sound_from(0.0, 0.0), None);
+        assert!(super::own_sound(std::path::Path::new("a.OGG")) && super::own_sound(std::path::Path::new("a.opus")));
+        assert!(!super::own_sound(std::path::Path::new("a.mp3")) && !super::own_sound(std::path::Path::new("ogg")));
         assert_eq!(left_at(1.0, 240.0), None, "it had hardly begun");
         assert_eq!(left_at(239.0, 240.0), None, "it was at its end");
         assert_eq!(left_at(240.0, 240.0), None);

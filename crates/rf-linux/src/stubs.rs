@@ -951,6 +951,9 @@ pub mod network {
     /// Linux: the network places GVfs has connected ("docs on nas"), in the sidebar's Network section.
     pub fn network_shortcuts() -> Vec<(String, PathBuf)> { [crate::gvfs::mounts(), crate::kio::mounts()].concat() }
     pub fn map_drive_dialog(_owner: isize) {}
+    pub fn map_share_dialog(_owner: isize, _share: &str) {}
+    /// Windows' `\\server\share`: a path here is never one.
+    pub fn share_root(_p: &Path) -> Option<String> { None }
     pub fn disconnect_drive_dialog(_owner: isize) {}
     /// The Windows windows the Network menu starts. Linux has none of them: the menu's items do nothing here.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
