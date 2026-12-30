@@ -653,6 +653,16 @@ final class FileTableView: NSTableView, NSServicesMenuRequestor {
     }
     private(set) var hoveredRow = -1
 
+    // a drag that went elsewhere, or was given up, no longer opens the folder it last rested on
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        super.draggingExited(sender)
+        list?.cancelSpringLoad()
+    }
+    override func draggingEnded(_ sender: NSDraggingInfo) {
+        // (no super: NSTableView does not have it, and calling it ends the app)
+        list?.cancelSpringLoad()
+    }
+
     override func keyDown(with event: NSEvent) {
         if list?.handleKey(event) == true { return }
         super.keyDown(with: event)

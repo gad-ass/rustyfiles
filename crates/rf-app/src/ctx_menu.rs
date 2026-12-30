@@ -71,6 +71,51 @@ pub(crate) fn find_bridge() {
     }
 }
 
+/// The add-on RustyTree's id in `addons.json`, and the name of the key it writes for "Scan with RustyTree" in Windows' menu, which
+/// is that entry's verb (told by it: the entry's text is in RustyTree's language).
+const RUSTYTREE: &str = "rustytree";
+
+static HAS_RUSTYTREE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Looks whether RustyTree is installed: at the start and after an add-on came or went, so that a menu does not ask the disk for it
+/// while it opens. Reads a file: call it off the interface thread.
+pub(crate) fn find_rustytree() {
+    HAS_RUSTYTREE.store(crate::addons::installed(RUSTYTREE).is_some(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the menu of the folder or drive `dir` has our "Scan with RustyTree" row. (The caller knows about archives.)
+pub(crate) fn scans_with_rustytree(dir: &std::path::Path, cx: &App) -> bool {
+    rustytree_row_wanted(cx.global::<crate::settings::Settings>().menu.rustytree, HAS_RUSTYTREE.load(std::sync::atomic::Ordering::Relaxed), dir)
+}
+
+/// Not for a folder on an FTP site or a server's list of shares: neither is a folder RustyTree could read.
+fn rustytree_row_wanted(on: bool, installed: bool, dir: &std::path::Path) -> bool {
+    on && installed && !rf_win::ftp::is_remote(dir) && rf_win::network::server_root(dir).is_none()
+}
+
+/// "Scan with RustyTree": the add-on, started on `dir`.
+pub(crate) fn rustytree_row(dir: &std::path::Path) -> Item {
+    let dir = dir.to_path_buf();
+    Item::action(t!("RustyTree ile tara"), icon(L::LayoutPanelLeft), move |_, cx| {
+        let dir = dir.clone();
+        cx.spawn(async move |cx| {
+            // (asked now, not kept from before: an update of the add-on moves its program)
+            let Some(exe) = cx.background_spawn(async { crate::addons::program(RUSTYTREE) }).await else {
+                log::warn!("rustytree: no program to start");
+                return;
+            };
+            // the folder is an argument of its own, so a space in it or the backslash of `D:\` needs no care
+            let _ = cx.update(|cx| crate::addons_page::start_program_with(exe, vec![dir], cx));
+        })
+        .detach();
+    })
+}
+
+/// Whether `it` is the entry RustyTree itself puts in Windows' menu: left out of "Show more options" where our own row stands.
+fn is_rustytree_entry(it: &ShellItem) -> bool {
+    it.verb.eq_ignore_ascii_case(RUSTYTREE)
+}
+
 #[cfg(windows)]
 fn bridge_file(items: &[PathBuf], single_dir: bool, in_archive: bool) -> Option<&PathBuf> {
     let [file] = items else { return None };
@@ -336,6 +381,8 @@ impl FolderView {
         // Our own "Set as desktop background" stands for one picture: Windows' row of the same name goes then (issue 2007: both were
         // listed). With several pictures it stays, since Windows makes a slideshow of them and ours does not.
         let own_wallpaper = !background && items.len() == 1 && rf_win::fileactions::is_image(&items[0]);
+        // (as `items_menu` decides it: the row and the entry it replaces go together)
+        let own_scan = !background && items.len() == 1 && self.selected_is_single_dir() && scans_with_rustytree(&items[0], cx);
         let MenuJob { first: rx, later: rx_later, open_with: rx_ow } = job;
         let menu_weak = menu_view.downgrade();
         // "Open with" on its own thread (issue 2115, 2756): it must not wait for the menu job above.
@@ -431,6 +478,9 @@ impl FolderView {
                         shell.retain(|it| !(it.deferred.is_some() && it.verb.eq_ignore_ascii_case("openas")) && !(it.verb.eq_ignore_ascii_case("openas") && !it.children.is_empty()));
                         if own_wallpaper {
                             shell.retain(|it| !it.verb.eq_ignore_ascii_case("setdesktopwallpaper"));
+                        }
+                        if own_scan {
+                            shell.retain(|it| !is_rustytree_entry(it));
                         }
                         split_shell_items(&me, session, shell, background, &send_names, cx)
                     }
@@ -616,7 +666,8 @@ impl FolderView {
         let single_archive = items.len() == 1
             && !single_dir
             && cx.global::<crate::settings::Settings>().browse_archives
-            && ((items[0].exists() && crate::archive_view::is_browsable(&items[0]))
+            // (the name first: the disk was asked about every file right-clicked, and a sleeping share held the window for that)
+            && ((crate::archive_view::may_be_archive_name(&items[0]) && items[0].exists() && crate::archive_view::is_browsable(&items[0]))
                 || (in_archive && crate::archive_view::is_browsable_by_name(&items[0])));
         let has_files = !self.selected_is_single_dir() || items.len() > 1;
         let target_dir = if single_dir { items[0].clone() } else { dir.to_path_buf() };
@@ -801,6 +852,10 @@ impl FolderView {
                 cx.emit(FolderEvent::OpenInNewTab(Location::DiskUsage(d.clone())))
             })));
         }
+        // (in the short menu too: whoever installs the add-on wants it at hand, and its own entry was a submenu away)
+        if single_dir && !in_archive && scans_with_rustytree(&target_dir, cx) {
+            v.push(rustytree_row(&target_dir));
+        }
         #[cfg(windows)]
         v.extend(pin_to_start_row(me, items, single_dir, in_archive, cx));
         match pin_kind(items, single_dir).filter(|_| mp.pin) {
@@ -911,7 +966,7 @@ impl FolderView {
                         }
                     });
                 }));
-            } else if rf_win::fileactions::is_runnable(&p) && !in_archive {
+            } else if !in_archive && (rf_win::fileactions::is_runnable(&p) || rf_win::fileactions::is_program_shortcut(&p)) {
                 let run = move |_: &mut Window, _: &mut App| {
                     let p = p.clone();
                     rf_win::sta::run(move |owner| {
@@ -1233,6 +1288,9 @@ impl FolderView {
             v.push(Item::action(t!("Disk kullanımını göster"), icon(L::ChartPie), act(me, move |_, _, cx| {
                 cx.emit(FolderEvent::OpenInNewTab(Location::DiskUsage(d.clone())))
             })));
+        }
+        if !in_archive && !shares && !self.is_search() && scans_with_rustytree(dir, cx) {
+            v.push(rustytree_row(dir));
         }
         let show_hidden = self.filter.show_hidden;
         if mp.show_hidden {
@@ -1629,6 +1687,7 @@ impl FolderView {
                         icon(L::Files),
                         act(&me, |v, _, cx| v.select_same_type(cx)),
                     )
+                    .hint(crate::keymap_editor::given_keys("SelectSameType", cx))
                     .enabled(!none)),
                     ("", Item::Separator),
                     ("props", Item::action(
@@ -1681,6 +1740,7 @@ impl FolderView {
                     v.push(Item::action(t!("Alt klasörler için varsayılan yap"), icon(L::FolderTree), act(&me, |v, _, cx| v.make_folder_default(cx))));
                     if let Some(p) = self.location().path() {
                         if crate::layouts::own_default(p, cx).is_some() {
+                            v.push(Item::action(t!("Varsayılanı alt klasörlerde kullan"), icon(L::CopyCheck), act(&me, |v, window, cx| v.reset_subfolder_layouts(window, cx))));
                             v.push(Item::action(t!("Klasör varsayılanını kaldır"), icon(L::FolderX), act(&me, |v, _, cx| v.remove_folder_default(cx))));
                         }
                     }
@@ -1797,7 +1857,7 @@ fn select_items(me: &Me, has_selection: bool, compared: bool, cx: &App) -> Vec<I
         Item::action(t!("Hiçbirini seçme"), icon(L::Square), act(me, |v, _, cx| v.select_no_items(cx))).enabled(has_selection),
         Item::action(t!("Seçimi tersine çevir"), icon(L::ArrowLeftRight), act(me, |v, _, cx| v.invert_selected_items(cx))),
         // (discussion 906)
-        Item::action(t!("Aynı türdekileri seç"), icon(L::Files), act(me, |v, _, cx| v.select_same_type(cx))).enabled(has_selection),
+        Item::action(t!("Aynı türdekileri seç"), icon(L::Files), act(me, |v, _, cx| v.select_same_type(cx))).hint(crate::keymap_editor::given_keys("SelectSameType", cx)).enabled(has_selection),
     ];
     if compared {
         v.push(Item::action(t!("Farklı olanları seç"), icon(L::ListChecks), act(me, |v, _, cx| v.select_compare_differences(cx))));
@@ -2941,6 +3001,95 @@ fn without_name(title: &str, name: &str, mark: char) -> Option<String> {
     (from > 0).then(|| out + &title[from..])
 }
 
+/// Match hidden commands in the classic Windows menu with the same keys as the Fluent menu (issue 2081).
+pub(crate) fn native_hidden_filter(
+    prefs: &crate::settings::MenuPrefs,
+    items: &[PathBuf],
+    dir: &std::path::Path,
+) -> Option<Box<rf_win::ctxmenu::HiddenLabelFilter>> {
+    if prefs.hidden_commands.is_empty() {
+        return None;
+    }
+    let hidden: Vec<String> = prefs.hidden_commands.iter()
+        .map(|key| native_menu_key(&plain_title(rf_win::ctxmenu::readable_label(key))))
+        .collect();
+    let names = variable_names(items, dir);
+    Some(Box::new(move |raw| {
+        let (title, _, _) = rf_win::ctxmenu::parse_label(raw);
+        if title.is_empty() {
+            return false;
+        }
+        // As in is_hidden_command, also try the whole caption: its words might happen to be
+        // the selected file's name (e.g. "Include in library" for a folder called "library").
+        hidden.contains(&native_menu_key(&command_key(&title, &names).0))
+            || hidden.contains(&native_menu_key(&plain_title(&title)))
+    }))
+}
+
+/// Shell and packaged implementations sometimes use different dash glyphs and spacing (including
+/// the non-breaking spaces used by Windows). Match the same words, not substrings or a stale
+/// punctuation variant of the saved key.
+fn native_menu_key(key: &str) -> String {
+    key.chars()
+        .map(|c| match c {
+            '\u{2010}'..='\u{2014}' => '-',
+            _ => c,
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(test)]
+mod native_hidden_filter_tests {
+    use super::{command_key, native_hidden_filter, variable_names};
+    use crate::settings::MenuPrefs;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn classic_native_labels_use_existing_hidden_command_keys() {
+        let dir = Path::new("C:/test-folder");
+        let items = [PathBuf::from("C:/test-folder/new.zip")];
+        let saved_names = variable_names(&[PathBuf::from("C:/test-folder/old.zip")], dir);
+        let mut prefs = MenuPrefs::default();
+        assert!(native_hidden_filter(&prefs, &items, dir).is_none());
+        prefs.hidden_commands = vec![
+            command_key("MediaInfo", &[]).0,
+            command_key("TreeSize Free...", &[]).0,
+            command_key("Compress to old.zip", &saved_names).0,
+            "move to onedrive - personal".into(),
+            "scan\u{202f}with defender".into(),
+        ];
+        let hide = native_hidden_filter(&prefs, &items, dir).unwrap();
+        assert!(hide("&MediaInfo\tCtrl+M"));
+        assert!(hide("TREESIZE FREE..."));
+        assert!(hide("Compress to new.zip"));
+        assert!(hide("Move to OneDrive \u{2013} Personal"));
+        assert!(hide("Scan with Defender..."));
+        assert!(!hide("Move to OneDrive \u{2013} Business"));
+        assert!(!hide("MediaInfo details"));
+        assert!(!hide("PowerShell 7"));
+        assert!(!hide("7-Zip"));
+        assert!(!hide(""));
+    }
+
+    #[test]
+    fn classic_native_labels_keep_whole_caption_fallback_and_legacy_names() {
+        let dir = Path::new("C:/test-folder");
+        let items = [PathBuf::from("C:/test-folder/library")];
+        let mut prefs = MenuPrefs::default();
+        prefs.hidden_commands = vec!["include in library".into(), "�� emeditor ��".into(), "restore previous versions".into()];
+        let hide = native_hidden_filter(&prefs, &items, dir).unwrap();
+        assert!(hide("Include in &library"));
+        assert!(hide("EmEditor"));
+        assert!(hide("�� EmEditor ��"));
+        assert!(hide("Restore previous versions"));
+        assert!(!hide("Open library"));
+        assert!(!hide("EmEditor settings"));
+    }
+}
+
 /// The programs' commands seen in menus since rustyfiles started (Settings › Menu lists them to be hidden): (plain name, name as
 /// shown, its menu), in plain name order.
 pub(crate) fn seen_commands() -> Vec<(String, String, CommandOrigin)> {
@@ -3502,8 +3651,8 @@ pub(crate) fn names_of_target(target: &ShellTarget) -> Vec<String> {
 }
 
 /// Fills the "more" submenu of an open menu with the shell's items for `target` (sidebar,
-/// drives…); `me` receives "Rename" if the shell asks for it.
-pub fn load_shell_more(menu: WeakEntity<fluent_menu::MenuView>, target: ShellTarget, me: Me, cx: &mut App) {
+/// drives…); `me` receives "Rename" if the shell asks for it. `own_scan`: the menu has our "Scan with RustyTree" row.
+pub fn load_shell_more(menu: WeakEntity<fluent_menu::MenuView>, target: ShellTarget, own_scan: bool, me: Me, cx: &mut App) {
     let inline = !cx.global::<crate::settings::Settings>().menu.shell_submenu;
     // When shell extensions are listed inline, hold "more" back before `present_menu` runs (the popup waits up to
     // `SHELL_WAIT` whenever a "more" row is present), so a slow shell never flashes "Show more options" first.
@@ -3521,7 +3670,7 @@ pub fn load_shell_more(menu: WeakEntity<fluent_menu::MenuView>, target: ShellTar
             let pending = match r {
                 Ok((session, shell)) => {
                     let is_hidden = |it: &ShellItem| !it.verb.is_empty() && HIDDEN_VERBS.contains(&it.verb.to_ascii_lowercase().as_str());
-                    let keep: Vec<ShellItem> = shell.into_iter().filter(|it| !is_hidden(it)).collect();
+                    let keep: Vec<ShellItem> = shell.into_iter().filter(|it| !is_hidden(it) && !(own_scan && is_rustytree_entry(it))).collect();
                     let items = to_items(&me, session, &tidy(keep), cx);
                     Pending::Ready(Rc::new(without_hidden_commands(items, &cx.global::<crate::settings::Settings>().menu, &names)))
                 }
@@ -3579,7 +3728,7 @@ fn invoke_shell(me: &Me, session: u64, id: u32, cx: &mut App) {
             log::warn!("shell command: {e:#}");
         }
         // (a command of Windows' own changes the folder behind our back: as in `show_native_menu`)
-        let touched = matches!(r, Ok(MenuOutcome::Invoked(_))).then(|| dir.map(|d| crate::status_center::within(&[d]))).flatten();
+        let touched = matches!(r, Ok(MenuOutcome::Invoked(_) | MenuOutcome::NewFile(_))).then(|| dir.map(|d| crate::status_center::within(&[d]))).flatten();
         let _ = tx.send((r.ok(), touched));
     });
     let me = me.clone();
@@ -3602,6 +3751,12 @@ fn invoke_shell(me: &Me, session: u64, id: u32, cx: &mut App) {
                 // what the shell did on a device (a deletion, a new folder) isn't watched: list again
                 Ok(Some(MenuOutcome::Invoked(_) | MenuOutcome::Rename)) if shell_folder => v.refresh(cx),
                 Ok(Some(MenuOutcome::OpenLocation(target))) => v.show_location(&target, cx),
+                // New > Word document and the other kinds Windows makes: selected, and its rename box as for a text file (issue 7966).
+                // Not when the menu was another folder's, or this view went elsewhere meanwhile.
+                Ok(Some(MenuOutcome::NewFile(path))) if path.parent().is_some_and(|d| v.current_dir().is_some_and(|c| c == d)) => {
+                    let open_rename = crate::settings::starts_rename_after_create(cx.global::<crate::settings::Settings>());
+                    v.expect_new_item(path.file_name().map(|n| n.to_string_lossy().into_owned()), open_rename, cx);
+                }
                 _ => {}
             }
         });
@@ -4031,6 +4186,25 @@ mod move_to_tests {
 
 #[cfg(test)]
 mod shell_group_menu_tests {
+    #[test]
+    fn rustytree_gets_a_row_for_folders_it_can_read() {
+        let wanted = |on, installed, dir: &str| super::rustytree_row_wanted(on, installed, std::path::Path::new(dir));
+        assert!(wanted(true, true, r"C:\Demo\my folder"));
+        assert!(wanted(true, true, "D:\\"));
+        assert!(!wanted(false, true, r"C:\Demo"), "switched off in Settings");
+        assert!(!wanted(true, false, r"C:\Demo"), "not installed");
+        assert!(!wanted(true, true, "ftp://host/folder"));
+        assert!(!wanted(true, true, "sftp://host/folder"));
+    }
+
+    #[test]
+    fn rustytrees_own_entry_is_told_by_its_key_not_by_its_text() {
+        let item = |label: &str, verb: &str| super::ShellItem { id: 0, label: label.into(), hint: None, mnemonic: None, verb: verb.into(), icon: None, enabled: true, checked: false, separator: false, children: vec![], deferred: None };
+        assert!(super::is_rustytree_entry(&item("Przeskanuj w RustyTree", "RustyTree")));
+        assert!(!super::is_rustytree_entry(&item("Scan with RustyTree", "")));
+        assert!(!super::is_rustytree_entry(&item("Scan with RustyTree", "another")));
+    }
+
     #[test]
     fn inalterm_gets_a_row_of_its_own_only_when_it_is_not_the_terminal() {
         // (when it is the terminal chosen, the terminal row already is inalterm's: a second one doubled it, the user 2026-12-23)
