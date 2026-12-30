@@ -588,14 +588,14 @@ fn show_tab_drag_popup(
                         cx.global_mut::<TabDragPopupHost>().snapped = Some(snap);
                         return (TabDragStep::Noop, hwnd_keep);
                     }
-                    // Dragged away from the target tab bar: remove the temporary tab and bring back the floating pill.
+                    // Dragged away from the target tab bar: remove the temporary tab, whose place stays open while the pointer is over
+                    // that window, and bring back the floating pill (below, `shown` is off).
+                    let left = snap.ws.upgrade().filter(|_| snap.added);
                     revert_snapped_tab(snap, cx);
-                    let mon_scale = rf_win::window::scale_at_screen(c.0, c.1);
-                    let h = cx.global_mut::<TabDragPopupHost>();
-                    h.shown = true;
-                    h.last_cursor = Some(c);
-                    h.last_move = Some(now);
-                    return (TabDragStep::ShowPill(tab_drag_popup_rect(c, h.cursor_offset, h.pill, mon_scale)), 0);
+                    if let Some(ws) = left {
+                        let title = cx.global::<TabDragPopupHost>().title.clone();
+                        ws.update(cx, |ws, _| ws.tab_pulled_out(title));
+                    }
                 }
                 // 2. Floating pill over another RustyFiles window: snap into its tab bar, or highlight its body as a drop target.
                 let mut hovered_ws: Option<WeakEntity<Workspace>> = None;
@@ -638,6 +638,10 @@ fn show_tab_drag_popup(
                                         // Snap in at full size: the new-tab grow-from-28px animation looks choppy while dragging across slots.
                                         ws.tab_anim = None;
                                         let added = ws.tabs.len() > before;
+                                        if added {
+                                            // (in the place held open for it: that one closing beside it showed the tab twice)
+                                            ws.tab_landed();
+                                        }
                                         let tab_ix = if added {
                                             let ix = ws.tabs.len() - 1;
                                             let slot = want_slot.min(ix);
@@ -1881,6 +1885,7 @@ pub fn any_main_window(cx: &App) -> bool {
 }
 
 pub(crate) const WIN_E_ARG: &str = "--win-e";
+pub(crate) const NO_SESSION_ARG: &str = "--no-session";
 pub(crate) const WIN_E_PLACE: &str = "shell:MyComputerFolder";
 
 /// Where Win+E opens: the place File Explorer's own "Open File Explorer to" names (`Explorer\Advanced\LaunchTo`).
@@ -2633,6 +2638,8 @@ pub(crate) fn has_browser_window(cx: &App) -> bool {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum WindowStart {
     Default,
+    /// Open Home once without reading or replacing the saved tabs (issue 8143).
+    WithoutSession,
     At(Location),
     RestoreAndAdd(Location),
     /// A window that was open when rustyfiles restarted itself, as it was.
@@ -2643,6 +2650,28 @@ impl From<Option<Location>> for WindowStart {
     fn from(start: Option<Location>) -> Self {
         start.map_or(Self::Default, Self::At)
     }
+}
+
+struct OpeningTabs {
+    start: Option<Location>,
+    extra_tab: Option<Location>,
+    saved: Option<crate::settings::NamedSession>,
+    may_save: bool,
+}
+
+fn opening_tabs(start: WindowStart, prefs: &crate::settings::Settings, named: impl FnOnce() -> Option<crate::settings::NamedSession>) -> OpeningTabs {
+    let (start, extra_tab, saved, restart) = match start {
+        WindowStart::WithoutSession => return OpeningTabs { start: Some(Location::Home), extra_tab: None, saved: None, may_save: false },
+        WindowStart::Default => (None, None, named(), false),
+        WindowStart::At(loc) => (Some(loc), None, None, false),
+        WindowStart::RestoreAndAdd(loc) => (None, Some(loc), named(), false),
+        WindowStart::Saved(w) => (None, None, Some(w.session), true),
+    };
+    // A named session and a single requested place must not replace the saved tabs (issue 7521).
+    let continues = prefs.startup == crate::settings::StartupPref::Continue;
+    let had_saved = !prefs.session_tabs.is_empty();
+    let restored = restart || (start.is_none() && saved.is_none() && (extra_tab.is_some() || (continues && had_saved)));
+    OpeningTabs { start, extra_tab, saved, may_save: may_save_session(restored, had_saved, continues) }
 }
 
 pub(crate) fn can_restore_win_e_session(prefs: &crate::settings::Settings) -> bool {
@@ -2972,9 +3001,13 @@ fn route_ipc_step(msg: String, cx: &mut App) -> RouteStep {
         }
         return RouteStep::Done(true);
     }
+    if msg.trim() == NO_SESSION_ARG {
+        return RouteStep::Done(crate::open_main_window_in_front_with_start(WindowStart::WithoutSession, None, cx).is_some());
+    }
     if msg.trim() == rf_win::jumplist::NEW_WINDOW_ARG {
         let start = untargeted_launch_tab(cx.global::<crate::settings::Settings>());
-        return RouteStep::Done(crate::open_main_window_made(Some(start), None, None, cx));
+        // (in front: the taskbar's "New window" is asked while the other windows are minimized or behind another program, issue 8224)
+        return RouteStep::Done(crate::open_main_window_in_front(Some(start), cx).is_some());
     }
     // `rustyfiles --snip` while this one runs and no dock does (issue 2810): no window of ours comes forward for it
     if crate::snip::is_arg(Some(msg.trim())) {
@@ -3024,6 +3057,12 @@ fn route_ipc_step(msg: String, cx: &mut App) -> RouteStep {
     RouteStep::Done(route_ipc_with_startup_folder(msg, ours, None, cx))
 }
 
+/// Whether a request from outside is for one folder of the disk, by its path. A start with no folder (Win+E, the program again) is not,
+/// also when it opens the start folder of Settings: it asks for a new window.
+fn names_a_folder(msg: &str, loc: &Location) -> bool {
+    !names_no_folder(msg) && matches!(loc, Location::Path(_))
+}
+
 /// Finishes IPC launch routing using an already-resolved startup folder (zero UI-thread filesystem I/O).
 fn route_ipc_with_startup_folder(msg: String, ours: bool, startup_dir: Option<PathBuf>, cx: &mut App) -> bool {
     let (loc, select) = if msg.trim().is_empty() {
@@ -3035,14 +3074,20 @@ fn route_ipc_with_startup_folder(msg: String, ours: bool, startup_dir: Option<Pa
     if let Location::Path(p) = &loc {
         crate::launch_prefetch::start(p);
     }
-    // (with "open folders from other programs in a new window" on, no window takes it as a tab: issue 77)
-    let list = if cx.global::<crate::settings::Settings>().launch_in_new_window && !ours {
+    // (with "open folders from other programs in a new window" on, no window takes it as a tab: issue 77; the window that shows the
+    // folder already comes to the front instead of a second one for it: issue 7718)
+    let own_window = cx.global::<crate::settings::Settings>().launch_in_new_window && !ours;
+    let list = if own_window && !names_a_folder(&msg, &loc) {
         Vec::new()
     } else {
         cx.try_global::<OpenWorkspaces>().map(|g| g.0.clone()).unwrap_or_default()
     };
     for (handle, ws) in list.into_iter().rev() {
         let Some(ws) = ws.upgrade() else { continue };
+        let shown = if own_window { ws.read(cx).tab_showing(&loc, cx) } else { None };
+        if own_window && shown.is_none() {
+            continue;
+        }
         // a window whose close is already queued is going away: a tab opened in it would go with it
         if handle.update(cx, |_, window, _| going_away(crate::look::window::hwnd_of(window))).unwrap_or(false) {
             continue;
@@ -3061,7 +3106,10 @@ fn route_ipc_with_startup_folder(msg: String, ours: bool, startup_dir: Option<Pa
         let (target, sel) = (loc.clone(), select.clone());
         let ok = handle
             .update(cx, |_, window, cx| {
-                ws.update(cx, |w, cx| w.open_tab_beside(target, sel, true, window, cx));
+                ws.update(cx, |w, cx| match shown {
+                    Some(ix) => w.show_open_folder(ix, &target, sel, window, cx),
+                    None => w.open_tab_beside(target, sel, true, window, cx),
+                });
                 // In front, as Explorer's window comes: the request comes from another program (Win+E caught by the dock, the
                 // desktop, a download manager), so this program is not the one in front and a plain request to come forward was
                 // refused (issue 379). The switcher's way to the front tries harder and flashes the button at worst.
@@ -3409,6 +3457,17 @@ mod pane_card_tests {
     }
 }
 
+#[cfg(all(test, windows))]
+mod editor_start_tests {
+    /// Issue 8031: only a starter's console is hidden: a batch file's, and that of Sublime Text's `subl.exe`.
+    #[test]
+    fn a_batch_starter_is_told_from_a_program() {
+        assert!(super::hides_console(r"C:\x\code.cmd") && super::hides_console(r"C:\x\Subl.BAT"));
+        assert!(!super::hides_console(r"C:\x\nvim.exe") && !super::hides_console(r"C:\a.cmd\x.exe"));
+        assert!(super::hides_console(r"C:\Program Files\Sublime Text\subl.exe") && !super::hides_console(r"C:\Program Files\Sublime Text\sublime_text.exe"));
+    }
+}
+
 #[cfg(test)]
 mod duplicate_tab_tests {
     use super::duplicate_tabs;
@@ -3586,18 +3645,8 @@ impl Workspace {
                     None => input.read(cx).value().to_string(),
                 };
                 this.finish_address_edit();
-                if text.trim().to_lowercase().starts_with("shell:") {
-                    // resolve in the background (shell namespace), then navigate
-                    let t = text.trim().to_string();
-                    let work = cx.background_spawn(async move { rf_win::shell::resolve_shell_path(&t) });
-                    cx.spawn_in(window, async move |this, cx| {
-                        if let Some(p) = work.await {
-                            let _ = this.update_in(cx, |ws, window, cx| ws.navigate(Location::Path(p), window, cx));
-                        }
-                    })
-                    .detach();
-                    this.focus_active(window, cx);
-                    cx.notify();
+                if address_cmd::is_shell_name(&text) {
+                    this.enter_shell_name(text.trim().to_string(), window, cx);
                     return;
                 }
                 // a place as always; with the setting on, text that names no place is tried as a program (address_cmd.rs)
@@ -3620,9 +3669,9 @@ impl Workspace {
             _ => {}
         }));
         let filter_typed = |slot: usize| move |this: &mut Self, input: &Entity<InputState>, ev: &InputEvent, window: &mut Window, cx: &mut Context<Self>| match ev {
-            InputEvent::Change => {
+            InputEvent::Change | InputEvent::Composing => {
                 this.filter_arrow_used = false;
-                let q = input.read(cx).value().to_string();
+                let q = input.read(cx).search_text().to_string();
                 if let Some(tab) = this.filter_pane(slot, cx) {
                     // (the strip emptied because the tab's text is the search box's: that text stays)
                     if !q.is_empty() || tab.read(cx).query_by_filter {
@@ -3682,10 +3731,10 @@ impl Workspace {
                 this.run_search(q, window, cx);
                 return;
             }
-            if let InputEvent::Change = ev {
+            if ev.changes_search() {
                 // typing takes the list away, so its highlight goes with it
                 this.search_hist_sel = None;
-                let q = input.read(cx).value().to_string();
+                let q = input.read(cx).search_text().to_string();
                 if let Some(tab) = this.tabs.get(this.active).map(|t| t.view().clone()) {
                     // (the box emptied because the tab's text is the filter strip's: that text stays)
                     if !q.is_empty() || !tab.read(cx).query_by_filter {
@@ -3782,6 +3831,8 @@ impl Workspace {
             if window.is_window_active() {
                 // (a Ctrl let go in another program must not go on here: issue 6684)
                 rf_win::keys::let_go_of_stale_modifiers();
+                // (the bin may have been emptied elsewhere meanwhile: issue 7819)
+                crate::undo::forget_emptied(cx);
                 this.panes_shown_again(cx);
                 rf_win::dnd::sweep_drag_images();
                 if this.picker.is_none() {
@@ -3985,30 +4036,8 @@ impl Workspace {
             _perf_badge_poll: perf_badge_poll,
             _subs: { let mut s = subs; s.push(shelf_sub); s },
         };
-        // (tabs to open as they were: a window from before a restart, or a session asked for by name, see `open_named_session`)
-        let mut saved = None;
-        let restart_window = matches!(start, WindowStart::Saved(_));
-        let restore_and_add = matches!(start, WindowStart::RestoreAndAdd(_));
-        let (start, extra_tab) = match start {
-            WindowStart::Default => (None, None),
-            WindowStart::At(loc) => (Some(loc), None),
-            WindowStart::RestoreAndAdd(loc) => (None, Some(loc)),
-            WindowStart::Saved(w) => {
-                saved = Some(w.session);
-                (None, None)
-            }
-        };
-        if start.is_none() && saved.is_none() {
-            saved = PENDING_NAMED.lock().unwrap().take();
-        }
-        // (issue 7521) a named session and a single asked place are not the saved session: neither may write over it
-        let restored_saved = restart_window
-            || (restore_and_add && saved.is_none())
-            || (start.is_none()
-                && saved.is_none()
-                && prefs.startup == crate::settings::StartupPref::Continue
-                && !prefs.session_tabs.is_empty());
-        this.may_save_session = may_save_session(restored_saved, !prefs.session_tabs.is_empty(), prefs.startup == crate::settings::StartupPref::Continue);
+        let OpeningTabs { start, extra_tab, saved, may_save } = opening_tabs(start, &prefs, || PENDING_NAMED.lock().unwrap().take());
+        this.may_save_session = may_save;
         match (start, saved) {
             (Some(loc), _) => {
                 let select = START_SELECT.lock().unwrap().take();
@@ -4882,6 +4911,19 @@ impl Workspace {
         self.activate(ix, window, cx);
     }
 
+    /// Tab `ix`, which shows the folder `loc` already, comes to the front with that pane in use, and `select` selected in it.
+    fn show_open_folder(&mut self, ix: usize, loc: &Location, select: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(t) = self.tabs.get_mut(ix)
+            && t.view().read(cx).location() != loc
+        {
+            t.right_active = !t.right_active;
+        }
+        self.activate(ix, window, cx);
+        if let Some(name) = select {
+            self.active_tab().update(cx, |v, cx| v.select_now(name, cx));
+        }
+    }
+
     /// A tab that shows `loc` in one of its panes: the active one when it does, else the first.
     /// The tab (the one in front first) that shows `loc`, with This PC and Home taken for one place when `this_pc_opens_home` sends
     /// This PC to Home.
@@ -5572,7 +5614,7 @@ impl Workspace {
             Self::hide_window(window);
             self.save_session(window, cx);
             // (closing the window keeps its tabs for the next start; a tab that was closed itself is not one of them, issue 456)
-            if self.may_save_session {
+            if self.may_save_session && self.picker.is_none() {
                 cx.update_global::<crate::settings::Settings, _>(|s, _| forget_closed_session(s));
                 cx.global::<crate::settings::Settings>().save();
             }
@@ -6390,7 +6432,25 @@ impl Workspace {
         };
         // (the terminal commands are offered only where a terminal can start)
         let terminal = self.active_tab().read(cx).location().path().is_some_and(crate::ctx_menu::can_open_terminal);
+        let past = folders.clone();
         let pal = cx.new(|cx| CommandPalette::new(mode, folders, tabs, terminal, window, cx));
+        // The list opens at once with what is remembered; a folder moved or deleted since leaves it a moment later.
+        if !past.is_empty() {
+            let pal = pal.downgrade();
+            cx.spawn(async move |_, cx| {
+                let gone = cx
+                    .background_spawn(async move {
+                        let gone = crate::folder_history::gone(&past);
+                        crate::folder_history::forget_gone(&gone);
+                        gone
+                    })
+                    .await;
+                if !gone.is_empty() {
+                    let _ = pal.update(cx, |p, cx| p.leave_out(&gone, cx));
+                }
+            })
+            .detach();
+        }
         self._palette_sub = Some(cx.subscribe_in(&pal, window, |this, _, ev: &PaletteEvent, window, cx| {
             this.palette = None;
             this._palette_sub = None;
@@ -6471,9 +6531,13 @@ impl Workspace {
         match k {
             TcKey::Copy | TcKey::Move if dual && cx.global::<crate::settings::Settings>().tc_confirm_ops => {
                 let kind = if k == TcKey::Copy { rf_win::fileops::Transfer::Copy } else { rf_win::fileops::Transfer::Move };
-                let (paths, renaming) = view.update(cx, |v, _| {
-                    let paths = if v.location().cloud_address().is_some() { v.transfer_sources() } else { v.selection_paths() };
-                    (paths, v.renaming.is_some())
+                // (a phone's items have no path on a disk: the question takes them by their parsing names, as F5 without the question
+                // does, and lists them by the names the file list shows. With `selection_paths` alone the list of a phone's folder was
+                // empty, so the question never opened and F5 / F6 did nothing there)
+                let (paths, names, renaming) = view.update(cx, |v, _| {
+                    let paths = if v.location().cloud_address().is_some() || is_device_folder(v.location()) { v.transfer_sources() } else { v.selection_paths() };
+                    let names = v.transfer_names(&paths);
+                    (paths, names, v.renaming.is_some())
                 });
                 let target = self.other_pane(&view).and_then(|o| match o.read(cx).location() {
                     loc if loc.cloud_address().is_some() => loc.cloud_address().map(|p| p.to_string_lossy().into_owned()),
@@ -6481,7 +6545,7 @@ impl Workspace {
                     _ => None,
                 });
                 match target {
-                    Some(target) if !paths.is_empty() && !renaming => crate::tc_confirm::show_transfer(kind, paths, target, window, cx),
+                    Some(target) if !paths.is_empty() && !renaming => crate::tc_confirm::show_transfer(kind, paths, names, target, window, cx),
                     // (a phone's folder or a server in the other pane has no path for the box: copied or moved at once, as without
                     // the question, where F5 and F6 did nothing with the question on)
                     None if !renaming => view.update(cx, |v, cx| v.to_other_pane(kind, cx)),
@@ -7205,7 +7269,7 @@ impl Workspace {
         }
     }
 
-    fn hwnd(window: &Window) -> Option<isize> {
+    pub(crate) fn hwnd(window: &Window) -> Option<isize> {
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
         match HasWindowHandle::window_handle(window).ok()?.as_raw() {
             RawWindowHandle::Win32(w) => Some(w.hwnd.get()),
@@ -7431,7 +7495,7 @@ impl Workspace {
                 if !this.search_mode || this.active_tab().entity_id() != tab.entity_id() {
                     return;
                 }
-                let q = this.search.read(cx).value().trim().to_string();
+                let q = this.search.read(cx).search_text().trim().to_string();
                 // (one letter would walk the whole folder for almost every name in it)
                 if q.chars().count() == 1 {
                     return;
@@ -9091,7 +9155,10 @@ impl Workspace {
                         })
                         .await;
                         // an open Recycle Bin shows it empty (discussion 1257)
-                        let _ = cx.update(|cx| reload_bins(cx));
+                        let _ = cx.update(|cx| {
+                            reload_bins(cx);
+                            crate::undo::forget_emptied(cx);
+                        });
                     })
                     .detach();
                 });
@@ -9220,6 +9287,8 @@ impl Workspace {
             const PIN: u32 = 3;
             const DISK_USAGE: u32 = 4;
             let row = |id: u32, label: &str| rf_win::ctxmenu::ExtraItem { id, label: label.to_string(), enabled: true };
+            let mp = &cx.global::<crate::settings::Settings>().menu;
+            let hidden = crate::ctx_menu::native_hidden_filter(mp, std::slice::from_ref(&path), path.parent().unwrap_or(&path));
             let mut extra = if crate::ctx_menu::can_open_terminal(&path) {
                 let (open, admin) = crate::ctx_menu::terminal_labels();
                 vec![row(TERMINAL, open), row(TERMINAL_ADMIN, admin)]
@@ -9261,7 +9330,7 @@ impl Workspace {
                 if let Some(item) = usage.filter(|_| !rf_win::localized::is_network(&p2)) {
                     extra.push(item);
                 }
-                match rf_win::ctxmenu::show_for_one(owner, &p2, pos, true, &extra) {
+                match rf_win::ctxmenu::show_for_one(owner, &p2, pos, true, &extra, hidden.as_deref()) {
                     Ok(rf_win::ctxmenu::MenuOutcome::Custom(TERMINAL)) => crate::ctx_menu::open_terminal(p2.clone()),
                     Ok(rf_win::ctxmenu::MenuOutcome::Custom(TERMINAL_ADMIN)) => crate::ctx_menu::open_terminal_admin(p2.clone()),
                     Ok(rf_win::ctxmenu::MenuOutcome::Custom(id)) => {
@@ -9393,9 +9462,13 @@ impl Workspace {
         // Windows' own Map / Disconnect network drive, on a drive's row (discussion 1063: they were in the command palette only, and
         // were looked for here, as in File Explorer's This PC). Not on Linux, where there is no such window and the row did nothing.
         if !cfg!(target_os = "linux") && path.parent().is_none() {
-            items.push(Item::action(t!("Ağ sürücüsüne bağlan…"), MenuIcon::Lucide(L::Network), with(|_, _, w, _| {
+            items.push(Item::action(t!("Ağ sürücüsüne bağlan…"), MenuIcon::Lucide(L::Network), with(|_, p, w, _| {
                 let owner = Self::hwnd(w).unwrap_or(0);
-                std::thread::spawn(move || rf_win::network::map_drive_dialog(owner));
+                // (a share pinned in the sidebar: its address is filled in, issue 1666)
+                std::thread::spawn(move || match rf_win::network::share_root(&p) {
+                    Some(share) => rf_win::network::map_share_dialog(owner, &share),
+                    None => rf_win::network::map_drive_dialog(owner),
+                });
             })));
             if rf_win::localized::is_network(&path) {
                 items.push(Item::action(t!("Ağ sürücüsü bağlantısını kes…"), MenuIcon::Lucide(L::Network), with(|_, _, w, _| {
@@ -10636,9 +10709,7 @@ impl Workspace {
                 "extensions" => extra("extensions").then(|| {
                     // (the picture says which: a file with its type while extensions show, a plain one while they do not, issue 443)
                     toggle("cb-extensions", if ext_shown { L::FileType } else { L::File }, t!("Dosya uzantıları"), "", ext_shown, true, look("extensions"), cx, |_, w, cx| {
-                        let v = !cx.global::<crate::settings::Settings>().show_extensions;
-                        crate::settings::update(cx, |s| s.show_extensions = v);
-                        w.refresh();
+                        crate::layout_panel::toggle_extensions(w, cx);
                     })
                     .flex_shrink_0()
                     .into_any_element()
@@ -11275,6 +11346,8 @@ impl Workspace {
         let drive_menu = cx.global::<crate::settings::Settings>().drive_menu_on_path_click;
         let first_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>> = Default::default();
         let mut prev_dir: Option<PathBuf> = None;
+        // (what "…" leaves out is read from its tooltip: the whole path of the folder shown, issue 8091)
+        let whole_path = hidden.as_ref().and_then(|_| loc.path()).map(|p| SharedString::from(p.display().to_string()));
         let last_dir = crumbs.last().and_then(|(_, t)| t.path().map(Path::to_path_buf));
         for (i, (label, target)) in crumbs.into_iter().enumerate() {
             if i == usize::from(!tight) {
@@ -11296,6 +11369,7 @@ impl Workspace {
                             .text_color(p.text_secondary)
                             .hover(|s| s.bg(p.hover).text_color(p.text))
                             .child("…")
+                            .when_some(whole_path.clone(), |d, path| d.tooltip(move |_, cx| rf_ui::tooltip::text(path.clone(), cx)))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
                                 this.navigate(h.clone(), window, cx);
@@ -14740,6 +14814,14 @@ mod code_on_path_tests {
     }
 }
 
+/// Whether the chosen editor is only a starter with a console of its own, which is hidden (issue 8031): a batch file (`code.cmd`) or
+/// Sublime Text's command line helper. Any other program is left as it is: an editor that lives in a terminal needs its console.
+#[cfg(windows)]
+fn hides_console(program: &str) -> bool {
+    let name = program.trim().to_ascii_lowercase();
+    name.ends_with(".cmd") || name.ends_with(".bat") || name.rsplit(['\\', '/']).next() == Some("subl.exe")
+}
+
 /// Drop onto a sidebar entry / breadcrumb segment: Explorer rules (same volume = move).
 /// Opens `dir` in the user's editor (`ide` path, else VS Code's `code` launcher).
 pub fn open_in_ide(dir: PathBuf, ide: String, window: &Window, cx: &mut App) {
@@ -14779,7 +14861,13 @@ pub fn open_in_ide(dir: PathBuf, ide: String, window: &Window, cx: &mut App) {
                 },
             }
         } else {
-            std::process::Command::new(&ide).args(folder_args(std::path::Path::new(&ide), &dir)).spawn()
+            let mut command = std::process::Command::new(&ide);
+            command.args(folder_args(std::path::Path::new(&ide), &dir));
+            #[cfg(windows)]
+            if hides_console(&ide) {
+                command.creation_flags(CREATE_NO_WINDOW);
+            }
+            command.spawn()
         };
         if let Err(e) = r {
             log::warn!("open in editor: {e}");
@@ -14833,6 +14921,21 @@ fn crumbs_too_long(widths: &[f32], more: f32, hide: usize, room: f32) -> bool {
     widths.iter().sum::<f32>() - hidden + if hide > 0 { more } else { 0. } > room
 }
 
+/// The keys held over the last drop target a drag crossed (issue 5326). Windows reads the keys
+/// at the drop itself. Elsewhere the drop carries no keys so every internal drag moved even
+/// with Ctrl held. Each target notes the keys as the drag crosses it in the same call that
+/// says what the drop will do. The drop reads the last note and clears it.
+static DRAG_KEYS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub(crate) fn note_drag_keys(ctrl: bool, shift: bool, alt: bool) {
+    DRAG_KEYS.store(ctrl as u8 | (shift as u8) << 1 | (alt as u8) << 2, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn take_drag_keys() -> (bool, bool, bool) {
+    let keys = DRAG_KEYS.swap(0, std::sync::atomic::Ordering::Relaxed);
+    (keys & 1 != 0, keys & 2 != 0, keys & 4 != 0)
+}
+
 pub(crate) fn drop_files(paths: &ExternalPaths, dest: PathBuf, cx: &mut App) {
     drop_files_then(paths, dest, cx, |_, _| {});
 }
@@ -14875,10 +14978,12 @@ pub(crate) fn drop_files_then(paths: &ExternalPaths, dest: PathBuf, cx: &mut App
     #[cfg(windows)]
     let (ctrl, shift, alt) = unsafe {
         use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
+        let _ = take_drag_keys();
         (GetAsyncKeyState(VK_CONTROL.0 as i32) < 0, GetAsyncKeyState(VK_SHIFT.0 as i32) < 0, GetAsyncKeyState(VK_MENU.0 as i32) < 0)
     };
+    // Outside Windows the keys come from the last note a drop target made (issue 5326).
     #[cfg(not(windows))]
-    let (ctrl, shift, alt) = (false, false, false);
+    let (ctrl, shift, alt) = take_drag_keys();
     drop_with_keys(sources, dest, ctrl, shift, alt, after, cx);
 }
 
@@ -16870,6 +16975,11 @@ impl Render for Workspace {
             // between the filter and list do not lose the press state.
             .capture_key_up(cx.listener(|this, ev: &KeyUpEvent, _, _| this.parent_backspace.release(&ev.keystroke)))
             .on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, window, cx| {
+                // a key pressed or let go while the pointer rests over the target counts too (issue 5326)
+                #[cfg(not(windows))]
+                if cx.has_active_drag() {
+                    note_drag_keys(ev.modifiers.control, ev.modifiers.shift, ev.modifiers.alt);
+                }
                 if !ev.modifiers.modified() {
                     this.recent_keys_let_go(window, cx);
                 }
@@ -16954,6 +17064,8 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &GoHome, window, cx| this.navigate(Location::Home, window, cx)))
             .on_action(cx.listener(|this, _: &Refresh, _, cx| this.with_tab(cx, |v, cx| v.refresh(cx))))
             .on_action(cx.listener(|this, _: &ToggleHidden, _, cx| this.with_tab(cx, |v, cx| v.toggle_hidden(cx))))
+            .on_action(cx.listener(|_, _: &ToggleFileExtensions, window, cx| crate::layout_panel::toggle_extensions(window, cx)))
+            .on_action(cx.listener(|_, _: &ToggleThumbnails, window, cx| crate::layout_panel::toggle_thumbnails(window, cx)))
             .on_action(cx.listener(|this, _: &NewTab, window, cx| this.open_new_tab(window, cx)))
             .on_action(cx.listener(|this, _: &NewWindow, window, cx| {
                 // New window at the current folder, offset from this one.
@@ -17009,6 +17121,14 @@ impl Render for Workspace {
                 this.toggle_preview(cx);
             }))
             .on_action(cx.listener(|this, _: &DuplicateTab, window, cx| this.duplicate_tab(this.active, window, cx)))
+            .on_action(cx.listener(|this, _: &RenameTab, window, cx| this.rename_tab(this.active, window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleTabPin, _, cx| {
+                if let Some(tab) = this.tabs.get(this.active) {
+                    this.set_tab_pinned(this.active, !tab.pinned, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &MoveTabToNewWindow, window, cx| this.detach_tab(this.active, window, cx)))
+            .on_action(cx.listener(|this, _: &CloseDuplicateTabs, window, cx| this.close_duplicate_tabs(window, cx)))
             .on_action(cx.listener(|this, _: &CloseOtherTabs, window, cx| this.close_other_tabs(window, cx)))
             .on_action(cx.listener(|this, _: &CloseAllTabs, window, cx| this.close_all_tabs(window, cx)))
             .on_action(cx.listener(|this, _: &CloseTabsToRight, window, cx| this.close_tabs_to_side(this.active, true, window, cx)))
@@ -17471,6 +17591,16 @@ mod tests {
     }
 
     #[test]
+    fn a_drop_reads_the_held_keys_once_and_then_forgets_them() {
+        // issue 5326: Ctrl over the target is what the drop reads and no later drop inherits it
+        super::note_drag_keys(true, false, false);
+        assert_eq!(super::take_drag_keys(), (true, false, false));
+        assert_eq!(super::take_drag_keys(), (false, false, false));
+        super::note_drag_keys(false, true, true);
+        assert_eq!(super::take_drag_keys(), (false, true, true));
+    }
+
+    #[test]
     fn the_sidebar_may_be_dragged_wider_than_420_px_while_the_list_keeps_its_room() {
         assert_eq!(super::sidebar_drag_max(1600.), 1600. - rf_core::previewpane::LIST_MIN_W);
         assert!(super::sidebar_drag_max(1600.) > 420.);
@@ -17826,6 +17956,43 @@ mod launch_tests {
             assert_eq!(super::parse_location(panel), Some(Location::Path(PathBuf::from(panel))));
         }
         assert_eq!(parse_launch(r"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}").0, Location::this_pc());
+    }
+
+    #[test]
+    fn no_session_opens_home_and_leaves_the_saved_tabs_alone() {
+        use super::{WindowStart, opening_tabs};
+        use crate::settings::{Settings, StartupPref};
+
+        let mut prefs = Settings::default();
+        prefs.startup = StartupPref::Continue;
+        prefs.session_tabs = vec!["shell:RecycleBinFolder".into()];
+        let once = opening_tabs(WindowStart::WithoutSession, &prefs, || panic!("A pending session must stay available"));
+        assert_eq!(once.start, Some(Location::Home));
+        assert!(once.extra_tab.is_none() && once.saved.is_none() && !once.may_save);
+
+        let next = opening_tabs(WindowStart::Default, &prefs, || None);
+        assert!(next.start.is_none() && next.saved.is_none() && next.may_save);
+        let explicit = opening_tabs(WindowStart::At(Location::Home), &prefs, || None);
+        assert!(!explicit.may_save);
+        prefs.startup = StartupPref::Pages;
+        assert!(!opening_tabs(WindowStart::WithoutSession, &prefs, || None).may_save);
+    }
+
+    #[test]
+    fn a_named_session_stays_separate_from_the_tabs_restored_by_win_e_or_a_restart() {
+        use super::{WindowStart, opening_tabs};
+        let prefs = crate::settings::Settings {
+            startup: crate::settings::StartupPref::Continue,
+            session_tabs: vec![r"C:\Saved".into()],
+            ..Default::default()
+        };
+        let win_e = opening_tabs(WindowStart::RestoreAndAdd(Location::Home), &prefs, || None);
+        assert_eq!(win_e.extra_tab, Some(Location::Home));
+        assert!(win_e.start.is_none() && win_e.saved.is_none() && win_e.may_save);
+        let named = opening_tabs(WindowStart::Default, &prefs, || Some(Default::default()));
+        assert!(named.saved.is_some() && !named.may_save);
+        let restart = opening_tabs(WindowStart::Saved(Default::default()), &prefs, || panic!("Use the window saved at restart"));
+        assert!(restart.saved.is_some() && restart.may_save);
     }
 
     #[test]
@@ -19404,6 +19571,16 @@ mod picker_single_pane_tests {
         assert!(same_place(&Location::Home, &this_pc, true));
         assert!(!same_place(&folder, &Location::Home, true));
         assert!(!same_place(&folder, &this_pc, true));
+    }
+
+    /// Issue 7718: only a folder asked for by its path is looked for in the windows that are open.
+    #[test]
+    fn a_request_for_a_folder_is_told_from_a_plain_start() {
+        let folder = Location::Path(PathBuf::from(r"C:\Users"));
+        assert!(super::names_a_folder(r"C:\Users", &folder));
+        assert!(super::names_a_folder(&format!("{}{}", super::SELECT_PREFIX, r"C:\Users\a.txt"), &folder));
+        assert!(!super::names_a_folder("", &folder), "a start that opens the start folder of Settings");
+        assert!(!super::names_a_folder("shell:MyComputerFolder", &Location::this_pc()));
     }
 
     #[test]

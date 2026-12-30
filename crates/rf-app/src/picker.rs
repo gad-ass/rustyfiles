@@ -117,6 +117,9 @@ fn is_pick_pipe(pipe: &str) -> bool {
 pub fn begin(pipe: String, cx: &mut App) {
     if !is_pick_pipe(&pipe) {
         log::warn!("picker request: not a dialog's pipe, ignored: {pipe:?}");
+        if crate::background::one_shot() {
+            crate::last_window::settle(cx, true);
+        }
         return;
     }
     let task = cx.background_spawn(async move {
@@ -133,9 +136,20 @@ pub fn begin(pipe: String, cx: &mut App) {
                     resolve_start_folder(candidates, |p, limit| crate::is_dir_bounded(p.to_path_buf(), limit))
                 })
                 .await;
-            cx.update(|cx| open_window(f, req, start, cx));
+            cx.update(|cx| {
+                if !open_window(f, req, start, cx) && crate::background::one_shot() {
+                    crate::last_window::settle(cx, true);
+                }
+            });
         }
-        Err(e) => log::warn!("picker request: {e}"),
+        Err(e) => {
+            log::warn!("picker request: {e}");
+            let _ = cx.update(|cx| {
+                if crate::background::one_shot() {
+                    crate::last_window::settle(cx, true);
+                }
+            });
+        }
     })
     .detach();
 }
@@ -636,7 +650,7 @@ fn finished_folder(mode: Mode, paths: &[PathBuf]) -> Option<PathBuf> {
     if mode == Mode::Folder || first.is_dir() { Some(first.clone()) } else { first.parent().map(Path::to_path_buf) }
 }
 
-fn open_window(pipe: File, req: Request, start: Location, cx: &mut App) {
+fn open_window(pipe: File, req: Request, start: Location, cx: &mut App) -> bool {
     crate::preview_trace::process_facts("picker: window requested");
     let title = {
         let base = if req.title.trim().is_empty() { mode_title(req.mode).to_string() } else { req.title.clone() };
@@ -819,7 +833,7 @@ fn open_window(pipe: File, req: Request, start: Location, cx: &mut App) {
         Ok(picker) => picker,
         Err(e) => {
             log::error!("picker window: {e:#}");
-            return;
+            return false;
         }
     };
     // The app that asked can go away while its dialog is up (it crashed, or was ended): its window goes with it, and the dialog
@@ -880,6 +894,11 @@ fn open_window(pipe: File, req: Request, start: Location, cx: &mut App) {
                 dialog_log(&format!("app picker: closed at {t} ms"));
                 break;
             }
+            // The app hides the window it asked from, and the picker with it (issue 8237, Dia's about:blank download window).
+            if owner != 0 && rf_win::window::show_without_cloaked_owner(hwnd) {
+                dialog_log(&format!("app picker at {t} ms: its owner is cloaked and hid the picker too, shown without an owner"));
+                rf_win::window::bring_to_front(hwnd);
+            }
             // For the first seconds, whoever puts the app back over the picker (the app's own
             // activation, a late show) is answered: the picker goes back above it — unless another
             // window of ours (such as a newly opened main window, issue 658) now holds the front.
@@ -902,6 +921,7 @@ fn open_window(pipe: File, req: Request, start: Location, cx: &mut App) {
         }
     })
     .detach();
+    true
 }
 
 /// Whether the picker's startup retry loop should keep pulling the dialog back to the front.
@@ -1174,8 +1194,19 @@ fn recent_name_after_type_change(ws: &Workspace, window: &mut Window, cx: &mut A
     }
 }
 
+/// The files of a finished pick that go to the recent items, as they do from Windows' own dialog: opened and saved files, unless the
+/// app asked for none. Pure.
+fn recent_files(req: &Request, paths: &[PathBuf]) -> Vec<PathBuf> {
+    if req.not_recent || req.mode == Mode::Folder { Vec::new() } else { paths.to_vec() }
+}
+
+/// The longest the picker stays for writing the recent items, its window off the screen already.
+const RECENT_LIMIT: std::time::Duration = std::time::Duration::from_millis(500);
+
 fn finish(ws: &mut Workspace, paths: Vec<PathBuf>, window: &mut Window, cx: &mut App) {
+    let mut recent = Vec::new();
     if let Some(s) = ws.picker() {
+        recent = recent_files(&s.req, &paths);
         let key = app_key(&s.req);
         if let Some(dir) = finished_folder(s.req.mode, &paths).filter(|_| !key.is_empty()) {
             crate::settings::update(cx, move |st| {
@@ -1186,7 +1217,22 @@ fn finish(ws: &mut Workspace, paths: Vec<PathBuf>, window: &mut Window, cx: &mut
     }
     Workspace::hide_window(window);
     Workspace::release_preview_host(window);
-    window.remove_window();
+    if recent.is_empty() {
+        window.remove_window();
+        return;
+    }
+    // Windows' own dialog puts the file in the recent items itself; ours did not, so a browser's download saved outside Downloads was
+    // nowhere in Home's Recent. The window, off the screen already, is taken away only after that (it waits briefly): a rustyfiles
+    // started only for this dialog ends with its window. Not waited for here: the other windows are drawn by this thread.
+    let noted = cx.background_spawn(async move {
+        rf_win::sta::call(RECENT_LIMIT, move || recent.iter().for_each(|p| rf_win::shell::note_recent(p)));
+    });
+    window
+        .spawn(cx, async move |cx| {
+            noted.await;
+            let _ = cx.update(|window, _| window.remove_window());
+        })
+        .detach();
 }
 
 pub(crate) fn cancel(ws: &mut Workspace, window: &mut Window) {
@@ -1784,6 +1830,15 @@ mod start_folder_tests {
     use rf_core::history::Location;
     use rustyfiles_dialog::proto::{Mode, Request};
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn opened_and_saved_files_are_recent_unless_the_app_says_no() {
+        let files = [std::path::PathBuf::from(r"I:\kept\plan.pdf")];
+        let of = |mode, not_recent| super::recent_files(&Request { mode, not_recent, ..Default::default() }, &files);
+        assert_eq!(of(Mode::Save, false), files);
+        assert_eq!(of(Mode::Open, false), files);
+        assert!(of(Mode::Save, true).is_empty() && of(Mode::Folder, false).is_empty());
+    }
 
     fn req(folder: Option<&str>, from_app: Option<bool>) -> Request {
         Request { folder: folder.map(Into::into), folder_from_app: from_app, ..Default::default() }

@@ -1713,6 +1713,9 @@ fn apply_visibility(mon: MonId, cx: &mut App) {
         right.update(cx, |v, cx| v.language_setting_changed(cx));
     }
     let Some(host) = cx.try_global::<Host>() else { return };
+    // Update topmost suppression before any island/corner/gap/backdrop work is queued so no
+    // secondary-monitor window re-asserts HWND_TOPMOST while a full-screen app is active on any monitor.
+    island::set_topmost_suppressed(host.docks.iter().any(|d| d.fullscreen));
     let Some(dock) = host.dock(mon) else { return };
     let visible = !host.prefs.desktop_only && !dock.fullscreen && !dock.tucked;
     let for_fullscreen = dock.fullscreen;
@@ -2207,7 +2210,8 @@ pub(super) fn bring_up(mon: MonId, cx: &mut App) {
 fn publish_env(scale: f32, cx: &mut App) {
     let size = cx.try_global::<Host>().map_or(1.0, |h| h.area().map_or_else(|| h.prefs.size.factor(), |(m, _)| fitted_factor(&h.prefs, &m, true)));
     let env = Env::read_sized(scale, size);
-    let changed = cx.try_global::<Env>().is_none_or(|old| *old != env);
+    let old = cx.try_global::<Env>().copied();
+    let changed = old != Some(env);
     cx.set_global(env);
     if let Some(host) = cx.try_global::<Host>() {
         for d in &host.docks {
@@ -2218,6 +2222,14 @@ fn publish_env(scale: f32, cx: &mut App) {
                 let u = if p.kind == Kind::Middle { unit } else { side_unit };
                 p.glass.borrow_mut().sync(env.dark, u, backdrop::now_ms());
             }
+        }
+    }
+    if old.is_some_and(|o| o.dark != env.dark) {
+        // a Store app can have one icon for the dark theme and one for the light: the icons kept so far are the other theme's
+        super::icons::forget_all_shared();
+        crate::shell::switcher::forget_icons();
+        for (_, middle) in middle_islands(cx) {
+            middle.update(cx, |m, cx| m.theme_changed(cx));
         }
     }
     if changed {
@@ -4060,6 +4072,7 @@ pub fn shutdown(cx: &mut App) {
     super::thin::shutdown(cx);
     super::lang_hint::shutdown(cx);
     super::panel::shutdown(cx);
+    island::set_topmost_suppressed(false);
     rf_win::dock::system::watch_all_monitors(false);
     host.secondary_watch = None;
     host.tone_watch = None;
