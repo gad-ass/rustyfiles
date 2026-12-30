@@ -20,7 +20,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
 use crate::folder_view::{FolderView, RenameInput};
-use rf_win::ctxmenu::ExtraItem;
+use rf_win::ctxmenu::{ExtraItem, MENU_NEW_FOLDER, MENU_NEW_TEXT};
 
 #[cfg(windows)]
 use crate::hyperdrive::transfer::edit::{self, Edit};
@@ -135,8 +135,6 @@ const MENU_NEW_TAB: u32 = 1;
 const MENU_PIN: u32 = 2;
 const MENU_COPY_PATH: u32 = 3;
 const MENU_TERMINAL: u32 = 4;
-const MENU_NEW_FOLDER: u32 = 5;
-const MENU_NEW_TEXT: u32 = 6;
 const MENU_PASTE: u32 = 7;
 const MENU_TAG_BASE: u32 = 100;
 const MENU_EXTRACT_HERE: u32 = 10;
@@ -644,6 +642,23 @@ async fn move_on_server(urls: Vec<String>, copies: Vec<PathBuf>, url: String, th
     let _ = this.update(cx, |v, cx| v.refresh(cx));
 }
 
+/// A large FTP selection used to scan the whole listing for every file before a copy, cut, drag or delete could start.
+/// Small selections can check the entries directly without building a set of every folder in the listing.
+fn ftp_selection(entries: &[rf_core::Entry], paths: &[PathBuf]) -> Vec<(String, bool)> {
+    let folders = (paths.len() > 16).then(|| entries.iter().filter(|e| e.is_dir()).map(|e| &*e.name).collect::<std::collections::HashSet<_>>());
+    paths
+        .iter()
+        .map(|p| {
+            let name = p.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+            let is_dir = match &folders {
+                Some(names) => names.contains(name.as_ref()),
+                None => entries.iter().any(|e| e.is_dir() && *e.name == *name),
+            };
+            (p.to_string_lossy().replace('\\', "/"), is_dir)
+        })
+        .collect()
+}
+
 impl FolderView {
     pub fn current_dir(&self) -> Option<PathBuf> {
         if let rf_core::Location::Library { file, .. } = self.location() {
@@ -780,6 +795,46 @@ impl FolderView {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
     }
 
+    /// Linux: marks the selected files executable or removes their execute bits (issue 4512).
+    #[cfg(target_os = "linux")]
+    pub fn toggle_executable(&mut self, paths: Vec<PathBuf>, make: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let task = cx.background_spawn(async move {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mut errors = Vec::new();
+            let mut changed = Vec::new();
+            for p in &paths {
+                let current = match std::fs::metadata(p) {
+                    Ok(m) => m.permissions().mode(),
+                    Err(e) => {
+                        errors.push(format!("{}: {e:#}", p.file_name().unwrap_or_default().to_string_lossy()));
+                        continue;
+                    }
+                };
+                let mode = rf_win::security::executable_mode(current, make);
+                match rf_win::security::set_mode(p, mode) {
+                    Ok(()) => changed.push(p.clone()),
+                    Err(e) => errors.push(format!("{}: {e:#}", p.file_name().unwrap_or_default().to_string_lossy())),
+                }
+            }
+            (changed, errors)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let (changed, errors) = task.await;
+            let _ = this.update_in(cx, |v, window, cx| {
+                // (the ones that were changed are shown so even when others were refused)
+                if !changed.is_empty() {
+                    v.executable_changed(&changed, make, cx);
+                }
+                if errors.is_empty() {
+                    return;
+                }
+                log::warn!("executable: {}", errors.join("; "));
+                crate::prompt::notice(t!("Çalıştırma izni değiştirilemedi"), errors.join("\n"), window, cx);
+            });
+        })
+        .detach();
+    }
+
     /// Files' "Rotate left / right" on the selected images (JPEG: orientation tag only, others
     /// rotated losslessly through WIC). The list reloads; new thumbnails follow the new mtime.
     pub fn rotate_selection(&mut self, clockwise: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -844,14 +899,7 @@ impl FolderView {
 
     /// FTP items of this listing as (address, is a folder), for the server's own operations.
     pub(crate) fn ftp_items(&self, paths: &[PathBuf]) -> Vec<(String, bool)> {
-        paths
-            .iter()
-            .map(|p| {
-                let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                let is_dir = self.entries.iter().any(|e| *e.name == *name && e.is_dir());
-                (p.to_string_lossy().replace('\\', "/"), is_dir)
-            })
-            .collect()
+        ftp_selection(&self.entries, paths)
     }
 
     /// Delete on an FTP server: for good (it has no recycle bin), after asking; the server deletes, then the list is read again.
@@ -2053,6 +2101,7 @@ impl FolderView {
         // the rows switched off in Settings › Context menu stay off here too (issue 620)
         let mp = cx.global::<crate::settings::Settings>().menu.clone();
         extra.retain(|i| classic_extra_shown(i.id, background, &mp));
+        let hidden = crate::ctx_menu::native_hidden_filter(&mp, &items, &dir);
         // (no terminal rows where no terminal can start, as in the right-click menu)
         if !crate::ctx_menu::can_open_terminal(&target_dir) {
             extra.retain(|i| i.id != MENU_TERMINAL && i.id != MENU_TERMINAL_ADMIN);
@@ -2081,9 +2130,9 @@ impl FolderView {
             #[cfg(not(windows))]
             let pos = (0, 0);
             let r = if background {
-                rf_win::ctxmenu::show_for_background(owner, &dir, pos, extended, &extra)
+                rf_win::ctxmenu::show_for_background(owner, &dir, pos, extended, &extra, hidden.as_deref())
             } else {
-                rf_win::ctxmenu::show_for_items(owner, &items, pos, extended, &extra)
+                rf_win::ctxmenu::show_for_items(owner, &items, pos, extended, &extra, hidden.as_deref())
             };
             let r = r.unwrap_or_else(|e| {
                 log::warn!("context menu: {e:#}");
@@ -2765,6 +2814,24 @@ mod delete_ask_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ftp_selections_keep_their_order_and_distinguish_names_that_differ_only_in_case() {
+        use rf_core::{Entry, EntryKind};
+        use std::path::Path;
+
+        let entries = [
+            Entry::new("Photos", EntryKind::Dir, 0, 0, 0, 0),
+            Entry::new("photos", EntryKind::File, 0, 0, 0, 0),
+            Entry::new("Örnek", EntryKind::Dir, 0, 0, 0, 0),
+        ];
+        let chosen = [("photos", false), ("Örnek", true), ("missing", false), ("Photos", true)];
+        for count in [0, 1, 4, 16, 17, 40] {
+            let paths: Vec<_> = chosen.iter().cycle().take(count).map(|(name, _)| Path::new("sftp://host/folder").join(name)).collect();
+            let expected: Vec<_> = chosen.iter().cycle().take(count).map(|(name, dir)| (format!("sftp://host/folder/{name}"), *dir)).collect();
+            assert_eq!(super::ftp_selection(&entries, &paths), expected);
+        }
+    }
+
     /// The windows tell the user from this error (it was only in the log, and Create shortcut looked dead in a read-only folder).
     #[test]
     fn a_shortcut_that_cannot_be_made_is_an_error() {

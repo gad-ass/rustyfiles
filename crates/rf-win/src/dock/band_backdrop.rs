@@ -11,7 +11,8 @@
 //!
 //! RIGHT-CLICK: all backdrop windows accept right-clicks (`WM_RBUTTONUP`) without activating (`WS_EX_NOACTIVATE`, `MA_NOACTIVATE`) and
 //! forward `(mon, screen_x, screen_y)` to [`on_right_click`] so right-clicking the Dock's backdrop opens the Dock's own menu (just like
-//! Shift+Right-click on an island) instead of clicking through to the desktop. Left clicks are quietly absorbed without stealing focus.
+//! Shift+Right-click on an island) instead of clicking through to the desktop. Left double-clicks (`WM_LBUTTONDBLCLK`) forward `mon` to
+//! [`on_double_click`] without activating (toggling Show Desktop), while single left clicks remain quietly absorbed without stealing focus.
 //!
 //! Z-ORDER: placed strictly BEHIND the monitor's lowest Dock island window (`SetWindowPos` after `behind_hwnd`), so it stays in the
 //! topmost band above maximised application windows while never covering any island, panel, or corner hit-target.
@@ -32,10 +33,11 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, HWND_TOPMOST, IDC_ARROW, LoadCursorW, RegisterClassExW,
-    SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
-    ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_RBUTTONUP, WNDCLASSEXW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, HWND_TOPMOST, IDC_ARROW, LoadCursorW,
+    RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+    SWP_NOZORDER, SetWindowPos, ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WM_ERASEBKGND, WM_LBUTTONDBLCLK,
+    WM_MOUSEACTIVATE, WM_NCDESTROY, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -611,6 +613,20 @@ pub fn clear_right_click() {
     *ON_RIGHT_CLICK.lock().unwrap_or_else(|p| p.into_inner()) = None;
 }
 
+type DoubleClickHandler = Box<dyn Fn(u32) + Send>;
+
+static ON_DOUBLE_CLICK: Mutex<Option<DoubleClickHandler>> = Mutex::new(None);
+
+/// Registers a callback invoked on `WM_LBUTTONDBLCLK` over any backdrop window with `mon_id`.
+pub fn on_double_click(handler: impl Fn(u32) + Send + 'static) {
+    *ON_DOUBLE_CLICK.lock().unwrap_or_else(|p| p.into_inner()) = Some(Box::new(handler));
+}
+
+/// Clears the double-click callback when the backdrop host stops.
+pub fn clear_double_click() {
+    *ON_DOUBLE_CLICK.lock().unwrap_or_else(|p| p.into_inner()) = None;
+}
+
 #[derive(Clone, Copy)]
 struct Win {
     mon: u32,
@@ -751,9 +767,11 @@ pub fn sync(want: &[Spec]) {
         }
     }
     // the screen's corners (Start, Show desktop) stay over the bar: it covers the whole edge, the corners included (issue 4486)
-    let bands: Vec<isize> = list().iter().map(|w| w.hwnd).collect();
-    for band in bands {
-        super::corners::stay_above(band);
+    if !island::topmost_suppressed() {
+        let bands: Vec<isize> = list().iter().map(|w| w.hwnd).collect();
+        for band in bands {
+            super::corners::stay_above(band);
+        }
     }
 }
 
@@ -774,9 +792,11 @@ fn slipped(bar: isize, island: isize) -> bool {
 fn update_existing(existing: Win, spec: Spec) {
     let h = hwnd_of(existing.hwnd);
     let rect_changed = existing.spec.rect != spec.rect;
-    let z_changed = existing.spec.behind_hwnd != spec.behind_hwnd
-        || (spec.behind_hwnd != 0 && island::is_above(existing.hwnd, spec.behind_hwnd))
-        || slipped(existing.hwnd, spec.behind_hwnd);
+    let suppressed = island::topmost_suppressed();
+    let z_changed = !suppressed
+        && (existing.spec.behind_hwnd != spec.behind_hwnd
+            || (spec.behind_hwnd != 0 && island::is_above(existing.hwnd, spec.behind_hwnd))
+            || slipped(existing.hwnd, spec.behind_hwnd));
 
     match existing.kind {
         SurfaceKind::Glass => {
@@ -823,7 +843,7 @@ fn update_existing(existing: Win, spec: Spec) {
             if shape_changed || rect_changed {
                 apply_shape_region(h, spec);
             }
-            if z_changed || content_changed {
+            if !suppressed && (z_changed || content_changed) {
                 let after = insert_after(spec.behind_hwnd);
                 unsafe {
                     let _ = SetWindowPos(h, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
@@ -850,6 +870,7 @@ fn register_class(once: &Once, name: PCWSTR) -> Option<windows::Win32::Foundatio
         once.call_once(|| {
             let wc = WNDCLASSEXW {
                 cbSize: size_of::<WNDCLASSEXW>() as u32,
+                style: CS_DBLCLKS,
                 lpfnWndProc: Some(layered_proc),
                 hInstance: hinst.into(),
                 lpszClassName: name,
@@ -885,10 +906,15 @@ fn create_glass(spec: Spec) -> Option<Win> {
         let h = CreateWindowExW(ex, CLASS_GLASS, w!(""), WS_POPUP, r.left, r.top, r.width(), r.height(), None, None, Some(hinst.into()), None).ok()?;
         configure_dwm(h);
         let hwnd = h.0 as isize;
-        let after = insert_after(spec.behind_hwnd);
-        let _ = SetWindowPos(h, Some(after), r.left, r.top, r.width(), r.height(), SWP_NOACTIVATE | SWP_NOOWNERZORDER);
-        let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
-        let _ = SetWindowPos(h, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        if island::topmost_suppressed() {
+            let _ = SetWindowPos(h, None, r.left, r.top, r.width(), r.height(), SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+        } else {
+            let after = insert_after(spec.behind_hwnd);
+            let _ = SetWindowPos(h, Some(after), r.left, r.top, r.width(), r.height(), SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+            let _ = SetWindowPos(h, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        }
         if !crate::glass::attach_with(hwnd, glass_options_for(spec)) {
             let _ = DestroyWindow(h);
             return None;
@@ -908,9 +934,11 @@ fn create_layered(spec: Spec) -> Option<Win> {
         configure_dwm(h);
         paint_layered_full(h, spec);
         apply_shape_region(h, spec);
-        let after = insert_after(spec.behind_hwnd);
         let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
-        let _ = SetWindowPos(h, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        if !island::topmost_suppressed() {
+            let after = insert_after(spec.behind_hwnd);
+            let _ = SetWindowPos(h, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        }
         Some(Win { mon: spec.mon, hwnd: h.0 as isize, kind: SurfaceKind::Layered, spec })
     }
 }
@@ -1023,9 +1051,22 @@ fn dispatch_right_click(hwnd: HWND) {
     }
 }
 
+fn dispatch_double_click(hwnd: HWND) {
+    let key = hwnd.0 as isize;
+    let mon = list().iter().find(|w| w.hwnd == key).map(|w| w.mon);
+    let Some(mon) = mon else { return };
+    if let Some(handler) = ON_DOUBLE_CLICK.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+        handler(mon);
+    }
+}
+
 unsafe extern "system" fn layered_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE),
+        WM_LBUTTONDBLCLK => {
+            dispatch_double_click(hwnd);
+            return LRESULT(0);
+        }
         WM_RBUTTONUP => {
             dispatch_right_click(hwnd);
             return LRESULT(0);
@@ -1087,6 +1128,56 @@ mod tests {
             let _ = DestroyWindow(hwnd_of(bar.hwnd));
             let _ = DestroyWindow(island);
         }
+    }
+
+    #[test]
+    fn left_double_click_fires_callback_and_single_click_does_not() {
+        use std::sync::{Arc, Mutex};
+        use windows::Win32::UI::WindowsAndMessaging::{GCL_STYLE, GetClassLongPtrW, SendMessageW, WM_LBUTTONDOWN};
+
+        let rect = Rect::new(-30000, -30000, -29900, -29960);
+        let spec = Spec {
+            mon: 4_000_002,
+            rect,
+            edge: DockEdge::Bottom,
+            style: Style::Solid,
+            dark: true,
+            use_glass: false,
+            shape: [0.0, 0.0, 100.0, 40.0],
+            radius_px: 0.0,
+            rim_edges: [0.0; 4],
+            alpha: 1.0,
+            solid_theme: None,
+            behind_hwnd: 0,
+        };
+        let bar = create(spec).unwrap();
+        list().push(bar);
+        let h = hwnd_of(bar.hwnd);
+
+        let style = unsafe { GetClassLongPtrW(h, GCL_STYLE) } as u32;
+        assert_ne!(style & CS_DBLCLKS.0, 0, "backdrop window class must include CS_DBLCLKS");
+
+        let hits = Arc::new(Mutex::new(Vec::new()));
+        let hits_cb = Arc::clone(&hits);
+        on_double_click(move |mon| {
+            hits_cb.lock().unwrap().push(mon);
+        });
+
+        unsafe {
+            let _ = SendMessageW(h, WM_LBUTTONDOWN, Some(WPARAM(0)), Some(LPARAM(0)));
+        }
+        assert!(hits.lock().unwrap().is_empty(), "single left click must not fire double-click handler");
+
+        unsafe {
+            let _ = SendMessageW(h, WM_LBUTTONDBLCLK, Some(WPARAM(0)), Some(LPARAM(0)));
+        }
+        assert_eq!(*hits.lock().unwrap(), vec![spec.mon]);
+
+        clear_double_click();
+        unsafe {
+            let _ = DestroyWindow(h);
+        }
+        list().retain(|w| w.hwnd != bar.hwnd);
     }
 
     #[test]

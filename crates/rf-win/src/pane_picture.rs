@@ -12,6 +12,7 @@
 //! Only formats WIC reads with its own codecs are done here; every other file (videos, documents, RAW, HEIC, …) and
 //! every file this cannot read goes the shell's way, as before.
 
+mod ahead;
 mod colour;
 
 use std::os::windows::io::AsRawHandle;
@@ -390,7 +391,11 @@ pub(crate) fn decode_in(path: &Path, size: u32, bounds: Option<(u32, u32)>) -> a
         let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
         // (the decoder reads from this handle and does not own it: it is declared first, and so closed last)
         let file = shared_read(path)?;
-        let decoder = factory.CreateDecoderFromFileHandle(file.as_raw_handle() as usize, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?;
+        let decoder = if ahead::helps(path) {
+            factory.CreateDecoderFromStream(&ahead::ReadAhead::stream(file.try_clone()?)?, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?
+        } else {
+            factory.CreateDecoderFromFileHandle(file.as_raw_handle() as usize, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?
+        };
         let frame = decoder.GetFrame(0)?;
         let (mut fw, mut fh) = (0u32, 0u32);
         frame.GetSize(&mut fw, &mut fh)?;

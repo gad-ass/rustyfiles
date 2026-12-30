@@ -5101,6 +5101,74 @@ impl FolderView {
             || self.home_target().is_none() && !self.selected.is_empty() && self.selected.iter().all(|&i| self.entries.get(i as usize).is_some_and(|e| e.is_dir()))
     }
 
+    /// Linux: whether every selected item is a file whose execute bit is set, from metadata the listing already read
+    /// (issue 4512). `None` when the row does not apply: no selection, a folder among them, or no cached listing entry.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn selection_all_executable(&self, items: &[PathBuf], cx: &App) -> Option<bool> {
+        if items.is_empty() {
+            return None;
+        }
+        if matches!(self.location(), Location::Home) {
+            let places = self.places.read(cx);
+            let mut all = true;
+            for p in items {
+                let r = places.recent.iter().find(|r| r.target == *p)?;
+                if r.is_dir {
+                    return None;
+                }
+                all &= r.executable;
+            }
+            return Some(all);
+        }
+        let acted = self.acted_on();
+        if acted.is_empty() || acted.len() != items.len() {
+            return None;
+        }
+        let mut all = true;
+        for ei in acted {
+            let e = self.entries.get(ei as usize)?;
+            if e.is_dir() {
+                return None;
+            }
+            all &= e.executable;
+        }
+        Some(all)
+    }
+
+    /// Linux: records a changed execute bit in what the context menu reads (issue 4512), so the row is right before
+    /// the watcher lists the folder again.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn executable_changed(&mut self, paths: &[PathBuf], executable: bool, cx: &mut Context<Self>) {
+        if matches!(self.location(), Location::Home) {
+            self.places.update(cx, |p, _| {
+                for r in &mut p.recent {
+                    if !r.is_dir && paths.contains(&r.target) {
+                        r.executable = executable;
+                    }
+                }
+            });
+            return;
+        }
+        let targets: Vec<u32> =
+            self.acted_on().into_iter().filter(|&ei| self.path_of(ei).is_some_and(|p| paths.contains(&p))).collect();
+        let mut changed = false;
+        if !targets.is_empty() {
+            let entries = Arc::make_mut(&mut self.entries);
+            for ei in targets {
+                if let Some(e) = entries.get_mut(ei as usize)
+                    && !e.is_dir()
+                {
+                    e.executable = executable;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            cx.notify();
+        }
+        self.soft_reload(cx);
+    }
+
     /// Settings › "rustyfiles' menu on Recent items" (issue 594): on Home, the recent item a click or a right click selected stands
     /// for the selection, so that the menu's commands (open, delete, copy, cut, properties, Windows' own) act on it. (Not "only with
     /// nothing selected": Home has no rows of its own, so a selection there is one left over from the folder before.)
@@ -6712,6 +6780,37 @@ impl FolderView {
         crate::layouts::set_default(&p, crate::layouts::FolderDefault { layout: self.layout_now(), columns }, cx);
     }
 
+    /// Make the existing default reach previously visited subfolders, after asking what to forget.
+    pub fn reset_subfolder_layouts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::prompt::{Button, Kind};
+        let Some(p) = own_layout_key(self.location()) else { return };
+        let n = crate::layouts::subfolder_override_count(&p, cx);
+        if n == 0 {
+            crate::prompt::notice(t!("Varsayılanı alt klasörlerde kullan"), t!("Bu varsayılanı engelleyen kayıtlı bir alt klasör düzeni yok.").to_string(), window, cx);
+            return;
+        }
+        let message = crate::organizer::plural(
+            n,
+            t!("1 alt klasörün kayıtlı görünümü, boyutları, sıralaması ve gruplaması sıfırlanır. Yeniden açıldığında varsayılanı kullanır. Bu işlem geri alınamaz. Bu klasör, sabitlenmiş düzenler, diğer klasör varsayılanları ve sütunlar değişmez."),
+            t!("{n} alt klasörün kayıtlı görünümü, boyutları, sıralaması ve gruplaması sıfırlanır. Yeniden açıldıklarında varsayılanı kullanırlar. Bu işlem geri alınamaz. Bu klasör, sabitlenmiş düzenler, diğer klasör varsayılanları ve sütunlar değişmez."),
+        );
+        crate::prompt::show(
+            t!("Varsayılanı alt klasörlerde kullan"),
+            Some(message),
+            None,
+            vec![
+                Button::new(t!("Uygula"), Kind::Danger, move |_, window, cx| {
+                    crate::layouts::forget_subfolder_overrides(&p, cx);
+                    window.refresh();
+                    Ok(())
+                }),
+                Button::cancel(),
+            ],
+            window,
+            cx,
+        );
+    }
+
     /// "Remove folder default" (issue 3590): drops this folder's default, and with it every
     /// subfolder's inheritance from it. A subfolder's own remembered layout and any default a
     /// deeper folder handed down are left as they are.
@@ -7142,7 +7241,10 @@ impl FolderView {
             !e.is_dir() && matches!(icons::category(e), icons::Category::Image | icons::Category::Video)
         };
         let aspect = |vi: usize| aspects.get(&entries[visible[vi] as usize].name).copied().unwrap_or(1.);
-        let l = std::rc::Rc::new(photos::layout(&sections, self.visible.len(), is_pic, aspect, width.floor(), target));
+        let by_name = !self.props.sort_active() && matches!(self.sort.key, SortKey::Name | SortKey::Path);
+        let folders_first = self.sort.dirs_first && (by_name || !rf_core::sort::folders_first_by_name_only());
+        let leading_folder = |vi: usize| folders_first && entries[visible[vi] as usize].is_dir();
+        let l = std::rc::Rc::new(photos::layout(&sections, self.visible.len(), leading_folder, is_pic, aspect, width.floor(), target));
         self.photo_layout = Some((key, l.clone()));
         l
     }
@@ -13806,7 +13908,7 @@ impl FolderView {
                             && inside
                             && let Some(dir) = this.current_dir().or_else(|| this.shell_dest())
                         {
-                            show_drop_effect(ev.drag(cx).paths(), &dir);
+                            show_drop_effect(ev.drag(cx).paths(), &dir, ev.event.modifiers);
                         }
                         let speed = if inside && !ring_owns {
                             drag_edge_speed(f32::from(ev.event.position.y - ev.bounds.top()), f32::from(ev.bounds.size.height))
@@ -14755,6 +14857,9 @@ impl FolderView {
                                 rf_win::ctxmenu::ExtraItem { id: 1, label: t!("Son kullanılanlardan kaldır").to_string(), enabled: true },
                             ];
                             let remove_path = path.clone();
+                            let hidden = crate::ctx_menu::native_hidden_filter(
+                                &cx.global::<crate::settings::Settings>().menu, std::slice::from_ref(&path), path.parent().unwrap_or(&path),
+                            );
                             let (tx, rx) = futures::channel::oneshot::channel::<rf_win::ctxmenu::MenuOutcome>();
                             rf_win::sta::run(move |owner| {
                                 #[cfg(windows)]
@@ -14767,7 +14872,7 @@ impl FolderView {
                                 };
                                 #[cfg(not(windows))]
                                 let pos = (0, 0);
-                                let outcome = rf_win::ctxmenu::show_for_one(owner, &path, pos, shift, &extra).unwrap_or_else(|e| {
+                                let outcome = rf_win::ctxmenu::show_for_one(owner, &path, pos, shift, &extra, hidden.as_deref()).unwrap_or_else(|e| {
                                     log::warn!("recent item menu: {e:#}");
                                     rf_win::ctxmenu::MenuOutcome::Dismissed
                                 });
@@ -15364,6 +15469,7 @@ mod tile_tests {
             is_dir,
             size: None,
             created_ms: None,
+            executable: false,
         }
     }
 
@@ -17424,6 +17530,7 @@ impl Render for FolderView {
                 this.focus_walk = false;
                 cx.notify();
             }))
+            .on_action(cx.listener(|this, _: &SelectSameType, _, cx| this.select_same_type(cx)))
             .on_action(cx.listener(|this, _: &ToggleAllGroups, _, cx| this.toggle_all_groups(cx)))
             .on_action(cx.listener(|this, _: &InvertSelection, _, cx| {
                 if matches!(this.location(), Location::RecycleBin) {
@@ -19361,6 +19468,8 @@ mod same_type_tests {
     fn the_same_type_is_the_extension_in_any_case_and_folders_are_one_kind() {
         assert_eq!(same_type_key("a.JPG", false), same_type_key("b.jpg", false));
         assert_ne!(same_type_key("a.jpg", false), same_type_key("a.jpeg", false));
+        assert_eq!(same_type_key("IMG_001.CR3", false), same_type_key("IMG_002.cr3", false));
+        assert_ne!(same_type_key("IMG_001.CR3", false), same_type_key("IMG_001.xmp", false));
         assert_eq!(same_type_key("Makefile", false), Some(String::new()));
         assert_eq!(same_type_key("photos.2024", true), None, "a folder's dot is no extension");
         assert_eq!(same_type_key("archive.tar.gz", false), Some("gz".into()));
@@ -19409,7 +19518,7 @@ fn file_drop_target(row: Stateful<Div>, target: PathBuf, is_dir: bool, p: &Palet
                 return;
             }
             if is_dir {
-                show_drop_effect(ev.drag(cx).paths(), &target);
+                show_drop_effect(ev.drag(cx).paths(), &target, ev.event.modifiers);
             } else {
                 gpui_platform_windows::dnd_hint::set(gpui_platform_windows::dnd_hint::COPY);
             }
@@ -19643,12 +19752,14 @@ mod file_drop_tests {
 /// `dir`: what the drop will do there (`rf_win::dnd::default_transfer`: the same drive moves, another drive copies). Every drop target
 /// says it for its own folder (issue 54: dragging from W: onto the tree's D: row said "Move" and copied: the tree said nothing, and
 /// the list's last word, W: onto W:, stayed).
-pub(crate) fn show_drop_effect(paths: &[PathBuf], dir: &std::path::Path) {
+pub(crate) fn show_drop_effect(paths: &[PathBuf], dir: &std::path::Path, keys: Modifiers) {
+    // The drop reads these keys where it cannot read them itself (issue 5326).
+    crate::workspace::note_drag_keys(keys.control, keys.shift, keys.alt);
     // (the convert ring, while open, says what a drop does: a copy over a format, nothing in its middle)
     if crate::convert_ring::is_open() {
         return;
     }
-    let t = rf_win::dnd::default_transfer(paths, dir, false, false);
+    let t = rf_win::dnd::default_transfer(paths, dir, keys.control, keys.shift);
     log::debug!("drag over {}: {t:?} ({} item(s), the first {:?})", dir.display(), paths.len(), paths.first());
     gpui_platform_windows::dnd_hint::set(match t {
         rf_win::fileops::Transfer::Move => gpui_platform_windows::dnd_hint::MOVE,
@@ -19660,7 +19771,7 @@ pub(crate) fn show_drop_effect(paths: &[PathBuf], dir: &std::path::Path) {
 pub(crate) fn drop_effect_over(dir: PathBuf) -> impl Fn(&DragMoveEvent<ExternalPaths>, &mut Window, &mut App) + 'static {
     move |ev, _, cx| {
         if ev.bounds.contains(&ev.event.position) {
-            show_drop_effect(ev.drag(cx).paths(), &dir);
+            show_drop_effect(ev.drag(cx).paths(), &dir, ev.event.modifiers);
         }
     }
 }
@@ -20382,7 +20493,7 @@ mod recent_sort_tests {
     use std::path::PathBuf;
 
     fn r(name: &str, size: Option<u64>) -> Recent {
-        Recent { name: name.into(), target: PathBuf::from(name), used_ms: 0, is_dir: size.is_none(), size, created_ms: None }
+        Recent { name: name.into(), target: PathBuf::from(name), used_ms: 0, is_dir: size.is_none(), size, created_ms: None, executable: false }
     }
 
     #[test]

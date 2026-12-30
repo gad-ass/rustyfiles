@@ -196,7 +196,7 @@ struct Live {
     media: Media,
     _mic: Subscription,
     wifi: wifi::Wifi,
-    _bluetooth: Subscription,
+    bluetooth: bluetooth::Bluetooth,
     _toggles: Subscription,
     _battery: Option<Subscription>,
     brightness: brightness::Screens,
@@ -384,6 +384,8 @@ pub struct CcView {
     sound_rows_of: Option<Detail>,
     /// How tall a row is on this screen (`row_height`), for their places while they move.
     row_h: f32,
+    /// The same for a row with a second line.
+    row_two: f32,
     wifi_input: Option<Entity<InputState>>,
     wifi_bad: bool,
     /// The "Connect automatically" row under the field: ticked each time a password is asked for.
@@ -500,6 +502,7 @@ impl CcView {
             sound_rows: RowGlide::new(),
             sound_rows_of: None,
             row_h: cc_model::DETAIL_ROW_H,
+            row_two: cc_model::DETAIL_TWO_LINE_ROW_H,
             wifi_input: None,
             wifi_bad: false,
             wifi_auto: true,
@@ -638,7 +641,13 @@ impl CcView {
         let audio = sysstate::audio(cx);
         let tiles = self.tiles_now(cx).len();
         let (wifi, bt) = (self.wifi_now(), self.bt_now());
+        // (a connected Bluetooth device, or one that is on its way, says so under its name)
+        let tall_rows = match (self.detail_now(), &bt) {
+            (Some(Detail::Bluetooth), Some(b)) if b.power == RadioPower::On => b.devices.iter().filter(|d| d.connected || self.bt_busy_on(d).is_some()).count(),
+            _ => 0,
+        };
         Shown {
+            tall_rows,
             in_use: self.in_use.any() && !hidden("inuse", cx),
             tiles,
             media: self.media.as_ref().is_some_and(|m| m.session.is_some()) && !hidden("media", cx),
@@ -653,6 +662,16 @@ impl CcView {
                 (d, cc_model::detail_rows(d, audio.as_ref(), self.mic.as_ref(), wifi.as_ref(), bt.as_ref(), net.as_ref()) + mixer + asking)
             }),
         }
+    }
+
+    /// What was asked of this device's sound a moment ago (connect or let go), while Bluetooth has not yet said so.
+    fn bt_busy_on(&self, d: &bluetooth::Device) -> Option<bool> {
+        cc_model::bt_busy_for(
+            self.bt_busy.as_ref().map(|(a, c, at)| (a.as_str(), *c, at.elapsed().as_millis() as u64)),
+            d.address.as_deref(),
+            d.connected,
+            BT_WAIT.as_millis() as u64,
+        )
     }
 
     fn now_ms(&self) -> u64 {
@@ -753,6 +772,9 @@ impl CcView {
         self.shown = true;
         self.closing = false;
         self.anim = None;
+        if let Some(live) = &self.live {
+            live.bluetooth.refresh();
+        }
         if self.take_detail_ask(cx) {
             self.refit(cx);
         }
@@ -854,6 +876,12 @@ impl CcView {
             && let Some(live) = &self.live
         {
             live.wifi.scan();
+        }
+        // and Bluetooth is read afresh when its list opens
+        if self.is_open(Detail::Bluetooth)
+            && let Some(live) = &self.live
+        {
+            live.bluetooth.refresh();
         }
         // and the mixer is read when it opens out
         if self.is_open(Detail::Mixer) {
@@ -1048,15 +1076,33 @@ impl CcView {
             return;
         }
         let (address, connect) = (address.to_string(), !connected);
-        let asked = address.clone();
-        std::thread::spawn(move || {
-            if let Err(e) = btaudio::set_connected(&asked, connect) {
+        if self.bt_busy.as_ref().is_some_and(|(a, c, at)| a.eq_ignore_ascii_case(&address) && *c == connect && at.elapsed() < BT_WAIT) {
+            return;
+        }
+        let started = Instant::now();
+        self.bt_busy = Some((address.clone(), connect, started));
+        self.redraw_in(BT_WAIT + Duration::from_millis(100), cx);
+        // (its row has a second line now)
+        self.refit(cx);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let asked = address.clone();
+            let result = cx.background_executor().spawn(async move { btaudio::set_connected(&asked, connect) }).await;
+            if let Err(e) = &result {
                 log::warn!("control centre: the Bluetooth device's sound was not {}: {e}", if connect { "connected" } else { "let go" });
             }
-        });
-        self.bt_busy = Some((address, connect, Instant::now()));
-        self.redraw_in(BT_WAIT + Duration::from_millis(100), cx);
-        cx.notify();
+            let _ = this.update(cx, |me, cx| {
+                if result.is_err() && me.bt_busy.as_ref().is_some_and(|(_, _, at)| *at == started) {
+                    me.bt_busy = None;
+                }
+                if let Some(live) = &me.live {
+                    live.bluetooth.refresh();
+                }
+                me.refit(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Starts what runs while the panel is open: the media session, Wi-Fi, Bluetooth, the battery (if there is one), the brightness,
@@ -1094,7 +1140,7 @@ impl CcView {
         let brightness = brightness::open_all(external, move |list| {
             let _ = t_br.unbounded_send(Ev::Brightness(list.to_vec()));
         });
-        self.live = Some(Live { media, _mic: mic, wifi, _bluetooth: bluetooth, _toggles: toggles_sub, _battery: battery, brightness });
+        self.live = Some(Live { media, _mic: mic, wifi, bluetooth, _toggles: toggles_sub, _battery: battery, brightness });
         network::refresh();
         let events = cx.spawn(async move |this, cx| {
             while let Some(ev) = rx.next().await {
@@ -1228,6 +1274,9 @@ impl CcView {
             Ev::Bluetooth(b) => {
                 if self.bt_ask.is_some_and(|(on, _)| (b.power == RadioPower::On) == on) {
                     self.bt_ask = None;
+                }
+                if self.bt_busy.as_ref().is_some_and(|(addr, want, at)| cc_model::bt_busy_done((addr, *want, at.elapsed().as_millis() as u64), &b, BT_WAIT.as_millis() as u64)) {
+                    self.bt_busy = None;
                 }
                 self.bluetooth = Some(b);
             }
@@ -1684,7 +1733,10 @@ impl CcView {
                 },
                 Tile::Bluetooth => {
                     let b = self.bt_now().unwrap_or_default();
-                    self.tile("cc-bluetooth", cc_model::bluetooth_icon(&b), cc_model::bluetooth_text(&b, words), None, look, act, Some(Switch::Radio(RadioKind::Bluetooth)), cx)
+                    let connecting = self.bt_busy.as_ref().is_some_and(|(addr, want, at)| {
+                        *want && at.elapsed() < BT_WAIT && b.devices.iter().any(|d| d.address.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(addr)) && !d.connected)
+                    });
+                    self.tile("cc-bluetooth", cc_model::bluetooth_icon(&b), cc_model::bluetooth_tile_text(&b, connecting, words), None, look, act, Some(Switch::Radio(RadioKind::Bluetooth)), cx)
                 }
                 Tile::Battery => {
                     let b = self.battery.unwrap_or_default();
@@ -2060,12 +2112,17 @@ impl CcView {
     /// A [`Self::detail_row`] whose middle is `body` (it takes the room that is left).
     #[allow(clippy::too_many_arguments)]
     fn detail_row_body(&self, id: (&'static str, usize), icon: Option<L>, body: impl IntoElement, note: Option<String>, mark: Option<L>, look: &Look, click: Option<RowClick>, cx: &mut Context<Self>) -> AnyElement {
+        self.detail_row_sized(id, cc_model::DETAIL_ROW_H, icon, body, note, mark, look, click, cx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn detail_row_sized(&self, id: (&'static str, usize), height: f32, icon: Option<L>, body: impl IntoElement, note: Option<String>, mark: Option<L>, look: &Look, click: Option<RowClick>, cx: &mut Context<Self>) -> AnyElement {
         let (hover, pressed) = (look.pal.hover_fill().hsla(), look.pal.pressed_fill().hsla());
         let secondary = look.pal.text_secondary().hsla();
         let ring = look.accent;
         let row = h_flex()
             .id(id)
-            .h(px(cc_model::DETAIL_ROW_H))
+            .h(px(height))
             .flex_shrink_0()
             .px(px(8.))
             .gap(px(8.))
@@ -2288,7 +2345,12 @@ impl CcView {
         }
         match self.bt_now().filter(|b| bt && b.power == RadioPower::On) {
             Some(b) if b.devices.is_empty() => self.bt_rows.set(vec![BtRow::None], BtRow::key, now, animate),
-            Some(b) => self.bt_rows.set(b.devices.into_iter().map(BtRow::Device).collect(), BtRow::key, now, animate),
+            Some(b) => {
+                // (a device that says something under its name is a taller row)
+                let tall = |d: &bluetooth::Device| if d.connected || self.bt_busy_on(d).is_some() { self.row_two / self.row_h } else { 1.0 };
+                let rows = b.devices.into_iter().map(|d| (tall(&d), BtRow::Device(d))).map(|(h, row)| (row, h)).collect();
+                self.bt_rows.set_sized(rows, BtRow::key, now, animate);
+            }
             None => self.bt_rows.clear(),
         }
         let sound = match detail {
@@ -2313,12 +2375,13 @@ impl CcView {
         if list.settled(now) {
             return list.drawn(now).into_iter().map(|d| draw(d.row, d.index)).collect();
         }
-        // (every row at its own place, cut off where the list ends now: the rows under it stand there and never lie over one)
+        // (every row at its own place, cut off where the list ends now: the rows under it stand there and never lie over one; a row
+        // that gets its second line, or loses it, is cut off where it ends now too)
         let mut card = div().relative().w_full().h(px(list.height(now) * self.row_h)).flex_shrink_0().overflow_hidden();
         for d in list.drawn(now) {
             // (a row that is gone takes no click any more: the password's field must not get the keyboard back)
             let gone = d.index.is_none().then(|| div().absolute().inset_0().occlude());
-            card = card.child(div().absolute().left_0().right_0().top(px(d.y * self.row_h)).opacity(d.opacity).child(draw(d.row, d.index)).children(gone));
+            card = card.child(div().absolute().left_0().right_0().top(px(d.y * self.row_h)).h(px(d.h * self.row_h)).overflow_hidden().opacity(d.opacity).child(draw(d.row, d.index)).children(gone));
         }
         vec![card.into_any_element()]
     }
@@ -2429,7 +2492,7 @@ impl CcView {
             L::Bluetooth
         };
         // what was asked of its sound a moment ago, while Bluetooth has not yet said so
-        let busy = self.bt_busy.as_ref().filter(|(a, connect, at)| d.address.as_deref() == Some(a.as_str()) && at.elapsed() < BT_WAIT && *connect != d.connected).map(|(_, connect, _)| *connect);
+        let busy = self.bt_busy_on(d);
         let state = match busy {
             Some(true) => Some(t!("Bağlanıyor…")),
             Some(false) => Some(t!("Bağlantı kesiliyor…")),
@@ -2444,13 +2507,14 @@ impl CcView {
         });
         match state {
             Some(state) => {
-                // (two lines in the height of one row, so that the card's height stays what `cc_model` counts)
                 let body = v_flex()
                     .flex_1()
                     .min_w_0()
-                    .child(div().line_height(px(15.)).truncate().child(d.name.clone()))
-                    .child(div().text_size(px(11.)).line_height(px(13.)).text_color(look.pal.text_secondary().hsla()).truncate().child(state));
-                self.detail_row_body(id, Some(icon), body, battery, None, look, click, cx)
+                    .justify_center()
+                    .gap(px(1.))
+                    .child(div().line_height(px(18.)).truncate().child(d.name.clone()))
+                    .child(div().text_xs().line_height(px(16.)).text_color(look.pal.text_secondary().hsla()).truncate().child(state));
+                self.detail_row_sized(id, cc_model::DETAIL_TWO_LINE_ROW_H, Some(icon), body, battery, None, look, click, cx)
             }
             None => self.detail_row(id, Some(icon), d.name.clone(), battery, None, look, click, cx),
         }
@@ -2732,6 +2796,7 @@ impl Render for CcView {
             self.refit(cx);
         }
         self.row_h = row_height(cc_model::DETAIL_ROW_H, window.scale_factor());
+        self.row_two = row_height(cc_model::DETAIL_TWO_LINE_ROW_H, window.scale_factor());
         match self.detail_now() {
             Some(d) if !d.upwards() => self.list_shown.set(d, now, crate::settings::animations()),
             _ => self.list_shown.clear(),
