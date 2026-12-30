@@ -19822,6 +19822,10 @@ pub(crate) fn show_drop_effect(paths: &[PathBuf], dir: &std::path::Path, keys: M
     if crate::convert_ring::is_open() {
         return;
     }
+    // (a folder dragged by its name in the address bar: without a key a shortcut to it is made)
+    if !keys.control && !keys.shift && rf_win::dnd::links_by_default(paths) {
+        return gpui_platform_windows::dnd_hint::set(gpui_platform_windows::dnd_hint::LINK);
+    }
     let t = rf_win::dnd::default_transfer(paths, dir, keys.control, keys.shift);
     log::debug!("drag over {}: {t:?} ({} item(s), the first {:?})", dir.display(), paths.len(), paths.first());
     gpui_platform_windows::dnd_hint::set(match t {
