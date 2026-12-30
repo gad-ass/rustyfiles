@@ -1902,6 +1902,14 @@ dock_own_notifications = 3
         assert!(Settings::parse_lenient(&toml::to_string_pretty(&custom).unwrap()).unwrap().dual_pane_own_toolbar);
     }
 
+    /// The panes' own tabs stand at the top until the user moves them.
+    #[test]
+    fn dual_pane_tabs_bottom_defaults_off_and_round_trips() {
+        assert!(!Settings::default().dual_pane_tabs_bottom);
+        let custom = Settings { dual_pane_tabs_bottom: true, ..Default::default() };
+        assert!(Settings::parse_lenient(&toml::to_string_pretty(&custom).unwrap()).unwrap().dual_pane_tabs_bottom);
+    }
+
     /// The two panes share the window's tabs until the user gives each its own.
     #[test]
     fn dual_pane_own_tabs_defaults_off_and_round_trips() {

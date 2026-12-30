@@ -1830,6 +1830,8 @@ pub struct Settings {
     pub dual_pane_own_toolbar: bool,
     /// Each pane of a split tab has tabs of its own, in a strip over it (discussion 5550). Off: a tab holds the two folders.
     pub dual_pane_own_tabs: bool,
+    /// Those strips stand under the panes' lists instead of over them (discussion 5550). Off, and nothing without the setting above.
+    pub dual_pane_tabs_bottom: bool,
     /// The share of the tab the first pane takes (the left one, or the upper one when stacked): the divider between the two panes is
     /// dragged (issue 284: "I kept trying to drag the middle divider, but I cannot"). 0.5 is the middle.
     pub dual_pane_split: f32,
@@ -3378,6 +3380,7 @@ impl Default for Settings {
             dual_pane_own_address: false,
             dual_pane_own_toolbar: false,
             dual_pane_own_tabs: false,
+            dual_pane_tabs_bottom: false,
             dual_pane_split: 0.5,
             menu: MenuPrefs::default(),
             convert_defaults: Default::default(),

@@ -749,6 +749,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("dual_pane_own_address", Some(DualPane), Top),
     p("dual_pane_own_toolbar", Some(DualPane), Top),
     p("dual_pane_own_tabs", Some(DualPane), Top),
+    p("dual_pane_tabs_bottom", Some(DualPane), Top),
     p("dual_pane_split", Some(DualPane), State),
     // 1.6 contextmenu
     p("menu", Some(ContextMenu), Top),
@@ -1432,6 +1433,7 @@ pub(crate) const LABELS: &[(&str, &str, Shown)] = &[
     ("dual_pane_own_address", "Çift bölmede adres çubuğu", Shown::Name),
     ("dual_pane_own_toolbar", "Çift bölmede araç çubuğu", Shown::Name),
     ("dual_pane_own_tabs", "Çift bölmede sekmeler", Shown::Name),
+    ("dual_pane_tabs_bottom", "Bölme sekmelerinin yeri", Shown::Name),
     ("dual_pane_tab_titles", "Sekme başlığında iki klasör", Shown::Switch),
     ("dual_pane_vertical", "Bölmeler", Shown::Name),
     ("reveal_single_pane", "\"Klasörde göster\" istekleri tek bölmede açılsın", Shown::Switch),

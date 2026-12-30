@@ -232,9 +232,28 @@ impl Workspace {
         self.tabs.iter().map(|t| 1 + t.behind().count()).sum()
     }
 
-    /// The panes' strips stand over the panes instead of in the title bar: one above the other, or with the window's tabs in the column.
+    /// The panes' strips are rows of the panes instead of standing in the title bar: under the lists, with the panes one above the
+    /// other, or with the window's tabs in the column.
     pub(super) fn pane_strips_in_rows(&self, cx: &App) -> bool {
-        self.tabs_vertical || !cx.global::<Settings>().dual_pane_vertical
+        self.tabs_vertical || !cx.global::<Settings>().dual_pane_vertical || Self::pane_strips_at_foot(cx)
+    }
+
+    /// Settings → `dual_pane_tabs_bottom`: the panes' strips stand under their lists.
+    pub(super) fn pane_strips_at_foot(cx: &App) -> bool {
+        cx.global::<Settings>().dual_pane_tabs_bottom
+    }
+
+    /// Where the menu of a tab opens. Over the strip when that stands at the pane's foot: under the pointer it would cover the tabs
+    /// and hang out of the window.
+    pub(super) fn tab_menu_at(&self, items: &[crate::fluent_menu::Item], window: &Window, cx: &App) -> Point<Pixels> {
+        let mouse = window.mouse_position();
+        match self.in_pane {
+            Some(right) if Self::pane_strips_at_foot(cx) => {
+                let strip = self.pane_strips[usize::from(right)].area.get();
+                point(mouse.x, strip.top() - px(crate::fluent_menu::height_of(items, window, cx) + 4.))
+            }
+            _ => mouse,
+        }
     }
 
     /// The strip a shortcut works on: the one of the pane in use, or none for the window's.
@@ -646,7 +665,7 @@ impl Workspace {
             }))
     }
 
-    /// The strip of one pane as a row over that pane.
+    /// The strip of one pane as a row over that pane, or under its list.
     pub(super) fn render_pane_tab_row(&mut self, right: bool, p: &Palette, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let control_margin = f32::from(rems(0.25).to_pixels(window.rem_size()));
         let known = f32::from(self.pane_strips[usize::from(right)].area.get().size.width);
@@ -654,10 +673,16 @@ impl Workspace {
         div()
             .flex_none()
             .w_full()
-            .h(theme::titlebar_h())
             .relative()
             .bg(p.titlebar_bg)
-            .border_b_1()
+            .map(|d| {
+                if Self::pane_strips_at_foot(cx) {
+                    // (4 px over and under the 28 px tabs, which keep 2 px under themselves, and the line)
+                    d.h(px(37.)).pb(px(2.)).border_t_1()
+                } else {
+                    d.h(theme::titlebar_h()).border_b_1()
+                }
+            })
             .border_color(p.divider)
             .child(
                 canvas(
@@ -733,14 +758,15 @@ impl Workspace {
     }
 
     /// The lists of tabs that are open: the window's, or a strip's that is too narrow for its tabs.
-    pub(super) fn render_tab_lists(&mut self, p: &Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let mut out: Vec<AnyElement> = self.render_tab_dropdown(None, p, cx).into_iter().collect();
+    pub(super) fn render_tab_lists(&mut self, p: &Palette, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut out: Vec<AnyElement> = self.render_tab_dropdown(None, None, p, cx).into_iter().collect();
         if self.panes_have_tabs(cx) {
             for right in [false, true] {
                 let strip = &self.pane_strips[usize::from(right)];
                 if strip.list_open {
                     let area = strip.area.get();
-                    out.extend(self.with_pane_tabs(self.active, right, cx, |ws, cx| ws.render_tab_dropdown(Some(area), p, cx)));
+                    let over_from = Self::pane_strips_at_foot(cx).then(|| window.viewport_size().height - area.top());
+                    out.extend(self.with_pane_tabs(self.active, right, cx, |ws, cx| ws.render_tab_dropdown(Some(area), over_from, p, cx)));
                 }
             }
         }

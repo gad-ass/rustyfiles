@@ -6189,7 +6189,8 @@ impl Workspace {
             items.push(Item::sub(t!("Oturum aç"), MenuIcon::Lucide(L::FolderOpen), open));
             items.push(Item::sub(t!("Oturumu sil"), MenuIcon::Lucide(L::Trash), remove));
         }
-        crate::fluent_menu::show(Menu { quick: Vec::new(), items }, window.mouse_position(), window, cx);
+        let at = self.tab_menu_at(&items, window, cx);
+        crate::fluent_menu::show(Menu { quick: Vec::new(), items }, at, window, cx);
     }
 
     /// Windows' icon for a row of [`Self::crumb_menu`], once it has come: this drive's, or a plain folder's.
@@ -7186,8 +7187,9 @@ impl Workspace {
 
     /// In-window dropdown overlay listing all open tabs (with right-aligned close buttons and middle-click close that keep the list
     /// open) plus a "New tab" row, shown in very narrow windows when more than one tab is open.
-    /// `at`: the strip of a pane whose own tabs these are (see `pane_tabs`), under which the list opens.
-    fn render_tab_dropdown(&self, at: Option<Bounds<Pixels>>, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// `at`: the strip of a pane whose own tabs these are (see `pane_tabs`), under which the list opens; `over_from`: over it, this far
+    /// from the window's bottom.
+    fn render_tab_dropdown(&self, at: Option<Bounds<Pixels>>, over_from: Option<Pixels>, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.tab_dropdown_open || self.tabs.len() <= 1 {
             return None;
         }
@@ -7305,7 +7307,10 @@ impl Workspace {
         let card = v_flex()
             .id("tab-dropdown-menu")
             .absolute()
-            .top(at.map_or(theme::titlebar_h(), |at| at.bottom()))
+            .map(|d| match over_from {
+                Some(from) => d.bottom(from),
+                None => d.top(at.map_or(theme::titlebar_h(), |at| at.bottom())),
+            })
             .left(px(at.map_or(8., |at| (f32::from(at.right()) - card_w).max(8.))))
             .w(px(card_w))
             .p_1()
@@ -16698,7 +16703,8 @@ impl Render for Workspace {
                     }
                 }
                 let [left_toolbar, right_toolbar] = toolbars;
-                // Settings → `dual_pane_own_tabs`: the pane's tabs over it, where the title bar does not have them
+                // Settings → `dual_pane_own_tabs`: the pane's tabs over it or at its foot, where the title bar does not have them
+                let tabs_at_foot = Self::pane_strips_at_foot(cx);
                 let mut tab_rows = [None, None];
                 let own_tabs = self.panes_have_tabs(cx);
                 if own_tabs && self.pane_strips_in_rows(cx) {
@@ -16844,7 +16850,8 @@ impl Render for Workspace {
                             .whitespace_nowrap()
                             .child(pane_counts(view.read(cx), &p, durations))
                     });
-                    let in_column = tabs.is_some() || path_strip.is_some() || toolbar.is_some() || foot.is_some();
+                    let (tabs, foot_tabs) = if tabs_at_foot { (None, tabs) } else { (tabs, None) };
+                    let in_column = tabs.is_some() || foot_tabs.is_some() || path_strip.is_some() || toolbar.is_some() || foot.is_some();
                     div()
                         // the first pane has its share, the second what is left
                         .map(|d| match (is_right, side_by_side) {
@@ -16864,7 +16871,7 @@ impl Render for Workspace {
                             }
                             this.set_active_pane(is_right, cx)
                         }))
-                        .when(in_column, |d| d.flex().flex_col().children(tabs).children(path_strip).children(toolbar).child(div().flex_1().min_h_0().child(view.clone())).children(foot))
+                        .when(in_column, |d| d.flex().flex_col().children(tabs).children(path_strip).children(toolbar).child(div().flex_1().min_h_0().child(view.clone())).children(foot_tabs).children(foot))
                         .when(!in_column, |d| d.child(view.clone()))
                         .when(active, |d| {
                             // (over an address row the line lies on the divider above the pane: in the row it took 2 px of the gap over the
@@ -17670,7 +17677,7 @@ impl Render for Workspace {
             .children(crate::status_center::update_toast(&p, self.picker.is_some(), cx.global::<crate::settings::Settings>().dismissed_update.as_deref()))
             .children(quick_look_layer)
             .children(recent_list)
-            .children(self.render_tab_lists(&p, cx))
+            .children(self.render_tab_lists(&p, window, cx))
             .children(self.palette.clone())
             .children(self.quick_jump.clone());
         // The menus and drop-down lists drawn inside the window. With a dialog open they lie above it: they can be its own.
