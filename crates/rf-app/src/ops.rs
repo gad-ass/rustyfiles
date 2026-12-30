@@ -2375,7 +2375,14 @@ impl FolderView {
                 return;
             }
         }
-        drag_paths_out(items);
+        #[cfg(windows)]
+        let picture = {
+            let held = self.held_picture(grabbed, items.len(), _window, _cx);
+            move || held?.draw()
+        };
+        #[cfg(not(windows))]
+        let picture = || None;
+        drag_paths_out_with(items, picture, || {});
     }
 }
 
@@ -2574,6 +2581,14 @@ pub(crate) fn drag_paths_out(items: Vec<PathBuf>) {
 /// [`drag_paths_out`], then `ended` on the drag's thread once the drag is over, dropped or not (the Shelf looks then which of its
 /// items were moved away).
 pub(crate) fn drag_paths_out_then(items: Vec<PathBuf>, ended: impl FnOnce() + Send + 'static) {
+    drag_paths_out_with(items, || None, ended);
+}
+
+/// What follows the pointer in a drag: its pixels, and the point of them the pointer holds.
+pub(crate) type DragPicture = (rf_win::thumbs::Bgra, (i32, i32));
+
+/// [`drag_paths_out_then`] with a picture of our own, made on the drag's thread. Without one Windows makes its own, on a white ground.
+pub(crate) fn drag_paths_out_with(items: Vec<PathBuf>, picture: impl FnOnce() -> Option<DragPicture> + Send + 'static, ended: impl FnOnce() + Send + 'static) {
     {
         if items.is_empty() {
             return;
@@ -2588,7 +2603,7 @@ pub(crate) fn drag_paths_out_then(items: Vec<PathBuf>, ended: impl FnOnce() + Se
         let ui_thread = 0u32;
         rf_win::dnd::drag_asked();
         rf_win::sta::run_drag(move |owner| {
-            if let Err(e) = rf_win::dnd::drag_out(owner, ui_thread, &items) {
+            if let Err(e) = rf_win::dnd::drag_out_with_picture(owner, ui_thread, &items, picture()) {
                 log::warn!("drag: {e:#}");
             }
             ended();
