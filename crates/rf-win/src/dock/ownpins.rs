@@ -395,6 +395,24 @@ impl PinFile {
         true
     }
 
+    /// The pins (of both lists) that start the shortcut `link` take `icon`: its icon was changed in its Properties, and the list keeps
+    /// the icon a pin was made with (issue 8301). Returns whether something changed.
+    pub fn set_link_icon(&mut self, link: &Path, icon: &IconSource) -> bool {
+        let mut changed = false;
+        for pin in self.pins.iter_mut().chain(self.left.iter_mut()) {
+            let LaunchRec::Link { path } = &pin.launch else { continue };
+            if !same_path(path, link) {
+                continue;
+            }
+            let rec = OwnPin::from_pinned(&PinnedApp { icon: icon.clone(), ..pin.to_pinned() }).icon;
+            if pin.icon != rec {
+                pin.icon = rec;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// Pins a custom launcher entry (such as This PC, a folder, or a desktop shortcut) at the end of the list.
     /// Returns `false` if an equivalent pin is already present.
     pub fn pin_custom(&mut self, pin: OwnPin) -> bool {
@@ -909,6 +927,21 @@ pub fn change(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shortcuts_new_icon_goes_to_the_pins_that_start_it_and_to_no_other() {
+        let mut f = PinFile { seeded: true, ..PinFile::default() };
+        f.pins = vec![OwnPin::from_pinned(&pinned("A", None, Some(r"C:\a.exe"))), OwnPin::from_pinned(&pinned("B", None, Some(r"C:\b.exe")))];
+        f.left = vec![OwnPin::from_pinned(&pinned("C", None, Some(r"C:\c.exe")))];
+        let before = f.clone();
+        let new = IconSource::Resource { file: PathBuf::from(r"C:\icons\new.ico"), index: 0 };
+        assert!(f.set_link_icon(Path::new(r"c:\PINS\a.lnk"), &new));
+        assert_eq!(f.pins[0].to_pinned().icon, new);
+        assert_eq!((&f.pins[1], &f.left), (&before.pins[1], &before.left));
+        assert!(!f.set_link_icon(Path::new(r"C:\pins\A.lnk"), &new), "the same icon again changes nothing");
+        assert!(f.set_link_icon(Path::new(r"C:\pins\C.lnk"), &new) && f.left[0].to_pinned().icon == new);
+        assert!(!f.set_link_icon(Path::new(r"C:\pins\other.lnk"), &new));
+    }
 
     fn own(e: Effective) -> Vec<PinnedApp> {
         match e {
