@@ -13800,8 +13800,17 @@ impl FolderView {
                                 // Shift and the wheel, or a sideways wheel (a touchpad): the Details columns after Name scroll sideways
                                 // (issues 342, 372), when there is somewhere to go
                                 let side = me.clone();
-                                window.on_mouse_event(move |ev: &ScrollEvent, phase, _, cx| {
+                                window.on_mouse_event(move |ev: &ScrollEvent, phase, window, cx| {
                                     if phase != DispatchPhase::Capture || ev.modifiers.control || !bounds.contains(&ev.position) {
+                                        return;
+                                    }
+                                    // (asked by the wheel held and moved, for its pointer: no scroll)
+                                    if window.tell_scroll_room(|| gpui::ScrollRoom {
+                                        horizontal: side
+                                            .read_with(cx, |v, cx| v.view_mode == ViewMode::Details && v.sideways_most(cx) >= 1.)
+                                            .unwrap_or(false),
+                                        vertical: false,
+                                    }) {
                                         return;
                                     }
                                     let (x, y) = match ev.delta {
