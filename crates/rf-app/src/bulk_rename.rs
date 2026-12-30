@@ -148,6 +148,7 @@ pub(crate) fn can_bulk_rename(paths: &[PathBuf]) -> bool {
 /// Opens the page for `paths` over `window`: as a window of its own on the same glass when `window` shows HyperGlass (its handle comes
 /// back too, and the caller only dims itself), else as a card for the caller to lay over itself.
 pub fn open(paths: Vec<PathBuf>, window: &mut Window, cx: &mut App) -> (Entity<BulkRename>, Option<AnyWindowHandle>) {
+    crate::dialog_motion::make_room(cx);
     let owner_hwnd = crate::look::window::hwnd_of(window);
     if crate::settings::glass_available() && crate::glass::shown(owner_hwnd) {
         match open_windowed(paths.clone(), owner_hwnd, window, cx) {
@@ -950,7 +951,7 @@ impl Render for BulkRename {
                 .children(self.errors.iter().take(6).map(|(names, why)| div().child(crate::i18n::td(&format!("{names}: {why}")))))
         });
 
-        v_flex()
+        let card = v_flex()
             .overflow_hidden()
             .map(|d| match self.surface {
                 // (the window has the size, the round corners and the shadow)
@@ -986,7 +987,23 @@ impl Render for BulkRename {
             .child(list_head)
             .child(list)
             .children(errors_box)
-            .child(footer)
+            .child(footer);
+        if self.surface.is_some() {
+            return card.with_animation("bulk-in", crate::dialog_motion::enter(), |el, t| el.opacity(t)).into_any_element();
+        }
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(hsla(0., 0., 0., 0.3))
+            // the pointer over the dialog is not over the folder behind it: without this the rows under it kept their hover, and
+            // their details cards (a folder's name, dates and path) opened over the dialog (issue 3048); the other dialogs' veils do it too
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(card.with_animation("bulk-in", crate::dialog_motion::enter(), |el, t| el.opacity(t).mt(px(10. * (1. - t)))))
+            .into_any_element()
     }
 }
 

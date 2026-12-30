@@ -5521,23 +5521,7 @@ impl Workspace {
     /// the test `every_dialog_is_drawn_beside_the_workspace` finds one that does not. (Only while the window is drawn: it makes elements.
     /// Elsewhere there is `dialog_keyboard.open`.)
     fn dialogs(&self, window: &Window, cx: &App) -> Vec<AnyElement> {
-        let bulk = self.bulk.clone().filter(|_| self.bulk_window.is_none()).map(|br| {
-            div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(hsla(0., 0., 0., 0.3))
-                // the pointer over the dialog is not over the folder behind it: without this the rows under it kept their hover, and
-                // their details cards (a folder's name, dates and path) opened over the dialog (issue 3048); the other dialogs' veils do it too
-                .occlude()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(br)
-                .into_any_element()
-        });
+        let bulk = self.bulk.clone().filter(|_| self.bulk_window.is_none()).map(IntoElement::into_any_element);
         [
             crate::prompt::current(window, cx),
             crate::prop_chooser::overlay(window, cx),
@@ -6357,10 +6341,12 @@ impl Workspace {
         let (br, own_window) = crate::bulk_rename::open(paths, window, cx);
         self._bulk_sub = Some(cx.subscribe_in(&br, window, |this, _, ev: &BulkRenameEvent, window, cx| match ev {
             BulkRenameEvent::Close => {
-                this.bulk = None;
+                let bulk = this.bulk.take();
                 this._bulk_sub = None;
                 if let Some(own) = this.bulk_window.take() {
                     let _ = own.update(cx, |_, w, _| w.remove_window());
+                } else if let Some(bulk) = bulk {
+                    crate::dialog_motion::leave(window.window_handle(), bulk.into(), cx);
                 }
                 this.with_tab(cx, |v, cx| v.soft_reload(cx));
                 this.focus_active(window, cx);
@@ -19689,11 +19675,13 @@ mod dialog_layer_tests {
     /// screen tells before somebody presses one. No test here has a real window, so this one reads the source.
     #[test]
     fn every_dialog_is_drawn_beside_the_workspace() {
-        const ELSEWHERE: [&str; 3] = [
+        const ELSEWHERE: [&str; 4] = [
             // no dialogs: they close when a shortcut takes the keyboard (issue 6437)
             "command_palette", "quick_jump",
             // in the list through its tab (`bin_settings_dialog`)
             "recycle_settings_view",
+            // in the list as `self.bulk`
+            "bulk_rename",
         ];
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let read = |path: &Path| std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");

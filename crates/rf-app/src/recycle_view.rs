@@ -985,12 +985,15 @@ impl RecycleView {
         if self.settings.is_some() {
             return;
         }
+        crate::dialog_motion::make_room(cx);
         let store: Store = std::sync::Arc::new(rf_win::recycle_settings::SystemBinSettings);
         let restore = window.focused(cx);
         let dlg = cx.new(|cx| BinSettingsDialog::new(store, window, cx));
         self._settings_sub = Some(cx.subscribe_in(&dlg, window, move |this, _, ev: &BinDialogEvent, window, cx| {
             let BinDialogEvent::Closed(saved) = ev;
-            this.settings = None;
+            if let Some(dlg) = this.settings.take() {
+                crate::dialog_motion::leave(window.window_handle(), dlg.into(), cx);
+            }
             this.status = match saved {
                 Some(rf_core::recycle_bin::SaveOutcome::Saved { .. }) => Some((t!("Geri Dönüşüm Kutusu ayarları kaydedildi").to_string(), false)),
                 Some(rf_core::recycle_bin::SaveOutcome::Unchanged) => Some((t!("Ayarlarda değişiklik yok").to_string(), false)),
