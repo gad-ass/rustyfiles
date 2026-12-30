@@ -3797,6 +3797,8 @@ impl Workspace {
             if window.is_window_active() {
                 // (a Ctrl let go in another program must not go on here: issue 6684)
                 rf_win::keys::let_go_of_stale_modifiers();
+                // (the bin may have been emptied elsewhere meanwhile: issue 7819)
+                crate::undo::forget_emptied(cx);
                 this.panes_shown_again(cx);
                 rf_win::dnd::sweep_drag_images();
                 if this.picker.is_none() {
@@ -9127,7 +9129,10 @@ impl Workspace {
                         })
                         .await;
                         // an open Recycle Bin shows it empty (discussion 1257)
-                        let _ = cx.update(|cx| reload_bins(cx));
+                        let _ = cx.update(|cx| {
+                            reload_bins(cx);
+                            crate::undo::forget_emptied(cx);
+                        });
                     })
                     .detach();
                 });
