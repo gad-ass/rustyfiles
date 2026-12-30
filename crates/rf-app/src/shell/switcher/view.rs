@@ -23,6 +23,7 @@ use rf_win::switcher::session::{Session, Step};
 use rf_win::switcher::thumbs::{Dwm, Picture, ThumbSet};
 use rf_win::switcher::watch;
 
+use super::fade::Fade;
 use super::plate::Plate;
 use super::{Closing, keys};
 use crate::fluent_menu::{self, Item, Menu, MenuIcon};
@@ -100,7 +101,11 @@ pub struct SwitcherView {
     /// The window stands there cloaked and waits for its glass (`reveal_when_drawn`). It is drawn as if the glass were there already: a
     /// cloaked window is not drawn again, so this first drawing is the one that comes on the screen.
     opening: bool,
+    /// It has come on the screen.
+    revealed: bool,
     _reveal: Option<Task<()>>,
+    /// The way in and out (`None`: there and gone at once).
+    fade: Option<Fade>,
     /// The keys come from the host's keyboard hook: only a click outside puts the window away on its own.
     hooked: bool,
     /// While a target window is being moved on a background thread, ignore transient deactivation until this deadline.
@@ -222,7 +227,9 @@ impl SwitcherView {
             _watch: None,
             _guard: None,
             opening: PopupGlass::dock_panel_gets_glass() && cx.try_global::<crate::settings::Settings>().is_none_or(|s| s.dock_switcher_glass),
+            revealed: false,
             _reveal: None,
+            fade: None,
             hooked,
             moving_until: None,
             icon_px,
@@ -289,6 +296,10 @@ impl SwitcherView {
     /// tenth of a second later (the popups' glass is looked at every 50 ms).
     fn reveal_when_drawn(&mut self, cx: &mut Context<Self>) {
         let since = Instant::now();
+        self.fade = Fade::wanted(self.hwnd, cx);
+        if let Some(f) = &self.fade {
+            f.before_reveal();
+        }
         self._reveal = Some(cx.spawn(async move |this, cx| {
             while this.update(cx, |this, _| waits_for_glass(this.popup.as_mut().is_some_and(|g| g.starting()), since.elapsed())).unwrap_or(false) {
                 cx.background_executor().timer(REVEAL_LOOK).await;
@@ -298,13 +309,18 @@ impl SwitcherView {
             if marked.is_ok() {
                 cx.background_executor().timer(LENS_DRAWN).await;
             }
-            let _ = this.update(cx, |this, cx| {
+            let fade = this.update(cx, |this, cx| {
                 this.opening = false;
+                this.revealed = true;
                 rf_win::window::set_cloaked(this.hwnd, false);
                 rf_win::glass::set_opening(this.hwnd, false);
                 log::info!("switcher: on the screen, complete, {:?} after it was asked for", this.opened.elapsed());
                 cx.notify();
+                this.fade.clone()
             });
+            if let Ok(Some(fade)) = fade {
+                fade.come_in(cx.background_executor().clone()).await;
+            }
         }));
     }
 
@@ -390,6 +406,17 @@ impl SwitcherView {
             });
             self._tasks.push(task);
         }
+    }
+
+    /// The switcher closes: from here on the mouse goes through it, and it fades from what it stands at now. `None` when it was never on
+    /// the screen (a quick Alt+Tab is over before it is drawn) or goes at once.
+    pub fn leave(&mut self) -> Option<Fade> {
+        self.closing = true;
+        self._reveal = None;
+        self._guard = None;
+        let fade = self.fade.take().filter(|_| self.revealed)?;
+        rf_win::window::set_click_through(self.hwnd);
+        Some(fade)
     }
 
     /// Takes everything the switcher made off the screen and out of the system: the pictures are unregistered, the glass is let go,
