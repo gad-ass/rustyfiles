@@ -482,22 +482,17 @@ fn bookmark_files() -> Vec<PathBuf> {
 
 fn find_bookmark_files() -> Vec<PathBuf> {
     let Some(local) = dirs::data_local_dir() else { return Vec::new() };
-    let mut out = Vec::new();
-    for browser in ["Google\\Chrome", "Microsoft\\Edge"] {
-        let root = local.join(browser).join("User Data");
-        // the profiles the browser knows (Local State → profile.info_cache), else Default
-        let profiles: Vec<String> = std::fs::read(root.join("Local State"))
-            .ok()
-            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-            .and_then(|v| v.pointer("/profile/info_cache").and_then(|c| c.as_object()).map(|o| o.keys().cloned().collect()))
-            .unwrap_or_else(|| vec!["Default".to_string()]);
-        for p in profiles {
-            let f = root.join(p).join("Bookmarks");
-            if f.is_file() {
-                out.push(f);
-            }
-        }
-    }
+    ["Google\\Chrome", "Microsoft\\Edge"].iter().flat_map(|browser| bookmark_files_in(&local.join(browser).join("User Data"))).collect()
+}
+
+/// The `Bookmarks` file of every profile folder in a browser's "User Data", found by the folders themselves. WHY NOT FROM `Local State`,
+/// which lists the profiles: the browser keeps the key of its saved passwords in that file too, so a guard program reported a search in
+/// Start as an attempt on the passwords. Nothing here opens it.
+fn bookmark_files_in(user_data: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(user_data) else { return Vec::new() };
+    let mut out: Vec<PathBuf> =
+        entries.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.path().join("Bookmarks")).filter(|f| f.is_file()).collect();
+    out.sort();
     out
 }
 
@@ -1247,7 +1242,8 @@ fn search(query: &str, engine: WebSearch, with_bookmarks: bool, index_on: bool, 
 }
 
 /// What typing in a folder looks for: files and folders only, its own first ([`corner_look`]).
-fn search_from_folder(query: &str, index_on: bool, here: &Here) -> Found {
+/// `commands`: the same folder, when its commands are on (`Settings::quick_search_commands`).
+fn search_from_folder(query: &str, index_on: bool, here: &Here, commands: Option<&commands::Here>) -> Found {
     if fold(query.trim()).is_empty() {
         return Found { items: Vec::new(), index_building: false, index_off: false };
     }
@@ -1258,6 +1254,10 @@ fn search_from_folder(query: &str, index_on: bool, here: &Here) -> Found {
     if !near.is_empty() {
         return Found { items: near, index_building: false, index_off: false };
     }
+    let commands = commands.map(|folder| commands::found(query, Some(folder))).unwrap_or_default();
+    if commands.alone {
+        return Found { items: commands.rows, index_building: false, index_off: false };
+    }
     // (what the open folder has is listed there, and not once more among the files of every drive)
     let mut items = search_here(query, here);
     let mut files = search_files(query, index_on);
@@ -1266,7 +1266,7 @@ fn search_from_folder(query: &str, index_on: bool, here: &Here) -> Found {
     items.extend(files.items);
     let at = if files.exact { items.len() } else { 0 };
     items.splice(at..at, near);
-    Found { items, index_building: files.index_building, index_off: files.index_off }
+    Found { items: commands::with(commands, items), index_building: files.index_building, index_off: files.index_off }
 }
 
 /// The folder QuickSearch was opened in by typing, as it was listed at the last letter.
@@ -1303,6 +1303,10 @@ impl Here {
         Some(Here { view: view.downgrade(), folder: v.location().path()?.to_path_buf(), entries, visible: Arc::new(visible), loading: v.loading, before: Arc::new(v.keep_selection()) })
     }
 
+    fn for_commands(&self) -> commands::Here {
+        commands::Here { view: self.view.clone(), folder: self.folder.clone(), entries: self.entries.clone(), visible: self.visible.clone(), outside: false }
+    }
+
     /// Whether `item` is a row of the folder itself, not of a folder in it: only such a one can be selected there.
     fn shows(&self, item: &Item) -> bool {
         item.section == Section::Here && matches!(&item.target, Target::Path { path, .. } if path.parent() == Some(self.folder.as_path()))
@@ -1325,17 +1329,19 @@ fn search_here(query: &str, here: &Here) -> Vec<Item> {
 
 /// The rows the whole list will begin with, known from the open folder's listing alone. None when something else goes above them: an
 /// address, a path, the answer to a calculation.
-fn here_alone(query: &str, here: &Here) -> Vec<Item> {
+fn here_alone(query: &str, here: &Here, commands: Option<&commands::Here>) -> Vec<Item> {
     if fold(query.trim()).is_empty() || direct_web_url(query).is_some() || direct_file_path(query).is_some() || crate::calc::answer(query).is_some() {
         return Vec::new();
     }
-    find_here(query, here, false)
+    let commands = commands.map(|folder| commands::found(query, Some(folder))).unwrap_or_default();
+    let rows = if commands.alone { Vec::new() } else { find_here(query, here, false) };
+    commands::with(commands, rows)
 }
 
 /// `rows` of the open folder with what stood below the last ones until its own rows come: the list would shrink and grow at every
 /// letter. Not the web search: that row holds the text it is for.
 fn with_old_below(mut rows: Vec<Item>, old: &[Item]) -> Vec<Item> {
-    let below = old.iter().filter(|i| !matches!(i.section, Section::Here | Section::Calc | Section::Recent | Section::Web));
+    let below = old.iter().filter(|i| !matches!(i.section, Section::Here | Section::Command | Section::Calc | Section::Recent | Section::Web));
     let below: Vec<Item> = below.filter(|i| !rows.iter().any(|r| r.target.key() == i.target.key())).cloned().collect();
     rows.extend(below);
     rows
@@ -1488,6 +1494,16 @@ fn app_items(listed: &[rf_win::apps::App], pinned: &[rf_win::apps::App], q: &str
 /// order. The dock's search shows these on every keystroke and the files when they arrive. `query` must not be blank.
 pub(crate) fn search_local(query: &str, engine: WebSearch, with_bookmarks: bool) -> Vec<Item> {
     search_local_with(query, engine, with_bookmarks, &[])
+}
+
+/// What Start's search shows before the files come: the place a typed path names (`C:\Tools`, `%appdata%`), as HyperSearch has it, or
+/// [`search_local_with`]. WHY: the path was looked up by HyperSearch alone, and Start offered to search the web for `%appdata%`
+/// (Discord, 2026-12-30).
+pub(crate) fn search_start(query: &str, engine: WebSearch, with_bookmarks: bool, pinned: &[rf_win::apps::App]) -> Vec<Item> {
+    if let Some(item) = direct_file_path(query) {
+        return vec![item];
+    }
+    near_paths(query).into_iter().chain(search_local_with(query, engine, with_bookmarks, pinned)).collect()
 }
 
 /// [`search_local`] with the shortcuts pinned to Start among the apps.
@@ -1847,7 +1863,7 @@ fn toggle_as(typed: Option<(Entity<crate::folder_view::FolderView>, AnyWindowHan
     rf_win::indexer::wake();
     let (folder, from) = typed.unzip();
     let here = folder.and_then(|f| Here::of(f, cx));
-    // (typed in a folder, the search is for files: the commands are the large window's)
+    // (of a folder it is typed in, `run_search` gives it to the commands)
     let command_folder = if here.is_none() { commands::Here::of(cx) } else { None };
     let outside = if here.is_none() && command_folder.is_none() { commands::Here::window_outside(cx) } else { None };
     let corner = from.filter(|_| here.is_some()).and_then(|from| {
@@ -2242,6 +2258,8 @@ impl QuickSearch {
         self.searched = Some(query.clone());
         if let Some(here) = &mut self.here {
             here.refresh(cx);
+            // (typed in a folder, the commands are for that one: in a split tab, the pane it was typed in)
+            self.command_folder = cx.global::<Settings>().quick_search_commands.then(|| here.for_commands());
         }
         let s = cx.global::<Settings>();
         let (engine, with_bookmarks, index_on, show_recent) = (s.web_search, s.quick_search_bookmarks, s.name_index, s.quick_search_recent);
@@ -2249,8 +2267,8 @@ impl QuickSearch {
         let (commands_on, command_folder) = (s.quick_search_commands, self.command_folder.clone());
         // the open folder's own rows do not wait for the search of every drive: they change with each letter
         self._search_here = here.clone().map(|here| {
-            let query = query.clone();
-            let rows = cx.background_spawn(async move { here_alone(&query, &here) });
+            let (query, command_folder) = (query.clone(), command_folder.clone());
+            let rows = cx.background_spawn(async move { here_alone(&query, &here, command_folder.as_ref()) });
             cx.spawn(async move |this, cx| {
                 let rows = rows.await;
                 let _ = this.update(cx, |this, cx| {
@@ -2264,7 +2282,7 @@ impl QuickSearch {
         });
         let work = cx.background_spawn(async move {
             match &here {
-                Some(here) if corner => search_from_folder(&query, index_on, here),
+                Some(here) if corner => search_from_folder(&query, index_on, here, command_folder.as_ref()),
                 _ => search(&query, engine, with_bookmarks, index_on, show_recent, commands_on.then_some(command_folder.as_ref())),
             }
         });
@@ -2459,12 +2477,13 @@ impl QuickSearch {
                 crate::look::ipc::send(crate::look::ipc::Msg::Show(path.clone(), crate::look::ShowOpts::default()), true);
             }
             (Target::Path { path, dir: true }, How::Open) if item.section == Section::Here || self.corner => {
-                // (in the tab it was looked for in, as Enter in the folder itself)
+                // (in the tab it was looked for in, as Enter in the folder itself. ".." and "~" always there, as the button that goes up)
+                let command = item.section == Section::Command;
                 let (view, to) = (self.here.as_ref().map(|h| h.view.clone()), rf_core::Location::Path(path.clone()));
                 cx.defer(move |cx| {
                     if let Some(view) = view.and_then(|v| v.upgrade()) {
                         // (the tour's folder stays in its tab: that is where its next step is)
-                        let new_tab = cx.global::<Settings>().open_folders_in_new_tab && !crate::quick_tour::practising(to.path(), cx);
+                        let new_tab = !command && cx.global::<Settings>().open_folders_in_new_tab && !crate::quick_tour::practising(to.path(), cx);
                         view.update(cx, |v, cx| if new_tab { cx.emit(crate::folder_view::FolderEvent::OpenInNewTab(to)) } else { v.navigate(to, cx) });
                     }
                 });
@@ -3398,6 +3417,25 @@ impl Render for QuickSearch {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bookmarks_are_found_by_the_profile_folders() {
+        let root = std::env::temp_dir().join(format!("rf-bookmark-profiles-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for profile in ["Profile 2", "Default", "Crashpad"] {
+            std::fs::create_dir_all(root.join(profile)).unwrap();
+        }
+        // (a `Local State` that names other profiles changes nothing: it is not read)
+        std::fs::write(root.join("Local State"), br#"{"profile":{"info_cache":{"Profile 9":{}}}}"#).unwrap();
+        for profile in ["Profile 2", "Default"] {
+            std::fs::write(root.join(profile).join("Bookmarks"), b"{}").unwrap();
+        }
+        let got = super::bookmark_files_in(&root);
+        let missing = super::bookmark_files_in(&root.join("no such folder"));
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(got, [root.join("Default").join("Bookmarks"), root.join("Profile 2").join("Bookmarks")]);
+        assert!(missing.is_empty());
+    }
+
     #[cfg(windows)]
     #[test]
     fn ctrl_shift_enter_runs_only_programs_as_administrator() {
@@ -3637,9 +3675,27 @@ mod tests {
         // on one of those, or on no row at all, the folder gets back what was selected before
         assert_eq!((here.name_of(rows.first()).as_deref(), here.name_of(Some(&deeper)), here.name_of(None)), (Some("Reports"), None, None));
         // shown before the whole list is there: the same rows, and none when something else will stand above them
-        let alone = |q: &str| super::here_alone(q, &here).into_iter().map(|i| i.title).collect::<Vec<_>>();
+        let alone = |q: &str| super::here_alone(q, &here, None).into_iter().map(|i| i.title).collect::<Vec<_>>();
         assert_eq!(alone("report"), found("report"));
         assert!(alone(" ").is_empty() && alone("2+3").is_empty() && alone("https://example.com/report").is_empty());
+        // the commands, when they are on: the row is there at once, stands under a file that begins so, and leaves the files' rows alone
+        let commands = here.for_commands();
+        let alone = |q: &str| super::here_alone(q, &here, Some(&commands)).into_iter().map(|i| i.section).collect::<Vec<_>>();
+        let whole = |q: &str, on: bool| super::search_from_folder(q, false, &here, on.then_some(&commands)).items;
+        assert_eq!((alone("mkdir Photos"), alone("report"), alone("photo")), (vec![Section::Command], vec![Section::Here; 3], vec![Section::Here]));
+        let row = whole("mkdir Photos", true);
+        assert_eq!((row.len(), &row[0].target), (1, &Target::Command { does: super::commands::Does::NewFolder("Photos".into()) }));
+        assert_eq!(row[0].detail, folder.display().to_string(), "the place is said before Enter");
+        assert!(whole("mkdir Photos", false).iter().all(|i| i.section != Section::Command), "off, it is only looked for");
+        let tab = Here { entries: Arc::new(vec![entry("tab.png", EntryKind::File)]), visible: Arc::new(vec![0]), ..here.clone() };
+        let both = super::here_alone("tab", &tab, Some(&tab.for_commands()));
+        assert_eq!(both.iter().map(|i| i.section).collect::<Vec<_>>(), [Section::Here, Section::Command]);
+        // and it stays where that first list had it: what is found in the folders below and on every drive comes under it
+        let deep = Item { detail: "2026".into(), ..deeper.clone() };
+        let late = vec![both[0].clone(), deep, Item { section: Section::Files, ..deeper.clone() }];
+        let whole_list = super::commands::with(super::commands::found("tab", Some(&tab.for_commands())), late);
+        assert_eq!(whole_list[..2], both[..]);
+        assert_eq!(whole_list[2..].iter().map(|i| i.section).collect::<Vec<_>>(), [Section::Here, Section::Files]);
         // what the index finds under the folder: not the folder itself, and not once more what it shows
         let below = |p: &str| super::place_below(std::path::Path::new(r"c:\work\reports"), std::path::Path::new(p));
         assert_eq!(below(r"C:\Work\Reports"), None);
@@ -3724,6 +3780,21 @@ mod tests {
         for query in ["c", ":", "1:", "cc:", "C:x", "C::"] {
             assert_eq!(super::typed_drive(query), None, "{query:?}");
         }
+    }
+
+    /// Start had only the web search for a path (Discord, 2026-12-30).
+    #[test]
+    fn start_opens_a_typed_path_too() {
+        let start = |q: &str| super::search_start(q, crate::settings::WebSearch::Google, false, &[]);
+        let root = std::path::PathBuf::from(std::env::var("SystemRoot").unwrap());
+        let found = start("%systemroot%");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].target, Target::Path { path: root.clone(), dir: true });
+        // still being typed: the folder it is on the way to, and the web search stays
+        let near = start(r"%systemroot%\System3");
+        assert_eq!(near[0].target, Target::Path { path: root.join("System32"), dir: true });
+        assert!(near.iter().any(|i| matches!(i.target, Target::Web { .. })));
+        assert!(start("50% off").iter().all(|i| !matches!(i.target, Target::Path { .. })));
     }
 
     #[test]

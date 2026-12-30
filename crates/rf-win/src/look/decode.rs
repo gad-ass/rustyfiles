@@ -452,7 +452,8 @@ fn wic(path: &Path, max_side: u32) -> anyhow::Result<Decoded> {
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
     use windows::core::{Interface, PCWSTR};
     crate::shell::ensure_com();
-    let w = crate::wide::wide(path);
+    // (the `\\?\` form: past 260 characters a plain path is not found by Windows' codecs)
+    let w = crate::wide::long_path(path);
     unsafe {
         let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
         let dec = f.CreateDecoderFromFilename(PCWSTR(w.as_ptr()), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?;
@@ -784,7 +785,7 @@ pub fn dimensions(path: &Path) -> Option<(u32, u32)> {
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
     use windows::core::PCWSTR;
     crate::shell::ensure_com();
-    let w = crate::wide::wide(path);
+    let w = crate::wide::long_path(path);
     unsafe {
         let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
         let dec = f.CreateDecoderFromFilename(PCWSTR(w.as_ptr()), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand).ok()?;
@@ -1081,6 +1082,18 @@ pub(crate) fn tiff_upright(path: &Path, picture: Bgra) -> Bgra {
 /// keeps its icon).
 const OWN_THUMBNAIL_MAX_FILE: u64 = 256 << 20;
 
+// Neither codec uses the image crate's byte buffer. Confirm the signature
+// before skipping that decoder so a renamed PNG still opens as a PNG.
+fn native_photo_header(ext: &str, mut input: impl Read) -> bool {
+    let mut sig = [0; 12];
+    if input.read_exact(&mut sig).is_err() { return false; }
+    match ext {
+        "jxl" => sig.starts_with(&[0xff, 0x0a]) || &sig == b"\0\0\0\x0cJXL \r\n\x87\n",
+        "heic" | "heif" | "hif" => &sig[4..8] == b"ftyp" && matches!(&sig[8..], b"heic" | b"heix"),
+        _ => false,
+    }
+}
+
 fn decode_full_with_orientation(
     path: &Path,
     max_side: u32,
@@ -1117,11 +1130,17 @@ fn decode_full_with_orientation(
     if shell_fallback.is_some() && matches!(ext.as_str(), "tif" | "tiff") && let Some(d) = tiff(path, max_side) {
         return Ok(d);
     }
-    let bytes = std::fs::read(path).with_context(|| path.display().to_string())?;
+    // DirectLook used to keep the entire compressed photo in memory while
+    // WIC opened it again and allocated the full decoded frame.
+    let native = shell_fallback.is_some() && matches!(ext.as_str(), "jxl" | "heic" | "heif" | "hif")
+        && std::fs::File::open(path).is_ok_and(|f| native_photo_header(&ext, f));
+    let bytes = if native { Vec::new() } else {
+        std::fs::read(path).with_context(|| path.display().to_string())?
+    };
     if is_svg(&ext) {
         return svg(&bytes, max_side);
     }
-    if !raw {
+    if !raw && !native {
         let decoded = if shell_fallback.is_some() {
             with_image_crate(&bytes, max_side)
         } else {
@@ -1159,6 +1178,19 @@ fn decode_full_with_orientation(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn native_jxl_and_heic_preview_requires_a_matching_header() {
+        use super::native_photo_header;
+        assert!(native_photo_header("jxl", &b"\0\0\0\x0cJXL \r\n\x87\n"[..]));
+        assert!(native_photo_header("jxl", &b"\xff\x0a1234567890"[..]));
+        assert!(native_photo_header("heic", &b"\0\0\0\x18ftypheic"[..]));
+        assert!(native_photo_header("hif", &b"\0\0\0\x18ftypheix"[..]));
+        assert!(!native_photo_header("heic", &b"\0\0\0\x18ftypmif1"[..]));
+        assert!(!native_photo_header("heif", &b"\0\0\0\x18ftypavif"[..]));
+        assert!(!native_photo_header("jxl", &b"\x89PNG\r\n\x1a\n1234"[..]));
+        assert!(!native_photo_header("jxl", &b"\xff\x0a"[..]));
+    }
+
     /// Every grey there is, with its alpha running the other way: the direct way gives the bytes `image` gives.
     #[test]
     fn grey_pictures_become_the_colours_image_makes_of_them() {
@@ -1891,5 +1923,25 @@ mod tests {
         let b = own_picture_thumbnail(&file, 64).expect("the first frame");
         assert_eq!((b.width, b.height), (16, 12));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Windows' codecs were given a plain path: past 260 characters a picture only they read (HEIC, JPEG XL, a camera's RAW) was not
+    /// read or measured.
+    #[test]
+    fn windows_codecs_read_pictures_past_260_characters() {
+        let base = std::env::temp_dir().join(format!("rf-wic-long-{}", std::process::id()));
+        let deep = base.join("a".repeat(120)).join("b".repeat(120));
+        std::fs::create_dir_all(&deep).unwrap();
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(40, 20).write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        // (Windows reads a file by what is in it: under these names only its codecs are asked)
+        let (raw, jxl) = (deep.join("p.dng"), deep.join("p.jxl"));
+        for p in [&raw, &jxl] {
+            std::fs::write(p, bytes.get_ref()).unwrap();
+        }
+        let measured = dimensions(&raw);
+        let read = decode_jxl(&jxl, 64).ok().map(|b| (b.width, b.height));
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!((measured, read), (Some((40, 20)), Some((40, 20))));
     }
 }

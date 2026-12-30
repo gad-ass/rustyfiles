@@ -1677,6 +1677,14 @@ fn confirm_extension_change(old: &str, new: &str, dir: bool, window: &mut Window
     }
 }
 
+/// Whether the rename box losing the keyboard, or a press outside it, applies the name. Not while the box's own right-click menu is
+/// open (text_menu.rs), and not while a question of ours is up in this window: Tab goes on to the next item while the last rename is
+/// still under way, and its "In use" or "already exists" window then took the keyboard in the middle of the next name, which was
+/// applied half typed.
+fn leaving_applies(window: &Window, cx: &App) -> bool {
+    !crate::fluent_menu::is_open(cx) && !crate::prompt::is_open_over(window, cx)
+}
+
 impl FolderView {
 
     /// "Flatten folder": every file in the subfolders of `dir` moves up into `dir` (unique
@@ -1736,8 +1744,8 @@ impl FolderView {
                     crate::rtl::keep_edit_isolate(state, window, cx);
                 }
                 InputEvent::PressEnter { .. } => this.commit_rename(window, cx),
-                // (not while the box's own right-click menu has the keyboard: text_menu.rs, as in multi_rename.rs)
-                InputEvent::Blur if !crate::fluent_menu::is_open(cx) => this.commit_rename(window, cx),
+                // (not when the box's own right-click menu or a question of ours takes the keyboard, see `leaving_applies`)
+                InputEvent::Blur if leaving_applies(window, cx) => this.commit_rename(window, cx),
                 _ => {}
             });
             (RenameInput::Multi(inp), sub)
@@ -1750,8 +1758,8 @@ impl FolderView {
                     cx.notify();
                 }
                 InputEvent::PressEnter { .. } => this.commit_rename(window, cx),
-                // (not while the box's own right-click menu has the keyboard: text_menu.rs, as in multi_rename.rs)
-                InputEvent::Blur if !crate::fluent_menu::is_open(cx) => this.commit_rename(window, cx),
+                // (not when the box's own right-click menu or a question of ours takes the keyboard, see `leaving_applies`)
+                InputEvent::Blur if leaving_applies(window, cx) => this.commit_rename(window, cx),
                 _ => {}
             });
             (RenameInput::Single(inp), sub)
@@ -1771,7 +1779,7 @@ impl FolderView {
             }
             return;
         }
-        if self.renaming.is_some() && !crate::fluent_menu::is_open(cx) {
+        if self.renaming.is_some() && leaving_applies(window, cx) {
             self.commit_rename(window, cx);
         }
     }
@@ -2045,6 +2053,7 @@ impl FolderView {
         // the rows switched off in Settings › Context menu stay off here too (issue 620)
         let mp = cx.global::<crate::settings::Settings>().menu.clone();
         extra.retain(|i| classic_extra_shown(i.id, background, &mp));
+        let hidden = crate::ctx_menu::native_hidden_filter(&mp, &items, &dir);
         // (no terminal rows where no terminal can start, as in the right-click menu)
         if !crate::ctx_menu::can_open_terminal(&target_dir) {
             extra.retain(|i| i.id != MENU_TERMINAL && i.id != MENU_TERMINAL_ADMIN);
@@ -2073,9 +2082,9 @@ impl FolderView {
             #[cfg(not(windows))]
             let pos = (0, 0);
             let r = if background {
-                rf_win::ctxmenu::show_for_background(owner, &dir, pos, extended, &extra)
+                rf_win::ctxmenu::show_for_background(owner, &dir, pos, extended, &extra, hidden.as_deref())
             } else {
-                rf_win::ctxmenu::show_for_items(owner, &items, pos, extended, &extra)
+                rf_win::ctxmenu::show_for_items(owner, &items, pos, extended, &extra, hidden.as_deref())
             };
             let r = r.unwrap_or_else(|e| {
                 log::warn!("context menu: {e:#}");
