@@ -258,8 +258,9 @@ fn root_at_pointer() -> isize {
 /// The glass of one window on the screen: the composition target on the window, its visual, and the swap chain in it.
 struct Target {
     sc: IDXGISwapChain1,
-    /// Held so the visual outlives the target's root pointer.
-    _visual: IDCompositionVisual,
+    visual: IDCompositionVisual,
+    /// The visual is on the window: not while the glass is held back (`super::hold`), nor after another window's took its place.
+    rooted: bool,
     target: IDCompositionTarget,
     adapter: AdapterId,
     w: u32,
@@ -267,7 +268,7 @@ struct Target {
 }
 
 impl Target {
-    unsafe fn new(gfx: &Gfx, hwnd: isize, w: u32, h: u32) -> Result<Target, Fail> {
+    unsafe fn new(gfx: &Gfx, hwnd: isize, w: u32, h: u32, rooted: bool) -> Result<Target, Fail> {
         let desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: w,
             Height: h,
@@ -286,14 +287,27 @@ impl Target {
         visual.SetContent(&sc).map_err(|e| ctx("putting the swap chain into the visual", e))?;
         // topmost = false: composed behind the target GPUI made on the same window with topmost = true
         let target = gfx.dcomp.CreateTargetForHwnd(hwnd_of(hwnd), false).map_err(|e| ctx("creating the composition target", e))?;
-        target.SetRoot(&visual).map_err(|e| ctx("setting the root visual", e))?;
+        if rooted {
+            target.SetRoot(&visual).map_err(|e| ctx("setting the root visual", e))?;
+        }
         gfx.dcomp.Commit().map_err(|e| ctx("committing the composition", e))?;
-        let t = Target { sc, _visual: visual, target, adapter: AdapterId::from_luid(gfx.luid), w, h };
+        let t = Target { sc, visual, rooted, target, adapter: AdapterId::from_luid(gfx.luid), w, h };
         // both flip buffers must hold a cleared frame before the first draw, or DirectComposition may show uninitialised memory
         for _ in 0..2 {
             t.clear_and_present(gfx)?;
         }
         Ok(t)
+    }
+
+    /// Puts the glass on the window or takes it off; seen with the next `Commit` of the device.
+    unsafe fn set_rooted(&mut self, on: bool) {
+        if self.rooted != on {
+            let done = if on { self.target.SetRoot(&self.visual) } else { self.target.SetRoot(None::<&IDCompositionVisual>) };
+            match done {
+                Ok(()) => self.rooted = on,
+                Err(e) => log::warn!("glass: the window's visual could not be changed: {e}"),
+            }
+        }
     }
 
     unsafe fn clear_and_present(&self, gfx: &Gfx) -> Result<(), Fail> {
@@ -932,7 +946,7 @@ unsafe fn draw(gfx: &Gfx, mon: &Monitor, others: &[&Monitor], w: &mut Win) -> Re
     let first_draw = w.target.is_none();
     match &mut w.target {
         None => {
-            w.target = Some(Target::new(gfx, w.hwnd, geo.w, geo.h)?);
+            w.target = Some(Target::new(gfx, w.hwnd, geo.w, geo.h, !super::is_held(w.hwnd))?);
         }
         Some(t) if (t.w, t.h) != (geo.w, geo.h) => {
             t.resize(gfx, geo.w, geo.h)?;
@@ -1303,7 +1317,11 @@ impl Engine {
                 }
                 let w = self.wins.entry(hwnd).or_insert_with(|| Win::new(hwnd, opts));
                 w.set_options(opts);
+                if !super::is_held(hwnd) {
+                    self.take_over(0, hwnd);
+                }
             }
+            Cmd::TakeOver { from, to } => self.take_over(from, to),
             Cmd::SetOptions { hwnd, opts } => {
                 if let Some(w) = self.wins.get_mut(&hwnd)
                     && w.set_options(opts)
@@ -2467,6 +2485,28 @@ impl Engine {
             }
         }
         None
+    }
+
+    /// The glass of `to` on the screen, that of `from` off it. Both changes go into one commit when one device made them, so the
+    /// compositor shows them together.
+    fn take_over(&mut self, from: isize, to: isize) {
+        let mut touched = BTreeSet::new();
+        for (hwnd, on) in [(to, true), (from, false)] {
+            // (a window whose glass has no picture yet gets its visual when that is drawn, `Target::new`)
+            if let Some(t) = self.wins.get_mut(&hwnd).and_then(|w| w.target.as_mut())
+                && t.rooted != on
+            {
+                unsafe { t.set_rooted(on) };
+                touched.insert(t.adapter);
+            }
+        }
+        for a in touched {
+            if let Some(gfx) = self.gfxs.get(&a)
+                && let Err(e) = unsafe { gfx.dcomp.Commit() }
+            {
+                log::warn!("glass: committing a hand-over: {e}");
+            }
+        }
     }
 
     /// Takes the glass off a window that leaves the engine.
