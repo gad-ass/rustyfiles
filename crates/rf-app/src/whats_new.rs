@@ -15,6 +15,10 @@
 //! copy from before this page existed (empty record, but first started long ago) counts as updated. Versions skipped between the
 //! recorded one and this one with a file of their own are listed under the newest page, smaller.
 //!
+//! WHO MADE IT: a card may name its pull requests (`[[card.pull]]`), and their authors then stand under its text, small and grey, each
+//! a link to the pull request. Everything about them is in the file: nothing is asked from GitHub, and only the number gets into the
+//! address, so a mistake in a file cannot lead anywhere but to a pull request of this repository.
+//!
 //! WHY NOT VELOPACK'S "after update" HOOK ALONE: it only runs for an installed copy that was just updated by Velopack. A portable
 //! copy, a copy replaced by hand and the Store edition update without it; the recorded version sees all of them.
 //!
@@ -82,6 +86,38 @@ pub struct Card {
     /// A picture above the words, a name from [`PICTURES`].
     #[serde(default)]
     pub picture: Option<String>,
+    /// The pull requests the card tells about (`[[card.pull]]`); none, and the card names nobody.
+    #[serde(default, rename = "pull")]
+    pub pulls: Vec<Pull>,
+}
+
+/// A merged pull request, as GitHub shows it.
+#[derive(Debug, Deserialize)]
+pub struct Pull {
+    pub number: u32,
+    /// The author's login, without the @.
+    pub by: String,
+    pub title: String,
+}
+
+/// How many authors a card names before "+N".
+const NAMES_MAX: usize = 3;
+
+/// The authors in the order of the file, each once with all of their pull requests. Pure.
+fn authors(pulls: &[Pull]) -> Vec<Vec<&Pull>> {
+    let mut out: Vec<Vec<&Pull>> = Vec::new();
+    for pull in pulls {
+        // (GitHub's logins are the same in small and capital letters)
+        match out.iter_mut().find(|own| own[0].by.eq_ignore_ascii_case(&pull.by)) {
+            Some(own) => own.push(pull),
+            None => out.push(vec![pull]),
+        }
+    }
+    out
+}
+
+fn pull_url(number: u32) -> String {
+    format!("{}/pull/{number}", crate::installer::REPO)
 }
 
 #[derive(Debug, Deserialize)]
@@ -328,8 +364,12 @@ fn picture_named(name: &str) -> Option<Arc<Image>> {
 }
 
 fn open_notes(version: String) {
+    open_in_browser(format!("{NOTES_URL}{version}"));
+}
+
+fn open_in_browser(url: String) {
     std::thread::spawn(move || {
-        let _ = rf_win::shell::open(std::path::Path::new(&format!("{NOTES_URL}{version}")));
+        let _ = rf_win::shell::open(std::path::Path::new(&url));
     });
 }
 
@@ -433,6 +473,7 @@ fn card_view(p: &Palette, index: usize, card: &Card, lang: &str) -> AnyElement {
         .gap_1()
         .child(div().text_base().font_weight(FontWeight::SEMIBOLD).whitespace_normal().child(card.title.shown(lang).to_string()))
         .child(div().text_sm().text_color(p.text_secondary).whitespace_normal().child(card.text.shown(lang).to_string()))
+        .when(!card.pulls.is_empty(), |d| d.child(authors_line(p, index, &card.pulls)))
         .when_some(place, |d, place| {
             d.child(h_flex().pt_2().child(crate::settings_view::button(("whats-new-open", index), p, t!("Bu ayarı aç"), move |_, cx| {
                 // (deferred: this click runs inside the window's update, which Settings' own window update cannot nest in)
@@ -478,6 +519,63 @@ fn card_view(p: &Palette, index: usize, card: &Card, lang: &str) -> AnyElement {
         .into_any_element()
 }
 
+/// The grey of the authors' names: the palette's quietest, a little stronger where that is under 4.5:1 on a card (3.4:1 in the light
+/// palette), for the names are the smallest words of the page.
+fn quiet_ink(p: &Palette) -> Hsla {
+    Hsla { a: p.text_tertiary.a.max(if p.dark { 0.50 } else { 0.56 }), ..p.text_tertiary }
+}
+
+/// Who made it, under a card's text: small grey names, so the card stays about the change. A name is a link to its author's first pull
+/// request of the card and looks like one only under the pointer or the keyboard's focus; the hint has the numbers and titles.
+fn authors_line(p: &Palette, card: usize, pulls: &[Pull]) -> AnyElement {
+    let people = authors(pulls);
+    let hint = |own: &[&Pull]| own.iter().map(|pull| format!("#{} {}", pull.number, pull.title)).collect::<Vec<_>>().join("\n");
+    let shown = people.len().min(NAMES_MAX);
+    let accent = p.accent;
+    let names = people.iter().take(shown).enumerate().map(|(i, own)| {
+        let number = own[0].number;
+        let tip: SharedString = hint(own).into();
+        let name = div()
+            .id(SharedString::from(format!("whats-new-by-{card}-{i}")))
+            .min_w_0()
+            .truncate()
+            .cursor_pointer()
+            .tab_index(0)
+            .role(Role::Link)
+            .aria_label(format!("{}, {tip}", own[0].by))
+            .hover(move |s| s.text_color(accent).underline())
+            .focus_visible(move |s| s.text_color(accent).underline())
+            .tooltip(move |_, cx| rf_ui::tooltip::text(tip.clone(), cx))
+            .on_click(move |_, _, _| open_in_browser(pull_url(number)))
+            .child(own[0].by.clone());
+        // (the comma belongs to the name before it: a line that wraps never begins with one)
+        h_flex().min_w_0().max_w_full().child(name).when(i + 1 < people.len(), |d| d.child(div().flex_shrink_0().child(",")))
+    });
+    let rest = &people[shown..];
+    let more = (!rest.is_empty()).then(|| {
+        let tip: SharedString = rest.iter().map(|own| format!("{}: {}", own[0].by, hint(own))).collect::<Vec<_>>().join("\n").into();
+        div()
+            .id(("whats-new-by-more", card))
+            .role(Role::Label)
+            .aria_label(tip.clone())
+            .tooltip(move |_, cx| rf_ui::tooltip::text(tip.clone(), cx))
+            .child(format!("+{}", rest.len()))
+    });
+    h_flex()
+        .id(("whats-new-by", card))
+        .role(Role::Group)
+        .aria_label(t!("Yapanlar"))
+        .w_full()
+        .flex_wrap()
+        .gap_x_1()
+        // (11 px at the normal text size, and it grows with it)
+        .text_size(rems(0.6875))
+        .text_color(quiet_ink(p))
+        .children(names)
+        .children(more)
+        .into_any_element()
+}
+
 /// A skipped version's page, smaller: its title and a line for each of its cards.
 fn older_release(p: &Palette, index: usize, release: &Release, lang: &str) -> AnyElement {
     let rows = release.cards.iter().map(|card| {
@@ -512,7 +610,7 @@ fn older_release(p: &Palette, index: usize, release: &Release, lang: &str) -> An
 #[cfg(test)]
 mod tests {
     // Explicit imports keep GPUI's test attribute from shadowing #[test].
-    use super::{BTreeMap, FILES, ITEM_MS, NEW_INSTALL_MS, PICTURES, PICTURE_H, PICTURE_MAX_BYTES, PICTURE_W, Release, TOTAL_MS, Text, Decision, action_place, core_of, decide, entrance, icon_named, is_existing_install, pages, releases};
+    use super::{BTreeMap, FILES, ITEM_MS, NEW_INSTALL_MS, PICTURES, PICTURE_H, PICTURE_MAX_BYTES, PICTURE_W, Pull, Release, TOTAL_MS, Text, Decision, action_place, authors, core_of, decide, entrance, icon_named, is_existing_install, pages, pull_url, quiet_ink, releases};
 
     fn page(version: &str) -> Release {
         Release {
@@ -659,7 +757,84 @@ mod tests {
                 if let Some(picture) = &c.picture {
                     assert!(PICTURES.iter().any(|(n, _)| n == picture), "{}: card '{name}': unknown picture '{picture}'", r.version);
                 }
+                if let Err(e) = check_pulls(&c.pulls) {
+                    panic!("{}: card '{name}': {e}", r.version);
+                }
             }
+        }
+    }
+
+    /// What is wrong with a card's pull requests.
+    fn check_pulls(pulls: &[Pull]) -> Result<(), String> {
+        for (i, pull) in pulls.iter().enumerate() {
+            let Pull { number, by, title } = pull;
+            if *number == 0 || pulls[..i].iter().any(|before| before.number == *number) {
+                return Err(format!("#{number} is no pull request, or is there twice"));
+            }
+            // (GitHub's own rule for a login)
+            let login = (1..=39).contains(&by.len()) && by.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') && !by.starts_with('-');
+            if !login {
+                return Err(format!("#{number}: '{by}' is not a GitHub login (without the @)"));
+            }
+            if title.trim().is_empty() || title.contains('\n') {
+                return Err(format!("#{number}: its title is one line"));
+            }
+        }
+        Ok(())
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Pulls {
+        #[serde(default)]
+        pull: Vec<Pull>,
+    }
+
+    fn pulls(text: &str) -> Result<Vec<Pull>, toml::de::Error> {
+        toml::from_str::<Pulls>(text).map(|p| p.pull)
+    }
+
+    #[test]
+    fn a_wrong_number_an_empty_login_or_title_is_caught() {
+        let one = |number: &str, by: &str, title: &str| pulls(&format!("[[pull]]\nnumber = {number}\nby = \"{by}\"\ntitle = \"{title}\""));
+        assert_eq!(check_pulls(&one("1234", "some-one", "A title").unwrap()), Ok(()));
+        for number in ["-1", "\"1234\"", "12.5", "99999999999"] {
+            assert!(one(number, "some-one", "A title").is_err(), "{number} does not parse");
+        }
+        for (number, by, title) in [("0", "some-one", "A title"), ("1", "", "A title"), ("1", "@some-one", "A title"), ("1", "some one", "A title"), ("1", "some-one", " ")] {
+            assert!(check_pulls(&one(number, by, title).unwrap()).is_err(), "{number} '{by}' '{title}'");
+        }
+        let twice = "[[pull]]\nnumber = 1\nby = \"a\"\ntitle = \"t\"\n".repeat(2);
+        assert!(check_pulls(&pulls(&twice).unwrap()).is_err());
+        assert!(pulls("").unwrap().is_empty(), "a card without pull requests stays as it was");
+    }
+
+    #[test]
+    fn an_author_stands_once_and_the_address_has_only_the_number() {
+        let pull = |number, by: &str| Pull { number, by: by.into(), title: "t".into() };
+        let all = [pull(1, "one"), pull(2, "two"), pull(3, "One"), pull(4, "three")];
+        let numbers: Vec<Vec<u32>> = authors(&all).iter().map(|own| own.iter().map(|p| p.number).collect()).collect();
+        assert_eq!(numbers, [vec![1, 3], vec![2], vec![4]]);
+        assert_eq!(pull_url(1234), "https://github.com/gelenmedya/rustyfiles/pull/1234");
+    }
+
+    #[test]
+    fn the_authors_names_can_be_read_on_a_card() {
+        use crate::theme::Palette;
+        use gpui::{Hsla, Rgba};
+        let over = |top: Hsla, under: Rgba| {
+            let t = Rgba::from(top);
+            let mix = |a: f32, b: f32| a * t.a + b * (1.0 - t.a);
+            Rgba { r: mix(t.r, under.r), g: mix(t.g, under.g), b: mix(t.b, under.b), a: 1.0 }
+        };
+        let light = |c: Rgba| {
+            let part = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+            0.2126 * part(c.r) + 0.7152 * part(c.g) + 0.0722 * part(c.b)
+        };
+        for (name, p, window) in [("light", Palette::light(), 0xF3F3F3), ("dark", Palette::dark(), 0x202020), ("black", Palette::black(), 0x000000)] {
+            let card = over(p.tile_bg, over(p.content_bg, gpui::rgb(window)));
+            let (a, b) = (light(over(quiet_ink(&p), card)), light(card));
+            let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+            assert!(ratio >= 4.5, "{name}: {ratio:.2}");
         }
     }
 

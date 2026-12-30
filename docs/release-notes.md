@@ -101,6 +101,10 @@ the list: at most eight cards, each one change in one or two sentences, with `ac
 in English and Turkish. Another language is optional: its locale code (`fr-FR = "..."`) beside `en` and `tr`, in every text of the
 file or in none. Where it is missing, the page is in English.
 
+A card can say who made it: one `[[card.pull]]` for each merged pull request, with its `number`, its author's login in `by` and its
+`title` as on GitHub. The names stand small under the text, each author once, and open that author's first pull request of the card,
+so put the main one first. Take all three from GitHub, not from memory; a card without them names nobody.
+
 ## In a pull request
 
 If people will notice the change, its text ends with one line for the notes, in the words above, so nobody has to work it out from
