@@ -2581,6 +2581,8 @@ impl Render for MenuView {
             panels.push(
                 Popup::Card.panel(div(), p.border)
                     .id(("menu", lv))
+                    // the rows behind get no hover (or tooltip) from a pointer on the menu
+                    .occlude()
                     .absolute()
                     .left(px(x))
                     .top(px(y))
