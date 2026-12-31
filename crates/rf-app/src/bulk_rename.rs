@@ -572,8 +572,8 @@ fn targets_first(moves: Vec<rename::Step>, orig: &std::collections::HashMap<Stri
 }
 
 pub(crate) fn checkbox(id: &'static str, label: impl Into<SharedString>, on: bool, p: &Palette) -> Stateful<Div> {
-    h_flex()
-        .id(id)
+    let label = label.into();
+    rf_ui::a11y::checkbox(h_flex().id(id), label.clone(), on)
         .gap_2()
         .items_center()
         .cursor_pointer()
@@ -590,12 +590,11 @@ pub(crate) fn checkbox(id: &'static str, label: impl Into<SharedString>, on: boo
                 .when(on, |d| d.bg(p.accent))
                 .when(on, |d| d.child(Icon::new(L::Check).size(icon::XS).text_color(p.accent_text))),
         )
-        .child(label.into())
+        .child(label)
 }
 
 fn chip(id: impl Into<ElementId>, label: &'static str, on: bool, p: &Palette) -> Stateful<Div> {
-    div()
-        .id(id)
+    rf_ui::a11y::toggle_button(div().id(id), label, on)
         .px_3()
         .py_1()
         .rounded(theme::RADIUS_SM)
@@ -607,8 +606,7 @@ fn chip(id: impl Into<ElementId>, label: &'static str, on: bool, p: &Palette) ->
 }
 
 fn button(id: &'static str, label: &'static str, primary: bool, enabled: bool, p: &Palette) -> Stateful<Div> {
-    div()
-        .id(id)
+    rf_ui::a11y::button(div().id(id), label)
         .h(px(32.))
         .px_4()
         .flex()
@@ -656,8 +654,7 @@ impl Render for BulkRename {
                     .child(div().text_xs().text_color(p.text_secondary).child(crate::i18n::items(self.names.len()))),
             )
             .child(
-                div()
-                    .id("br-close")
+                rf_ui::a11y::button(div().id("br-close"), t!("Kapat"))
                     .size(px(28.))
                     .flex()
                     .items_center()
