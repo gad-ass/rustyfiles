@@ -108,13 +108,16 @@ pub fn combos_wanted(win_key: bool, mode: Option<ShellMode>) -> bool {
 /// keyboard hook sees no key pressed over a program running as administrator, and with no Explorer nothing answers most of them there.
 /// When the hook does see the chord it swallows the key, and Windows never matches the hotkey, so the two never both answer. Windows
 /// 11 gave E, D, R, S and N on 2026-12-27; A, I, X and Tab were held already with no Explorer running (error 1409). Those stay as
-/// they are, and are asked for all the same: another Windows may have them free.
-fn backup_chords(shell: bool, search: bool, control_centre: bool, notifications: bool, digits: bool) -> Vec<(u32, Combo)> {
+/// they are, and are asked for all the same: another Windows may have them free. Win+. and Win+V are among them since PowerToys' "Grab
+/// and Move" kept the Windows key from our hook: the emoji panel stayed shut and a "." was typed. `win_v` is off while Win+V is left to
+/// other programs.
+fn backup_chords(shell: bool, search: bool, control_centre: bool, notifications: bool, digits: bool, win_v: bool) -> Vec<(u32, Combo)> {
     use rf_win::winkey::machine as m;
     if !shell {
         return Vec::new();
     }
-    let mut v = vec![(m::VK_E, Combo::Explorer), (m::VK_D, Combo::Desktop), (m::VK_R, Combo::Run), (m::VK_I, Combo::Settings), (m::VK_X, Combo::SystemMenu), (m::VK_TAB, Combo::TaskView)];
+    let mut v = vec![(m::VK_E, Combo::Explorer), (m::VK_D, Combo::Desktop), (m::VK_R, Combo::Run), (m::VK_I, Combo::Settings), (m::VK_X, Combo::SystemMenu), (m::VK_TAB, Combo::TaskView), (m::VK_OEM_PERIOD, Combo::InputPanel(View::Emoji)), (m::VK_H, Combo::InputPanel(View::Dictation)), (m::VK_SPACE, Combo::NextLayout)];
+    v.extend(win_v.then_some((m::VK_V, Combo::InputPanel(View::Clipboard))));
     v.extend(search.then_some((m::VK_S, Combo::Search)));
     v.extend(control_centre.then_some((m::VK_A, Combo::ControlCentre)));
     v.extend(notifications.then_some((m::VK_N, Combo::Notifications)));
@@ -138,7 +141,7 @@ fn hold_backup_chords(chords: &[(u32, Combo)], cx: &mut App) {
         });
         cx.spawn(async move |cx| {
             while let Some(vk) = rx.next().await {
-                let Some((_, combo)) = backup_chords(true, true, true, true, true).into_iter().find(|c| c.0 == vk) else { continue };
+                let Some((_, combo)) = backup_chords(true, true, true, true, true, true).into_iter().find(|c| c.0 == vk) else { continue };
                 log::info!("keys: a registered hotkey answered (the keyboard hook did not see the chord)");
                 cx.update(|cx| on_posted(Posted::WinCombo(combo), cx));
             }
@@ -225,6 +228,8 @@ pub trait Actions {
     /// Asks Windows to open ITS Start (a tap of the Windows key, sent as an injected event, which the layer ignores). The way out when
     /// our panel could not open after the layer had already kept Windows' Start shut for this tap.
     fn windows_start(&mut self);
+    /// Whether Windows' own Start (or its search) is the window in front.
+    fn windows_start_in_front(&mut self) -> bool;
     /// Opens the switcher for the opening numbered `seq`. False when it could not be opened.
     fn open_switcher(&mut self, scope: Scope, backwards: bool, seq: u16) -> bool;
     /// Win+E: a rustyfiles file window.
@@ -277,6 +282,11 @@ pub fn handle(p: Posted, log_only: bool, shared: &Shared, a: &mut dyn Actions) {
         Posted::StartTap => {
             if log_only {
                 a.log("start: would toggle (log only)");
+            } else if a.windows_start_in_front() {
+                // Windows' Start can be up all the same (it opens over some games, issue 8240). The mask key kept this tap from
+                // closing it, and ours opened behind it: there was no way out with the keyboard. The tap goes to Windows.
+                a.windows_start();
+                a.log("start: Windows' own Start was in front; the tap went to Windows, which closes it");
             } else if a.toggle_start() {
                 a.log("start: toggled");
             } else {
@@ -525,6 +535,10 @@ impl Actions for GpuiActions<'_> {
         rf_win::dock::triggers::start_menu();
     }
 
+    fn windows_start_in_front(&mut self) -> bool {
+        is_windows_start(&rf_win::window::describe(rf_win::window::foreground()))
+    }
+
     fn open_switcher(&mut self, scope: Scope, backwards: bool, seq: u16) -> bool {
         let shared = self.shared.clone();
         let req = OpenRequest {
@@ -597,6 +611,8 @@ impl Actions for GpuiActions<'_> {
     fn show_input_panel(&mut self, view: View) {
         let ours = match view {
             View::Emoji => emoji_enabled(self.cx),
+            // voice typing is Windows' own panel: there is no panel of ours for it (issue 8314)
+            View::Dictation => false,
             View::Clipboard => crate::clip_panel::status(self.cx) == crate::clip_panel::Status::Ready,
         };
         crate::emoji_panel::toggle(view, ours, self.shared.clone(), self.cx);
@@ -1017,7 +1033,7 @@ fn apply(cx: &mut App, role: Role) {
     let leave_digits = cx.try_global::<Settings>().is_some_and(|s| s.dock_leave_digits);
     let answers = cx.global::<KeysHost>().shared.is_some() && !cx.global::<KeysHost>().log_only;
     let dock_shell = combos && dock_enabled && answers;
-    hold_backup_chords(&backup_chords(dock_shell, win_search, own_cc, own_notes, digits_wanted(role, win, dock_enabled, leave_digits)), cx);
+    hold_backup_chords(&backup_chords(dock_shell, win_search, own_cc, own_notes, digits_wanted(role, win, dock_enabled, leave_digits), !win_v_left), cx);
     let host = cx.global_mut::<KeysHost>();
     let Some(shared) = &host.shared else { return };
     shared.set_combos(combos);
@@ -1297,6 +1313,8 @@ mod tests {
         windows_started: u32,
         /// Whether our Start panel can open.
         start_works: bool,
+        /// Whether Windows' own Start is in front.
+        windows_start_up: bool,
         opened: Vec<(Scope, bool, u16)>,
         applied: Vec<Effect>,
         closed: u32,
@@ -1327,6 +1345,9 @@ mod tests {
         }
         fn windows_start(&mut self) {
             self.windows_started += 1;
+        }
+        fn windows_start_in_front(&mut self) -> bool {
+            self.windows_start_up
         }
         fn open_switcher(&mut self, scope: Scope, backwards: bool, seq: u16) -> bool {
             self.opened.push((scope, backwards, seq));
@@ -1566,6 +1587,13 @@ mod tests {
     }
 
     #[test]
+    fn a_tap_over_windows_own_start_closes_it_and_opens_nothing_of_ours() {
+        let mut f = Fake { start_works: true, windows_start_up: true, ..Default::default() };
+        handle(Posted::StartTap, false, &shared(), &mut f);
+        assert_eq!((f.started, f.windows_started), (0, 1));
+    }
+
+    #[test]
     fn a_tap_whose_panel_could_not_open_asks_windows_for_its_start_and_does_not_say_toggled() {
         // the mask key had already kept Windows' Start shut for this tap
         let mut f = Fake { start_works: false, ..Default::default() };
@@ -1715,13 +1743,16 @@ mod tests {
     #[test]
     fn the_registered_chords_are_held_only_as_the_shell_and_only_for_what_we_answer() {
         use super::backup_chords;
-        use rf_win::winkey::Combo;
-        assert!(backup_chords(false, true, true, true, true).is_empty(), "beside Explorer they are Explorer's");
+        use rf_win::winkey::{Combo, machine as m};
+        assert!(backup_chords(false, true, true, true, true, true).is_empty(), "beside Explorer they are Explorer's");
         let has = |v: &[(u32, Combo)], c| v.iter().any(|x| x.1 == c);
-        let some = backup_chords(true, false, true, false, false);
-        assert!(has(&some, Combo::ControlCentre) && has(&some, Combo::Explorer));
+        let some = backup_chords(true, false, true, false, false, false);
+        assert!(has(&some, Combo::InputPanel(View::Emoji)) && !has(&some, Combo::InputPanel(View::Clipboard)), "Win+V can be left to another program");
+        assert!(has(&some, Combo::ControlCentre) && has(&some, Combo::Explorer) && has(&some, Combo::NextLayout));
         assert!(!has(&some, Combo::Notifications) && !has(&some, Combo::Search) && !has(&some, Combo::App(0)));
-        let all = backup_chords(true, true, true, true, true);
+        let all = backup_chords(true, true, true, true, true, true);
+        assert!(all.contains(&(m::VK_OEM_PERIOD, Combo::InputPanel(View::Emoji))) && all.contains(&(m::VK_V, Combo::InputPanel(View::Clipboard))));
+        assert!(all.contains(&(m::VK_H, Combo::InputPanel(View::Dictation))), "Win+H is held too: voice typing with no Explorer");
         assert!(all.contains(&(0x31, Combo::App(0))) && all.contains(&(0x39, Combo::App(8))) && all.contains(&(0x30, Combo::App(9))), "Win+0 is the tenth app");
         let mut keys: Vec<u32> = all.iter().map(|c| c.0).collect();
         keys.sort();

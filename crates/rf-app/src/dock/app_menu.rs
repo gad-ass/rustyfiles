@@ -648,6 +648,7 @@ impl MenuView {
                     // stays tied to the thread that asked for it, and a thread that ended at once left only "The properties for
                     // this item are not available" in a window titled Desktop (seen with a probe: the same file opened from such a
                     // thread gave that box, from the STA thread its Properties).
+                    super::own_pins::follow_link_icon(file.clone(), cx);
                     rf_win::sta::run(move |_| {
                         if let Err(e) = rf_win::shell::properties(&file) {
                             log::warn!("dock: the properties could not be opened: {e:#}");

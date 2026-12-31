@@ -180,6 +180,7 @@ impl LookManager {
         let show_in_taskbar = s.look_show_in_taskbar;
         match cx.open_window_sync(options, move |window, cx| {
             let hwnd = window::hwnd_of(window);
+            rf_win::menu_theme::follow(hwnd);
             rf_win::look::win::set_show_in_taskbar(hwnd, show_in_taskbar);
             if topmost {
                 rf_win::look::win::set_topmost(hwnd, true);

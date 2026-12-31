@@ -243,8 +243,9 @@ fn start_menu_job(target: ShellTarget, pkg_items: Vec<PathBuf>, background: bool
     // (issue 2713) must not hold them. The user's own programs and Send to are read by the
     // caller alongside (see `show_context_menu`), not here.
     let (tx_ow, open_with) = oneshot::channel();
-    let ext = rf_win::openwith::ext_for_items(&pkg_items);
     std::thread::spawn(move || {
+        // (on Linux this reads files that have no extension)
+        let ext = rf_win::openwith::ext_for_items(&pkg_items);
         let handlers = ext.as_deref().map(rf_win::openwith::handlers).unwrap_or_default();
         let _ = tx_ow.send(handlers);
     });
@@ -390,18 +391,18 @@ impl FolderView {
         // "Open with" on its own thread (issue 2115, 2756): it must not wait for the menu job above.
         let ow_weak = menu_weak.clone();
         let ow_me = me.clone();
-        let ow_ext = rf_win::openwith::ext_for_items(&items);
         let ow_items = items.clone();
         // The user's own programs (Settings > File types) and their icons are read on the same
         // background task as the handlers: `programs_for` is a registry read, `get_image` a
         // shell call, and neither may run on the UI executor this coroutine runs on.
         let ow_first = if background { None } else { items.first().cloned() };
-        let ow_only = ow_ext.as_deref().is_some_and(|e| rf_core::openrules::only_these(&rf_win::openrules::rules(), e.trim_start_matches('.')));
-        let others_ext = ow_ext.clone();
+        let type_items = items.clone();
         cx.spawn(async move |_, cx| {
-            let (apps, own, others) = cx
+            let (ow_ext, apps, own, others) = cx
                 .background_spawn(async move {
                     let mut apps = rx_ow.await.unwrap_or_default();
+                    let ow_ext = rf_win::openwith::ext_for_items(&type_items);
+                    let ow_only = ow_ext.as_deref().is_some_and(|e| rf_core::openrules::only_these(&rf_win::openrules::rules(), e.trim_start_matches('.')));
                     let own: Vec<OwnProgram> = ow_first
                         .map(|f| rf_win::openrules::programs_for(&f))
                         .unwrap_or_default()
@@ -417,15 +418,15 @@ impl FolderView {
                     }
                     // Linux has no chooser to hand "Choose another app" to: its programs are a submenu, read here too
                     #[cfg(target_os = "linux")]
-                    let others = others_ext.as_deref().map(rf_win::openwith::other_apps).unwrap_or_default();
+                    let others = ow_ext.as_deref().map(rf_win::openwith::other_apps).unwrap_or_default();
                     #[cfg(not(target_os = "linux"))]
-                    let others: Vec<rf_win::openwith::App> = { let _ = others_ext; Vec::new() };
-                    (apps, own, others)
+                    let others: Vec<rf_win::openwith::App> = Vec::new();
+                    (ow_ext, apps, own, others)
                 })
                 .await;
             let _ = cx.update(|cx| {
                 if let Some(m) = ow_weak.upgrade() {
-                    let pending = open_with_pending(&ow_me, own, ow_ext.clone(), apps, others, ow_items.clone(), cx);
+                    let pending = open_with_pending(&ow_me, own, ow_ext, apps, others, ow_items.clone(), cx);
                     m.update(cx, |m, cx| m.set_pending("openwith", pending, cx));
                 }
             });
@@ -1027,6 +1028,18 @@ impl FolderView {
                     }
                 });
             }));
+        }
+        // Linux: a file can be made executable or have its execute bits cleared (issue 4512). The row is checked
+        // when every selected file is executable; folders are left out, since their x bit means their contents can be entered.
+        // The listing already read the mode with the size, so the menu does not touch the disk on the interface thread.
+        #[cfg(target_os = "linux")]
+        if !in_archive && let Some(all_exec) = self.selection_all_executable(items, cx) {
+            let paths = items.to_vec();
+            let label = if all_exec { t!("Çalıştırma iznini kaldır") } else { t!("Çalıştırılabilir yap") };
+            v.push(
+                Item::action(label, icon(L::Play), act(me, move |v, w, cx| v.toggle_executable(paths.clone(), !all_exec, w, cx)))
+                    .checked(all_exec),
+            );
         }
         raise(&mut v, type_from, &mut type_at);
         v.push(Item::Separator);
@@ -3175,6 +3188,12 @@ fn computer_to_pin(items: &[rf_win::shellfolder::ShellChild]) -> Option<PathBuf>
     (item.is_folder && rf_win::network::server_root(&path).is_some()).then_some(path)
 }
 
+/// Whether the shell folder `parsing` is inside a phone or a camera, so that its items can be moved away. The phone's own page lists its
+/// storages, which stay where they are, as do the computers on the Network page. A device's name begins with `\\?\`. Pure.
+fn holds_device_files(parsing: &str) -> bool {
+    parsing.split_once(r"\\?\").is_some_and(|(_, device)| device.trim_end_matches('\\').contains('\\'))
+}
+
 /// A title without a one-letter access key in brackets at its end ("Bandizip (B)" -> "Bandizip"), with the `&` already gone. Pure.
 fn strip_bracket_key(title: &str) -> &str {
     let t = title.trim_end();
@@ -3836,6 +3855,10 @@ impl FolderView {
         let me = cx.entity().downgrade();
         let mut menu = Menu::default();
         if !background {
+            // (Windows gives this menu no Cut of its own, though File Explorer shows one: issue 7836)
+            if holds_device_files(&parsing) {
+                menu.quick.push(Quick::new(L::Scissors, t!("Kes  (Ctrl+X)"), true, act(&me, |v, w, cx| v.copy_to_clipboard(Transfer::Move, w, cx))).keys("Ctrl+X"));
+            }
             menu.quick.push(Quick::new(L::Copy, t!("Kopyala  (Ctrl+C)"), true, act(&me, |v, w, cx| v.copy_to_clipboard(Transfer::Copy, w, cx))).keys("Ctrl+C"));
             // a computer of the Linux Network view: the rows a folder has for opening elsewhere (no shell adds them there)
             #[cfg(target_os = "linux")]
@@ -4164,6 +4187,19 @@ mod pin_tests {
         assert_eq!(computer_to_pin(&[item(r"\\nas\media", true)]), None, "a share is not a computer");
         assert_eq!(computer_to_pin(&[pc.clone(), pc]), None);
         assert_eq!(computer_to_pin(&[]), None);
+    }
+
+    #[test]
+    fn files_on_a_phone_can_be_cut_but_not_its_storages_or_computers() {
+        use super::holds_device_files;
+        const PHONE: &str = r"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}\\?\usb#vid_04e8&pid_6860#r58n#{6ac27878-a6fa-4155-ba85-f98f491d4f33}";
+        assert!(holds_device_files(&format!(r"{PHONE}\SID-{{10001,,1}}")), "The folders in the phone's storage");
+        assert!(holds_device_files(&format!(r"{PHONE}\SID-{{10001,,1}}\{{0009}}\{{003B}}")), "The photos in DCIM");
+        assert!(!holds_device_files(PHONE), "The phone's storages");
+        assert!(!holds_device_files(&format!(r"{PHONE}\")), "The same page, with a separator at the end");
+        assert!(!holds_device_files("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"), "The phone itself, on This PC");
+        assert!(!holds_device_files("::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}"), "The computers on the Network page");
+        assert!(!holds_device_files(r"::{26EE0668-A00A-44D7-9371-BEB064C98683}\0"), "The pages of the Control Panel");
     }
 }
 

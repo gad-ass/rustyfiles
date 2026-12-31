@@ -757,11 +757,18 @@ impl StartView {
     pub fn show_power_menu(&mut self, cx: &mut Context<Self>) {
         if self.open() && self.shown {
             self.app_menu = None;
-            self.power_hi = 0;
-            self.set_power(PowerMenu::Open, cx);
+            self.open_power_at_shut_down(cx);
         } else {
             self.power_on_shown = true;
         }
+    }
+
+    /// The power menu as Alt+F4 opens it: "Shut down" is the row Enter takes, as in the box Windows shows for these keys. (Opened with
+    /// its button, the menu begins at the top.)
+    fn open_power_at_shut_down(&mut self, cx: &mut Context<Self>) {
+        self.set_power(PowerMenu::Open, cx);
+        self.power_hi = power::shut_down_row(&self.power_items);
+        cx.notify();
     }
 
     /// Opens the text-box right-click menu for the search field at `screen_pos` (logical screen coords).
@@ -786,8 +793,7 @@ impl StartView {
         self.sync_placeholder(window, cx);
         self.focus_field(window, cx);
         if std::mem::take(&mut self.power_on_shown) {
-            self.power_hi = 0;
-            self.set_power(PowerMenu::Open, cx);
+            self.open_power_at_shut_down(cx);
         }
         cx.notify();
     }

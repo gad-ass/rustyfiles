@@ -1194,8 +1194,19 @@ fn recent_name_after_type_change(ws: &Workspace, window: &mut Window, cx: &mut A
     }
 }
 
+/// The files of a finished pick that go to the recent items, as they do from Windows' own dialog: opened and saved files, unless the
+/// app asked for none. Pure.
+fn recent_files(req: &Request, paths: &[PathBuf]) -> Vec<PathBuf> {
+    if req.not_recent || req.mode == Mode::Folder { Vec::new() } else { paths.to_vec() }
+}
+
+/// The longest the picker stays for writing the recent items, its window off the screen already.
+const RECENT_LIMIT: std::time::Duration = std::time::Duration::from_millis(500);
+
 fn finish(ws: &mut Workspace, paths: Vec<PathBuf>, window: &mut Window, cx: &mut App) {
+    let mut recent = Vec::new();
     if let Some(s) = ws.picker() {
+        recent = recent_files(&s.req, &paths);
         let key = app_key(&s.req);
         if let Some(dir) = finished_folder(s.req.mode, &paths).filter(|_| !key.is_empty()) {
             crate::settings::update(cx, move |st| {
@@ -1206,7 +1217,22 @@ fn finish(ws: &mut Workspace, paths: Vec<PathBuf>, window: &mut Window, cx: &mut
     }
     Workspace::hide_window(window);
     Workspace::release_preview_host(window);
-    window.remove_window();
+    if recent.is_empty() {
+        window.remove_window();
+        return;
+    }
+    // Windows' own dialog puts the file in the recent items itself; ours did not, so a browser's download saved outside Downloads was
+    // nowhere in Home's Recent. The window, off the screen already, is taken away only after that (it waits briefly): a rustyfiles
+    // started only for this dialog ends with its window. Not waited for here: the other windows are drawn by this thread.
+    let noted = cx.background_spawn(async move {
+        rf_win::sta::call(RECENT_LIMIT, move || recent.iter().for_each(|p| rf_win::shell::note_recent(p)));
+    });
+    window
+        .spawn(cx, async move |cx| {
+            noted.await;
+            let _ = cx.update(|window, _| window.remove_window());
+        })
+        .detach();
 }
 
 pub(crate) fn cancel(ws: &mut Workspace, window: &mut Window) {
@@ -1804,6 +1830,15 @@ mod start_folder_tests {
     use rf_core::history::Location;
     use rustyfiles_dialog::proto::{Mode, Request};
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn opened_and_saved_files_are_recent_unless_the_app_says_no() {
+        let files = [std::path::PathBuf::from(r"I:\kept\plan.pdf")];
+        let of = |mode, not_recent| super::recent_files(&Request { mode, not_recent, ..Default::default() }, &files);
+        assert_eq!(of(Mode::Save, false), files);
+        assert_eq!(of(Mode::Open, false), files);
+        assert!(of(Mode::Save, true).is_empty() && of(Mode::Folder, false).is_empty());
+    }
 
     fn req(folder: Option<&str>, from_app: Option<bool>) -> Request {
         Request { folder: folder.map(Into::into), folder_from_app: from_app, ..Default::default() }

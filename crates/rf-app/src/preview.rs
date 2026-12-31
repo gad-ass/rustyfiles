@@ -824,6 +824,9 @@ fn is_text_like(e: &Entry) -> bool {
         lower.as_str(),
         "makefile"
             | "gnumakefile"
+            | "go.mod"
+            | "go.sum"
+            | "go.work"
             | "dockerfile"
             | "license"
             | "copying"
@@ -3640,7 +3643,7 @@ mod tests {
     #[test]
     fn common_extensionless_text_files_are_text_like() {
         let entry = |name: &str| rf_core::Entry::new(name, rf_core::EntryKind::File, 256, 0, 0, 0);
-        for name in ["Makefile", "Dockerfile", "LICENSE", "README", ".bashrc", ".gitconfig", "hosts"] {
+        for name in ["Makefile", "go.mod", "Dockerfile", "LICENSE", "README", ".bashrc", ".gitconfig", "hosts"] {
             assert!(super::is_text_like(&entry(name)), "expected {name} to preview as text");
         }
         assert!(!super::is_text_like(&entry("archive.zip")));
