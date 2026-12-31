@@ -642,9 +642,9 @@ impl NotifView {
                 this.remove(id, cx);
             }));
         let body = toasts::body_lines(&t.body);
+        let item_label = if t.title.trim().is_empty() { body.clone() } else { t.title.clone() };
         let Leave { alpha, slide, room, .. } = self.leave_state(id, Instant::now());
-        let row = h_flex()
-            .id(("notif", id as usize))
+        let row = rf_ui::a11y::list_item(h_flex().id(("notif", id as usize)), item_label, selected)
             .group("notif-row")
             .w_full()
             .flex_shrink_0()
@@ -743,8 +743,7 @@ impl NotifView {
             .px(px(4.))
             .child(div().flex_1().min_w_0().truncate().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child(t!("Bildirimler")))
             .child(
-                div()
-                    .id("notif-mute")
+                rf_ui::a11y::toggle_button(div().id("notif-mute"), t!("Rahatsız etmeyin"), muted)
                     .h(px(30.))
                     .px(px(10.))
                     .mr(px(4.))
@@ -766,8 +765,7 @@ impl NotifView {
             )
             .when(show_clear, |d| {
                 d.child(
-                    div()
-                        .id("notif-clear")
+                    rf_ui::a11y::button(div().id("notif-clear"), t!("Tümünü temizle"))
                         .h(px(30.))
                         .px(px(10.))
                         .flex()
@@ -811,8 +809,7 @@ impl NotifView {
             .px(px(12.))
             .child(div().text_sm().text_center().text_color(secondary).child(notif_model::access_line(a, words)))
             .child(
-                div()
-                    .id("notif-privacy")
+                rf_ui::a11y::button(div().id("notif-privacy"), t!("Bildirim ayarlarını aç"))
                     .h(px(34.))
                     .px(px(14.))
                     .flex()
