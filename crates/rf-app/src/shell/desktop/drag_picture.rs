@@ -72,27 +72,52 @@ pub const HELD_ROW: u32 = 48;
 
 /// An item dragged out of a list, as the list has its picture at hand. WHY: without one Windows makes its own, on a white ground.
 pub struct Held {
-    pub image: std::sync::Arc<gpui::RenderImage>,
+    image: Option<std::sync::Arc<gpui::RenderImage>>,
+    /// Whose icon Windows is asked for when no picture has come yet ([`icon_source`]).
+    icon_of: std::path::PathBuf,
     /// The screen's pixels to one of the interface's.
-    pub scale: f32,
+    scale: f32,
     /// How many items are dragged: from two on their number stands on the picture.
-    pub count: usize,
+    count: usize,
     /// The number's ground and its letters.
-    pub colors: (gpui::Hsla, gpui::Hsla),
-    pub family: gpui::SharedString,
+    colors: (gpui::Hsla, gpui::Hsla),
+    family: gpui::SharedString,
+}
+
+/// The file whose icon stands for the item at `path`: its own, but of an item in an archive or on a server a stand-in of its type.
+/// Asked for its own icon, Windows would read the archive or the server. By the names alone.
+fn icon_source(path: std::path::PathBuf, is_dir: Option<bool>) -> std::path::PathBuf {
+    let far = rf_win::ftp::is_remote(&path) || path.parent().is_some_and(crate::archive_view::is_browsable_path_by_name);
+    if !far {
+        return path;
+    }
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    rf_win::thumbs::stand_in(is_dir.unwrap_or(ext.is_empty()), &ext)
 }
 
 impl Held {
+    /// `image`: the picture at hand of the grabbed item, which is at `path` (`is_dir`: `None` when that is not known).
+    pub fn new(image: Option<std::sync::Arc<gpui::RenderImage>>, path: std::path::PathBuf, is_dir: Option<bool>, count: usize, window: &gpui::Window, cx: &gpui::App) -> Self {
+        let p = crate::theme::Palette::for_window(window);
+        let family = cx.global::<crate::settings::InterfaceFont>().0.clone();
+        Self { image, icon_of: icon_source(path, is_dir), scale: window.scale_factor(), count, colors: (p.accent, p.accent_text), family }
+    }
+
     /// The picture, and where in it the pointer is: right under the item, which so hides neither the place under the pointer nor what
-    /// Windows writes beside it. Only the grabbed item is drawn, however many go with it. Not on the interface thread.
+    /// Windows writes beside it. Only the grabbed item is drawn, however many go with it. With no picture at hand
+    /// its icon is made here, as Windows would make it for a picture of its own. Not on the interface thread.
     pub fn draw(&self) -> Option<(Bgra, (i32, i32))> {
-        let size = self.image.size(0);
-        let size = (size.width.0 as u32, size.height.0 as u32);
         let count = (self.count > 1).then(|| {
             crate::ui_font::for_gdi(&self.family);
             Count::new(self.count, self.scale, |text, font, size| rf_win::text_mask::line(text, &self.family, font, size, false, true), self.colors)
         });
-        held(self.image.as_bytes(0)?, size, (HELD_MOST * self.scale).round() as u32, count.as_ref())
+        let most = (HELD_MOST * self.scale).round() as u32;
+        if let Some(image) = &self.image {
+            let size = image.size(0);
+            return held(image.as_bytes(0)?, (size.width.0 as u32, size.height.0 as u32), most, count.as_ref());
+        }
+        let icon = rf_win::thumbs::get_image(&self.icon_of, (HELD_ROW as f32 * self.scale).round() as u32, rf_win::thumbs::Kind::Icon).ok()?;
+        held(&icon.data, (icon.width, icon.height), most, count.as_ref())
     }
 }
 
@@ -322,6 +347,19 @@ mod tests {
             assert_eq!(at(pic.width - 1, 0), [0, 0, 0, 0], "round");
             assert_eq!(at(0, pic.height - 1), [10, 20, 30, 255], "the item");
         }
+    }
+
+    #[test]
+    fn an_archive_and_a_server_are_not_asked_for_an_icon() {
+        use rf_win::thumbs::stand_in;
+        use std::path::PathBuf;
+        let of = |path: &str, is_dir| super::icon_source(PathBuf::from(path), is_dir);
+        assert_eq!(of(r"C:\Demo\plan.TXT", None), PathBuf::from(r"C:\Demo\plan.TXT"));
+        assert_eq!(of(r"C:\Demo\trip.zip", Some(false)), PathBuf::from(r"C:\Demo\trip.zip"), "the archive itself");
+        assert_eq!(of(r"C:\Demo\trip.zip\day 1\plan.TXT", None), stand_in(false, "txt"));
+        assert_eq!(of(r"C:\Demo\trip.zip\day 1", Some(true)), stand_in(true, ""));
+        assert_eq!(of("sftp://example.com/trip/a.jpg", Some(false)), stand_in(false, "jpg"));
+        assert_eq!(of("ftp://example.com/trip/day 1", None), stand_in(true, ""), "with no extension a folder, as the Shelf shows it");
     }
 
     #[test]

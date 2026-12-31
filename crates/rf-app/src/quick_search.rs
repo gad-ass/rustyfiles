@@ -2287,20 +2287,11 @@ impl QuickSearch {
         let ui_thread = 0u32;
         rf_win::dnd::drag_asked();
         #[cfg(windows)]
-        let held = self.picture(&press.item, cx).map(|image| {
-            let p = Palette::for_window(window);
-            crate::shell::desktop::drag_picture::Held {
-                image,
-                scale: window.scale_factor(),
-                count: 1,
-                colors: (p.accent, p.accent_text),
-                family: cx.global::<crate::settings::InterfaceFont>().0.clone(),
-            }
-        });
+        let held = crate::held_item::Held::new(self.picture(&press.item, cx), path.clone(), None, 1, window, cx);
         let (tx, rx) = futures::channel::oneshot::channel::<Result<u32, String>>();
         rf_win::sta::run_drag(move |owner| {
             #[cfg(windows)]
-            let picture = held.and_then(|h| h.draw());
+            let picture = held.draw();
             #[cfg(not(windows))]
             let picture = None;
             let done = rf_win::dnd::drag_out_with_picture(owner, ui_thread, &[path], picture).map(|effect| effect.0).map_err(|e| format!("{e:#}"));

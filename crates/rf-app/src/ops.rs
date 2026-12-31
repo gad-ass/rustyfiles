@@ -2299,7 +2299,7 @@ impl FolderView {
     }
 
     #[cfg(windows)]
-    fn drag_cloud_files(&self, grabbed: u32, window: &mut Window, cx: &mut Context<Self>) {
+    fn drag_cloud_files(&mut self, grabbed: u32, window: &mut Window, cx: &mut Context<Self>) {
         use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
         let Some((generation, folder)) = self.cloud_target() else { return };
         let Some(button) = rf_win::dnd::held_drag_button() else { return };
@@ -2313,6 +2313,7 @@ impl FolderView {
         let files: Vec<_> = items.into_iter().filter_map(|(name, _)| folder.child(&name)).collect();
         if !files.contains(&first) { return; }
         let files = from_grabbed(files, Some(&first));
+        let held = self.held_picture(grabbed, files.len(), window, cx);
         let ui_thread = unsafe {
             let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
             windows::Win32::System::Threading::GetCurrentThreadId()
@@ -2325,7 +2326,7 @@ impl FolderView {
             // The first drag waits for the STA's hidden window to be created.
             std::thread::spawn(move || rf_win::sta::run_drag(move |owner| {
                 if crate::hyperdrive::transfer::generation() != Some(generation) || !rf_win::dnd::drag_button_down(button) { return; }
-                match rf_win::dnd::drag_downloads(owner, ui_thread, &copies.paths, button) {
+                match rf_win::dnd::drag_downloads(owner, ui_thread, &copies.paths, button, held.and_then(|h| h.draw())) {
                     Ok(effect) if effect.0 != 0 => copies.retain(),
                     Ok(_) => {}
                     Err(_) => log::warn!("hyperdrive: could not drag downloaded files"),
@@ -2353,6 +2354,13 @@ impl FolderView {
             return self.drag_cloud_files(grabbed, _window, _cx);
         }
         let items = from_grabbed(self.selection_paths(), self.path_of(grabbed).as_ref());
+        #[cfg(windows)]
+        let picture = {
+            let held = self.held_picture(grabbed, items.len(), _window, _cx);
+            move || held?.draw()
+        };
+        #[cfg(not(windows))]
+        let picture = || None;
         // Members of an archive: Windows' own ZIP folder would hand them over as virtual files, which our windows (and many programs)
         // cannot take, so a drop on the sidebar did nothing. Up to a size they are extracted first and dragged as real files, as WinRAR
         // and 7-Zip do; dropping them anywhere then copies them there. Larger ones are extracted only once they are dropped on one of our
@@ -2360,9 +2368,9 @@ impl FolderView {
         if items.iter().any(|p| crate::archive_view::split(p).is_some() && !p.exists()) {
             let bytes: u64 = self.selected.iter().filter_map(|&i| self.entries.get(i as usize)).map(|e| e.size).sum();
             if bytes <= DRAG_EXTRACT_MAX {
-                drag_archive_items_out(items);
+                drag_archive_items_out(items, picture, || {});
             } else {
-                drag_large_archive_items_out(items);
+                drag_large_archive_items_out(items, picture);
             }
             return;
         }
@@ -2371,17 +2379,10 @@ impl FolderView {
         if items.first().is_some_and(|p| rf_win::ftp::is_remote(p)) {
             let bytes: u64 = self.selected.iter().filter_map(|&i| self.entries.get(i as usize)).map(|e| e.size).sum();
             if bytes <= DRAG_EXTRACT_MAX {
-                drag_ftp_items_out(self.ftp_items(&items));
+                drag_ftp_items_out(self.ftp_items(&items), picture);
                 return;
             }
         }
-        #[cfg(windows)]
-        let picture = {
-            let held = self.held_picture(grabbed, items.len(), _window, _cx);
-            move || held?.draw()
-        };
-        #[cfg(not(windows))]
-        let picture = || None;
         drag_paths_out_with(items, picture, || {});
     }
 }
@@ -2395,9 +2396,9 @@ pub(crate) fn from_grabbed<T: PartialEq>(mut items: Vec<T>, grabbed: Option<&T>)
     items
 }
 
-/// [`drag_paths_out`] for items of an FTP server: downloaded on a thread of their own into a temp folder first, then dragged as real
+/// [`drag_paths_out_with`] for items of an FTP server: downloaded on a thread of their own into a temp folder first, then dragged as real
 /// files that may only be copied.
-fn drag_ftp_items_out(items: Vec<(String, bool)>) {
+fn drag_ftp_items_out(items: Vec<(String, bool)>, picture: impl FnOnce() -> Option<DragPicture> + Send + 'static) {
     #[cfg(windows)]
     let ui_thread = unsafe {
         let tid = windows::Win32::System::Threading::GetCurrentThreadId();
@@ -2432,7 +2433,7 @@ fn drag_ftp_items_out(items: Vec<(String, bool)>) {
         // (a program they are dropped on may open them where they are, and save there)
         crate::archive_view::note_as_made(&dest);
         rf_win::sta::run_drag(move |owner| {
-            if let Err(e) = rf_win::dnd::drag_out_copy_only(owner, ui_thread, &real) {
+            if let Err(e) = rf_win::dnd::drag_out_copy_only_with_picture(owner, ui_thread, &real, picture()) {
                 log::warn!("drag: {e:#}");
             }
         });
@@ -2443,7 +2444,7 @@ fn drag_ftp_items_out(items: Vec<(String, bool)>) {
 /// own folder for the archive hands out ([`drag_large_archive_items_out`]).
 const DRAG_EXTRACT_MAX: u64 = 256 << 20;
 
-/// [`drag_paths_out`] for members of an archive: extracted on a thread of their own first (the window does not wait), then dragged
+/// [`drag_paths_out_with`] for members of an archive: extracted on a thread of their own first (the window does not wait), then dragged
 /// as real files that may only be copied. A button let go before the extraction ended starts no drag (see `rf_win::dnd::drag_out`).
 /// What the clipboard held when it had no files: text, or a picture.
 type Pasted = rf_win::clipboard::Content;
@@ -2517,12 +2518,9 @@ pub(crate) fn write_pasted(what: Pasted, dir: PathBuf, cx: &App) -> Task<anyhow:
     })
 }
 
-pub(crate) fn drag_archive_items_out(items: Vec<PathBuf>) {
-    drag_archive_items_out_then(items, || {});
-}
-
-/// [`drag_archive_items_out`], then `ended` on the drag's thread once the drag is over.
-pub(crate) fn drag_archive_items_out_then(items: Vec<PathBuf>, ended: impl FnOnce() + Send + 'static) {
+/// A drag of archive members, extracted while it runs (up to [`DRAG_EXTRACT_MAX`]), with a picture as in [`drag_paths_out_with`]; then
+/// `ended` on the drag's thread once the drag is over.
+pub(crate) fn drag_archive_items_out(items: Vec<PathBuf>, picture: impl FnOnce() -> Option<DragPicture> + Send + 'static, ended: impl FnOnce() + Send + 'static) {
     #[cfg(windows)]
     let ui_thread = unsafe {
         let tid = windows::Win32::System::Threading::GetCurrentThreadId();
@@ -2548,7 +2546,7 @@ pub(crate) fn drag_archive_items_out_then(items: Vec<PathBuf>, ended: impl FnOnc
         copies
     });
     rf_win::sta::run_drag(move |owner| {
-        if let Err(e) = rf_win::dnd::drag_out_deferred(owner, ui_thread, members, handle, cancel) {
+        if let Err(e) = rf_win::dnd::drag_out_deferred(owner, ui_thread, members, handle, cancel, picture()) {
             log::warn!("drag: {e:#}");
         }
         ended();
@@ -2556,7 +2554,7 @@ pub(crate) fn drag_archive_items_out_then(items: Vec<PathBuf>, ended: impl FnOnc
 }
 
 /// [`drag_archive_items_out`] for more than [`DRAG_EXTRACT_MAX`]: nothing is extracted before the drop (`rf_win::dnd::drag_out_large`).
-fn drag_large_archive_items_out(items: Vec<PathBuf>) {
+fn drag_large_archive_items_out(items: Vec<PathBuf>, picture: impl FnOnce() -> Option<DragPicture> + Send + 'static) {
     #[cfg(windows)]
     let ui_thread = unsafe {
         let tid = windows::Win32::System::Threading::GetCurrentThreadId();
@@ -2567,27 +2565,18 @@ fn drag_large_archive_items_out(items: Vec<PathBuf>) {
     let ui_thread = 0u32;
     rf_win::dnd::drag_asked();
     rf_win::sta::run_drag(move |owner| {
-        if let Err(e) = rf_win::dnd::drag_out_large(owner, ui_thread, items) {
+        if let Err(e) = rf_win::dnd::drag_out_large(owner, ui_thread, items, picture()) {
             log::warn!("drag: {e:#}");
         }
     });
 }
 
-/// An OLE drag of `items` out of the window (the selection, or a recent item of the Home page).
-pub(crate) fn drag_paths_out(items: Vec<PathBuf>) {
-    drag_paths_out_then(items, || {});
-}
-
-/// [`drag_paths_out`], then `ended` on the drag's thread once the drag is over, dropped or not (the Shelf looks then which of its
-/// items were moved away).
-pub(crate) fn drag_paths_out_then(items: Vec<PathBuf>, ended: impl FnOnce() + Send + 'static) {
-    drag_paths_out_with(items, || None, ended);
-}
-
 /// What follows the pointer in a drag: its pixels, and the point of them the pointer holds.
 pub(crate) type DragPicture = (rf_win::thumbs::Bgra, (i32, i32));
 
-/// [`drag_paths_out_then`] with a picture of our own, made on the drag's thread. Without one Windows makes its own, on a white ground.
+/// An OLE drag of `items` out of the window (the selection, or a recent item of the Home page) with a picture of our own, made on the
+/// drag's thread: without one Windows makes its own, on a white ground. Then `ended` on that thread once the drag is over, dropped or
+/// not (the Shelf looks then which of its items were moved away).
 pub(crate) fn drag_paths_out_with(items: Vec<PathBuf>, picture: impl FnOnce() -> Option<DragPicture> + Send + 'static, ended: impl FnOnce() + Send + 'static) {
     {
         if items.is_empty() {

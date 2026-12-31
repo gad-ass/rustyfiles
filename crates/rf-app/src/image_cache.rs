@@ -174,7 +174,8 @@ fn file_picture_key(pane: bool, dir: &Path, name: &str, timestamps: &impl Hash, 
 /// server, and of an online-only file only the one Windows has.
 #[cfg(windows)]
 fn own_thumbnail_kind(dir: &Path, e: &Entry) -> Option<Kind> {
-    if rf_win::ftp::is_remote(dir) {
+    // (nor out of an archive: Windows would take the file out of it for its picture)
+    if rf_win::ftp::is_remote(dir) || crate::archive_view::is_browsable_path_by_name(dir) {
         None
     } else if e.is_cloud_placeholder() {
         crate::icons::has_cached_thumbnail(e).then_some(Kind::CachedThumbnail)
@@ -2126,6 +2127,7 @@ mod tests {
         assert_eq!(kind(r"C:\Photos", "a.jpg", EntryKind::File, 0x20 | 0x0040_0000), Some(Kind::CachedThumbnail), "online only: what Windows has");
         assert_eq!(kind("sftp://example.com/Photos", "a.jpg", EntryKind::File, 0x20), None);
         assert_eq!(kind("ftp://example.com/Photos", "a.jpg", EntryKind::File, 0x20), None);
+        assert_eq!(kind(r"C:\Photos\trip.zip\day 1", "a.jpg", EntryKind::File, 0x20), None, "in an archive");
         assert_eq!(kind(r"C:\Photos", "a.exe", EntryKind::File, 0x20), None, "its icon is its picture");
         assert_eq!(kind(r"C:\Photos", "Summer.jpg", EntryKind::Dir, 0x10), None);
     }
