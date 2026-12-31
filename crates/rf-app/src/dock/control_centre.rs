@@ -91,7 +91,7 @@ use super::cc_model::{self, Area, Detail, Part, Quick, QuickState, Section, Show
 use super::icons::{self, IconCache};
 use super::look::{Env, Palette};
 use super::list_turn::ListTurn;
-use super::row_glide::{RowGlide, row_height};
+use super::row_glide::{RowGlide, row_height, second_line};
 use super::sysstate::{self, SysState};
 use crate::glass_watch::{self, PopupGlass};
 use crate::t;
@@ -249,7 +249,9 @@ fn with_password_rows(networks: Vec<WifiRow>, asking: Option<&str>) -> Vec<WifiR
 #[derive(Clone)]
 enum BtRow {
     None,
-    Device(bluetooth::Device),
+    /// The device, and what it says under its name. (One that says nothing any more keeps its last words: they fade while the row
+    /// gets lower.)
+    Device(bluetooth::Device, Option<&'static str>),
 }
 
 impl BtRow {
@@ -257,7 +259,7 @@ impl BtRow {
         match self {
             BtRow::None => None,
             // (what a device calls itself can change, its address does not)
-            BtRow::Device(d) => Some(d.address.clone().map_or_else(|| (None, d.name.clone()), |a| (Some(a), String::new()))),
+            BtRow::Device(d, _) => Some(d.address.clone().map_or_else(|| (None, d.name.clone()), |a| (Some(a), String::new()))),
         }
     }
 }
@@ -2054,7 +2056,7 @@ impl CcView {
 
     /// The input devices: as the outputs (`detail_outputs`), for the microphone.
     fn detail_inputs(&self, look: &Look, cx: &mut Context<Self>) -> (AnyElement, Vec<AnyElement>) {
-        let mut rows = self.glided(&self.sound_rows, |row, i| {
+        let mut rows = self.glided(&self.sound_rows, |row, i, _| {
             let SoundRow::Device(d) = row else { return div().into_any_element() };
             let id = d.id.clone();
             let click: Option<RowClick> = (!d.default && i.is_some()).then(|| Rc::new(move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| this.choose_input(&id, window, cx)) as RowClick);
@@ -2170,7 +2172,7 @@ impl CcView {
     /// The output devices: the one Windows plays to now with a check mark (a line to read), every other as a choice (a click makes
     /// it the default output), then Windows' own sound page.
     fn detail_outputs(&self, look: &Look, cx: &mut Context<Self>) -> (AnyElement, Vec<AnyElement>) {
-        let mut rows = self.glided(&self.sound_rows, |row, i| {
+        let mut rows = self.glided(&self.sound_rows, |row, i, _| {
             let SoundRow::Device(d) = row else { return div().into_any_element() };
             let id = d.id.clone();
             let click: Option<RowClick> = (!d.default && i.is_some()).then(|| Rc::new(move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| this.choose_output(&id, window, cx)) as RowClick);
@@ -2191,7 +2193,7 @@ impl CcView {
         cx: &mut Context<Self>,
     ) -> (AnyElement, Vec<AnyElement>) {
         let slider_width = mixer_slider_width(panel_width);
-        let mut rows = self.glided(&self.sound_rows, |row, i| self.sound_mixer_row(row, i.is_none(), slider_width, look, cx));
+        let mut rows = self.glided(&self.sound_rows, |row, i, _| self.sound_mixer_row(row, i.is_none(), slider_width, look, cx));
         rows.push(self.detail_link("cc-mixer-settings", t!("Ses ayarları"), "ms-settings:apps-volume", look, cx));
         (self.detail_head(t!("Uygulama sesleri").to_string(), None, look, cx), rows)
     }
@@ -2347,8 +2349,18 @@ impl CcView {
             Some(b) if b.devices.is_empty() => self.bt_rows.set(vec![BtRow::None], BtRow::key, now, animate),
             Some(b) => {
                 // (a device that says something under its name is a taller row)
-                let tall = |d: &bluetooth::Device| if d.connected || self.bt_busy_on(d).is_some() { self.row_two / self.row_h } else { 1.0 };
-                let rows = b.devices.into_iter().map(|d| (tall(&d), BtRow::Device(d))).map(|(h, row)| (row, h)).collect();
+                let before: Vec<BtRow> = self.bt_rows.drawn(now).into_iter().map(|d| d.row.clone()).collect();
+                let row = |d: bluetooth::Device| {
+                    let says = self.bt_says(&d);
+                    let height = if says.is_some() { self.row_two / self.row_h } else { 1.0 };
+                    let mut row = BtRow::Device(d, says);
+                    let said = before.iter().find(|b| b.key() == row.key());
+                    if let (BtRow::Device(_, says @ None), Some(BtRow::Device(_, said))) = (&mut row, said) {
+                        *says = *said;
+                    }
+                    (row, height)
+                };
+                let rows = b.devices.into_iter().map(row).collect();
                 self.bt_rows.set_sized(rows, BtRow::key, now, animate);
             }
             None => self.bt_rows.clear(),
@@ -2369,11 +2381,12 @@ impl CcView {
         }
     }
 
-    /// The rows of a list as they stand now. `draw` makes one: its place in the list, `None` for one that is gone and only fading.
-    fn glided<R>(&self, list: &RowGlide<R>, mut draw: impl FnMut(&R, Option<usize>) -> AnyElement) -> Vec<AnyElement> {
+    /// The rows of a list as they stand now. `draw` makes one: its place in the list, `None` for one that is gone and only fading, and
+    /// its height, in rows of one line.
+    fn glided<R>(&self, list: &RowGlide<R>, mut draw: impl FnMut(&R, Option<usize>, f32) -> AnyElement) -> Vec<AnyElement> {
         let now = self.now_ms();
         if list.settled(now) {
-            return list.drawn(now).into_iter().map(|d| draw(d.row, d.index)).collect();
+            return list.drawn(now).into_iter().map(|d| draw(d.row, d.index, d.h)).collect();
         }
         // (every row at its own place, cut off where the list ends now: the rows under it stand there and never lie over one; a row
         // that gets its second line, or loses it, is cut off where it ends now too)
@@ -2381,7 +2394,7 @@ impl CcView {
         for d in list.drawn(now) {
             // (a row that is gone takes no click any more: the password's field must not get the keyboard back)
             let gone = d.index.is_none().then(|| div().absolute().inset_0().occlude());
-            card = card.child(div().absolute().left_0().right_0().top(px(d.y * self.row_h)).h(px(d.h * self.row_h)).overflow_hidden().opacity(d.opacity).child(draw(d.row, d.index)).children(gone));
+            card = card.child(div().absolute().left_0().right_0().top(px(d.y * self.row_h)).h(px(d.h * self.row_h)).overflow_hidden().opacity(d.opacity).child(draw(d.row, d.index, d.h)).children(gone));
         }
         vec![card.into_any_element()]
     }
@@ -2412,7 +2425,7 @@ impl CcView {
                 rows.push(self.detail_note(t!("Ağları listelemek için Windows'ta konum izni gerekiyor"), look));
                 rows.push(self.detail_link("cc-wifi-location", t!("Konum ayarları"), "ms-settings:privacy-location", look, cx));
             }
-            RadioPower::On => rows.extend(self.glided(&self.wifi_rows, |row, i| self.wifi_row(row, i, look, cx))),
+            RadioPower::On => rows.extend(self.glided(&self.wifi_rows, |row, i, _| self.wifi_row(row, i, look, cx))),
         }
         // a scan by hand: the list is scanned when it opens and Windows scans now and then, but a network just switched on (a phone's
         // hotspot) showed only after closing and opening the list again (Discord, 2026-12-14)
@@ -2480,9 +2493,20 @@ impl CcView {
         )
     }
 
-    /// One row of the Bluetooth list, at place `i`; without a place it is gone and only fading, and a click does nothing.
-    fn bt_row(&self, row: &BtRow, i: Option<usize>, look: &Look, words: Words, cx: &mut Context<Self>) -> AnyElement {
-        let BtRow::Device(d) = row else { return self.detail_line(t!("Eşleşmiş cihaz yok"), look) };
+    /// What a device says under its name: what was asked of its sound a moment ago, while Bluetooth has not yet said so, else what
+    /// it is connected for.
+    fn bt_says(&self, d: &bluetooth::Device) -> Option<&'static str> {
+        match self.bt_busy_on(d) {
+            Some(true) => Some(t!("Bağlanıyor…")),
+            Some(false) => Some(t!("Bağlantı kesiliyor…")),
+            None => d.connected.then(|| crate::i18n::t(cc_model::bt_connected_key(d.voice, d.music))),
+        }
+    }
+
+    /// One row of the Bluetooth list, at place `i` and `h` rows of one line tall; without a place it is gone and only fading, and a
+    /// click does nothing.
+    fn bt_row(&self, row: &BtRow, i: Option<usize>, h: f32, look: &Look, words: Words, cx: &mut Context<Self>) -> AnyElement {
+        let BtRow::Device(d, says) = row else { return self.detail_line(t!("Eşleşmiş cihaz yok"), look) };
         let id = i.map_or(("cc-bt-gone", 0), |i| ("cc-bt-device", i));
         let icon = if d.audio {
             L::Headphones
@@ -2491,13 +2515,6 @@ impl CcView {
         } else {
             L::Bluetooth
         };
-        // what was asked of its sound a moment ago, while Bluetooth has not yet said so
-        let busy = self.bt_busy_on(d);
-        let state = match busy {
-            Some(true) => Some(t!("Bağlanıyor…")),
-            Some(false) => Some(t!("Bağlantı kesiliyor…")),
-            None => d.connected.then(|| crate::i18n::t(cc_model::bt_connected_key(d.voice, d.music))),
-        };
         // what it says goes under its name; the battery stands alone at the right, for a connected device only (Windows keeps
         // the last level of one that is gone, on a node that stays)
         let battery = d.battery.filter(|_| d.connected).map(|level| (words.pct)(level));
@@ -2505,16 +2522,20 @@ impl CcView {
             let connected = d.connected;
             Rc::new(move |this: &mut Self, _: &mut Window, cx: &mut Context<Self>| this.choose_bt(&address, connected, cx)) as RowClick
         });
-        match state {
-            Some(state) => {
+        // (while the row grows or gets lower the second line takes as much room as there is of it: the name goes up and down with the
+        // height, and the words are seen only where the row is tall enough to show them whole)
+        let open = second_line(h, self.row_two / self.row_h);
+        match says.filter(|_| open > 0.0) {
+            Some(says) => {
+                let words = div().absolute().top(px(1.)).left_0().right_0().text_xs().line_height(px(16.)).text_color(look.pal.text_secondary().hsla()).truncate().child(says);
                 let body = v_flex()
                     .flex_1()
                     .min_w_0()
                     .justify_center()
-                    .gap(px(1.))
                     .child(div().line_height(px(18.)).truncate().child(d.name.clone()))
-                    .child(div().text_xs().line_height(px(16.)).text_color(look.pal.text_secondary().hsla()).truncate().child(state));
-                self.detail_row_sized(id, cc_model::DETAIL_TWO_LINE_ROW_H, Some(icon), body, battery, None, look, click, cx)
+                    .child(div().relative().h(px(17. * open)).flex_shrink_0().opacity((2.0 * open - 1.0).max(0.0)).child(words));
+                let height = cc_model::DETAIL_ROW_H + (cc_model::DETAIL_TWO_LINE_ROW_H - cc_model::DETAIL_ROW_H) * open;
+                self.detail_row_sized(id, height, Some(icon), body, battery, None, look, click, cx)
             }
             None => self.detail_row(id, Some(icon), d.name.clone(), battery, None, look, click, cx),
         }
@@ -2528,7 +2549,7 @@ impl CcView {
         match b.power {
             RadioPower::Disabled => rows.push(self.detail_line(t!("Kullanılamıyor"), look)),
             RadioPower::Off => rows.push(self.detail_line(t!("Bluetooth kapalı"), look)),
-            RadioPower::On => rows.extend(self.glided(&self.bt_rows, |row, i| self.bt_row(row, i, look, words, cx))),
+            RadioPower::On => rows.extend(self.glided(&self.bt_rows, |row, i, h| self.bt_row(row, i, h, look, words, cx))),
         }
         rows.push(self.detail_link("cc-bt-settings", t!("Bluetooth ayarları"), "ms-settings:bluetooth", look, cx));
         (self.detail_head("Bluetooth".into(), Some((RadioKind::Bluetooth, b.power)), look, cx), rows)
@@ -2954,7 +2975,7 @@ mod tests {
 
     #[test]
     fn a_bluetooth_device_is_the_same_row_when_it_connects_or_takes_another_name() {
-        let d = |name: &str, address: Option<&str>, connected| super::BtRow::Device(bluetooth::Device { name: name.into(), address: address.map(Into::into), connected, ..Default::default() }).key();
+        let d = |name: &str, address: Option<&str>, connected| super::BtRow::Device(bluetooth::Device { name: name.into(), address: address.map(Into::into), connected, ..Default::default() }, None).key();
         assert_eq!(d("4", Some("a1"), false), d("Phone", Some("a1"), true));
         assert_ne!(d("Mouse", None, false), d("Keyboard", None, false));
     }

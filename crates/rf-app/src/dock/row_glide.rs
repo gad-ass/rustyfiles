@@ -20,6 +20,11 @@ pub fn row_height(h: f32, scale: f32) -> f32 {
     (h * scale - 0.5).ceil() / scale
 }
 
+/// How much of its second line a row `h` rows tall has room for (0 to 1), where one with both lines is `two` rows tall.
+pub fn second_line(h: f32, two: f32) -> f32 {
+    if two > 1.0 { ((h - 1.0) / (two - 1.0)).clamp(0.0, 1.0) } else { 1.0 }
+}
+
 /// One number on its way: turned round in mid flight it goes on from where it is, as fast as it is.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Track {
@@ -282,6 +287,29 @@ mod tests {
         // the same rows again start nothing
         g.set_sized(vec![("a", 1.0), ("b", tall), ("c", 1.0)], |r| *r, 3_000, true);
         assert!(g.settled(3_000));
+    }
+
+    /// At both ends the row looks as it does at rest, on the way its second line comes and goes with the height, and the swing past
+    /// the end adds nothing.
+    #[test]
+    fn the_second_line_comes_and_goes_with_the_height() {
+        for two in [52.0 / 37.0, 1.4, 63.0 / 45.0] {
+            let share = |g: &RowGlide<&str>, t| second_line(g.drawn(t)[0].h, two);
+            let mut g = RowGlide::new();
+            g.set_sized(vec![("a", 1.0)], |r| *r, 0, true);
+            assert_eq!(share(&g, 0), 0.0);
+            for (from, tall, end) in [(0, two, 1.0), (2_000, 1.0, 0.0)] {
+                g.set_sized(vec![("a", tall)], |r| *r, from, true);
+                let mut last = 1.0 - end;
+                assert!((share(&g, from) - last).abs() < 1e-4, "nothing jumps");
+                for t in (from..from + 170).step_by(8) {
+                    let now = share(&g, t);
+                    assert!((now - last) * (2.0 * end - 1.0) >= -1e-4 && (now - last).abs() < 0.2, "at {t}: {last} to {now}");
+                    last = now;
+                }
+                assert_eq!(share(&g, from + 1_900), end);
+            }
+        }
     }
 
     #[test]
