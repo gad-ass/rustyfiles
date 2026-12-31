@@ -142,6 +142,11 @@ fn set_picture(data: &IDataObject, bgra: &crate::thumbs::Bgra, grab: (i32, i32))
     let header = BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() };
     let info = BITMAPINFO { bmiHeader: header, ..Default::default() };
     let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+    // WHY: Windows' helper is one object for the whole process, not one per thread, and it is not made for two threads: used by two at
+    // once it lost the flags, refused the picture or took the process down (seen in the tests, 33 runs of 150). The program starts its
+    // drags on one thread (`sta::run_drag`), so nothing waits here.
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     unsafe {
         let source: IDragSourceHelper = CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER)?;
         // Beside a picture of its own Windows writes what a drop would do ("Move to Photos") by itself, beside ours only when it is told
