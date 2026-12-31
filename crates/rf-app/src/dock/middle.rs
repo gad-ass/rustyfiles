@@ -2623,8 +2623,7 @@ impl Render for MiddleIsland {
                             d.child(div().absolute().bottom(u(-1.0)).right(u(-1.0)).size(u(r)).rounded_full().bg(look::attention_dot().hsla()).border(u(1.0)).border_color(gpui::hsla(0., 0., 1., 0.9)))
                         });
                     let hover_bg = pal.hover_fill().hsla();
-                    div()
-                        .id(("dock-item", ix))
+                    rf_ui::a11y::toggle_button(div().id(("dock-item", ix)), task_button_title(item, &self.last_groups, self.last_foreground), in_front)
                         .absolute()
                         .left(u(0.0))
                         .bottom(u(task_foot))
@@ -2802,8 +2801,7 @@ impl Render for MiddleIsland {
                         let g = grow * w;
                         marks(hang(div().absolute(), edge, u(dx - g), u(-up - g)).w(u(w + 2.0 * g)).h(u(w + 2.0 * g)).opacity(opacity).child(picture)).into_any_element()
                     };
-                    div()
-                        .id(("dock-item", ix))
+                    rf_ui::a11y::toggle_button(div().id(("dock-item", ix)), item_name(item), in_front)
                         .absolute()
                         .map(|d| stand(d, edge, u(0.0), u(mb + baseline)))
                         .w(u(w))
