@@ -514,6 +514,22 @@ pub(crate) fn tag_end(s: &str) -> Option<usize> {
     s.find('>')
 }
 
+/// The number of items of the list whose content `html` begins with, those of the lists inside it left out.
+fn count_items(html: &str) -> u32 {
+    let (mut depth, mut items) = (0, 0);
+    for tag in html.split('<').skip(1) {
+        let name = tag.split(|c: char| !c.is_ascii_alphanumeric() && c != '/').next().unwrap_or("").to_ascii_lowercase();
+        match name.as_str() {
+            "ul" | "ol" => depth += 1,
+            "/ul" | "/ol" if depth == 0 => break,
+            "/ul" | "/ol" => depth -= 1,
+            "li" if depth == 0 => items += 1,
+            _ => {}
+        }
+    }
+    items
+}
+
 /// The elements that have a place in a page's `<head>`.
 pub(crate) const HEAD: &[&str] = &["title", "meta", "link", "base", "style", "script", "noscript", "noframes", "template"];
 
@@ -532,8 +548,8 @@ fn html_to_plain(html: &str) -> String {
     // where the table cell the reader is in began
     let mut cell: Option<usize> = None;
     let mut skip: Option<String> = None;
-    // the lists the reader is in, a numbered one with its next number, and where the last item's mark ended
-    let mut lists: Vec<Option<u32>> = Vec::new();
+    // the lists the reader is in, a numbered one with its next number and whether it counts down, and where the last item's mark ended
+    let mut lists: Vec<Option<(u32, bool)>> = Vec::new();
     let mut mark_end = 0usize;
     let mut level = None;
     // where the open reading above a word (`<rt>`) began, and whether the page brings its brackets itself, in `<rp>`
@@ -692,9 +708,12 @@ fn html_to_plain(html: &str) -> String {
             // (a list inside an item is indented, as in the text of a Markdown file)
             out.push_str(&"  ".repeat(lists.len().saturating_sub(1).min(MAX_INDENT)));
             match lists.last_mut() {
-                Some(Some(n)) => {
+                Some(Some((n, back))) => {
+                    // (an item can have a number of its own: issue #8665)
+                    let own = crate::doc_read::parse_attrs(&tag[name.len()..]).into_iter().find(|(key, _)| key == "value");
+                    *n = own.and_then(|(_, v)| v.trim().parse().ok()).unwrap_or(*n);
                     out.push_str(&format!("{n}. "));
-                    *n = n.saturating_add(1);
+                    *n = if *back { n.saturating_sub(1) } else { n.saturating_add(1) };
                 }
                 _ => out.push_str("- "),
             }
@@ -707,7 +726,10 @@ fn html_to_plain(html: &str) -> String {
             } else {
                 let start = tag.split_once("start").and_then(|(_, v)| v.trim_start().strip_prefix('=')).map(|v| v.trim_start().trim_start_matches(['"', '\'']));
                 let start = start.and_then(|v| v.split(|c: char| !c.is_ascii_digit()).next()).and_then(|v| v.parse().ok());
-                lists.push((name == "ol").then_some(start.unwrap_or(1)));
+                let back = name == "ol" && crate::doc_read::parse_attrs(&tag[name.len()..]).iter().any(|(key, _)| key == "reversed");
+                // (lists inside lists are counted once a level: only so deep)
+                let first = if back && start.is_none() && lists.len() < MAX_INDENT { count_items(rest) } else { 1 };
+                lists.push((name == "ol").then_some((start.unwrap_or(first), back)));
             }
         }
         // (a list item's first paragraph stands beside its dash, not under it)
@@ -966,6 +988,14 @@ mod tests {
         assert_eq!(html_to_plain("<ol><li>run<pre>if x:\n    <b>y</b>\nz</pre></li></ol>"), "1. run\n  if x:\n      y\n  z\n");
         assert_eq!(html_to_plain("<ul><li>a<ul><li>b</li></ul></li><li>c</li></ul>"), "- a\n  - b\n- c\n");
         assert_eq!(html_to_plain("<ul>\n <li>a</li>\n <li>b <i>c</i> d</li>\n</ul>\n<p>e</p>"), "- a\n- b c d\n\ne\n");
+    }
+
+    #[test]
+    fn a_page_that_numbers_its_list_items_itself_keeps_the_numbers_in_text() {
+        assert_eq!(html_to_plain("<ol><li>a<li value=\"5\">b<li>c</ol>"), "1. a\n5. b\n6. c\n");
+        assert_eq!(html_to_plain("<OL Reversed>\n<li>a<ol><li>x<li>y</ol><li>b</OL><ol><li>c</ol>"), "2. a\n  1. x\n  2. y\n1. b\n\n1. c\n");
+        assert_eq!(html_to_plain("<ol reversed start=10><li>a<li>b<li value=3>c<li>d</ol>"), "10. a\n9. b\n3. c\n2. d\n");
+        assert_eq!(html_to_plain("<ul reversed><li value=4>a</ul><ol><li value=x>b</ol>"), "- a\n\n1. b\n");
     }
 
     #[test]

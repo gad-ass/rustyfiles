@@ -336,7 +336,7 @@ impl ImageView {
                 }
                 if r.is_err() {
                     // (the layer before must not stand there under this one's name)
-                    for img in v.frames.drain(..).chain(v.thumb.take()) {
+                    for img in v.frame.take().into_iter().chain(v.thumb.take()) {
                         cx.drop_image(img, None);
                     }
                 }
