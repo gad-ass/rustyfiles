@@ -75,7 +75,7 @@ impl ImageView {
 
     /// The picture of the channel that is on, once it is made. (While another layer is read, the one before stays as it was.)
     pub(super) fn channel_picture(&self) -> Option<Arc<RenderImage>> {
-        self.channels.picture.clone().filter(|_| !self.frames.is_empty() && (self.channel_on().is_some() || matches!(self.state, State::Loading)))
+        self.channels.picture.clone().filter(|_| self.frame.is_some() && (self.channel_on().is_some() || matches!(self.state, State::Loading)))
     }
 
     /// A key of the channels. False for a picture that is no EXR file: the key is not used then.
@@ -121,11 +121,11 @@ impl ImageView {
         if matches!(self.state, State::Loading) {
             return;
         }
-        let (Some((channel, _)), Some(frame)) = (self.channel_on(), self.frames.first().cloned()) else {
+        let (Some((channel, _)), Some(frame)) = (self.channel_on(), self.frame.clone()) else {
             self.set_channel_picture(None, cx);
             return;
         };
-        let inverted = self.frames_inverted;
+        let inverted = self.frame_inverted;
         let work = cx.background_spawn(async move { pixels_of(&frame).and_then(|b| render_image_owned(channel_of(b, channel, inverted))) });
         self.channels.making = Some(cx.spawn(async move |this, cx| {
             let made = work.await;
