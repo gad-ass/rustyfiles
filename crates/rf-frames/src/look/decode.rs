@@ -8,12 +8,17 @@ use anyhow::anyhow;
 use image::{AnimationDecoder, DynamicImage, ImageDecoder, RgbaImage};
 
 #[cfg(windows)]
-use crate::profile::profile_to_srgb;
+use crate::profile::{is_windows_srgb_profile, profile_to_srgb};
 use crate::thumbs::Bgra;
 
 #[cfg(not(windows))]
 fn profile_to_srgb(_profile: &[u8], _width: u32, _height: u32, _rgb: &[u8], _bits: u16) -> Option<Vec<u8>> {
     None
+}
+
+#[cfg(not(windows))]
+fn is_windows_srgb_profile(_profile: &[u8]) -> bool {
+    false
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -328,6 +333,46 @@ pub fn with_image_crate_oriented(
     with_image_crate_frames(bytes, max_side, default_orientation, resize, true, false)
 }
 
+fn png16_resize_fits(w: u32, h: u32, nw: u32, nh: u32) -> bool {
+    let bytes = |width, height, pixel_bytes| {
+        (u64::from(width) * u64::from(height)).saturating_mul(pixel_bytes)
+    };
+    let mut limits = decode_limits();
+    limits.reserve(bytes(w, h, 6)).is_ok()
+        && limits.reserve(bytes(w, nh, 16)).is_ok()
+        && limits.reserve(bytes(nw, nh, 6)).is_ok()
+}
+
+/// Whether [`tagged_png16`] has anything to do for a picture with this profile.
+pub(super) fn own_colours(profile: &[u8]) -> bool {
+    (128..=4 << 20).contains(&profile.len()) && &profile[16..20] == b"RGB " && !is_windows_srgb_profile(profile)
+}
+
+// Keep an RGB PNG's 16-bit samples through the preview fit and ICC transform.
+fn tagged_png16(img: &DynamicImage, max_side: u32, profile: &[u8]) -> Option<RgbaImage> {
+    if !own_colours(profile) {
+        return None;
+    }
+    let src = img.as_rgb16()?;
+    let (w, h) = (img.width(), img.height());
+    let (nw, nh) = fit(w, h, max_side);
+    let fitted;
+    let pixels = if (nw, nh) == (w, h) {
+        src
+    } else {
+        // The fast resizer in this build supports only 8-bit RGBA.
+        // The 16-bit resizer holds a four-channel floating-point intermediate.
+        // Keep the existing preview path if that allocation would exceed the image budget.
+        if !png16_resize_fits(w, h, nw, nh) { return None; }
+        fitted = image::imageops::resize(src, nw, nh, image::imageops::FilterType::Triangle);
+        &fitted
+    };
+    // WIC expects native little-endian samples. Every u16 byte is valid as a u8.
+    let (_, bytes, _) = unsafe { pixels.as_raw().as_slice().align_to::<u8>() };
+    let rgba = profile_to_srgb(profile, nw, nh, bytes, 16)?;
+    RgbaImage::from_raw(nw, nh, rgba)
+}
+
 /// [`with_image_crate_oriented`]; with `animate` false an animation gives its first frame alone and no other is decoded (a
 /// thumbnail shows one picture).
 pub fn with_image_crate_frames(
@@ -336,7 +381,7 @@ pub fn with_image_crate_frames(
     default_orientation: u8,
     resize: fn(RgbaImage, u32) -> RgbaImage,
     animate: bool,
-    manage_jpeg: bool,
+    manage_colour: bool,
 ) -> anyhow::Result<Decoded> {
     let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
     reader.limits(decode_limits());
@@ -351,7 +396,7 @@ pub fn with_image_crate_frames(
     if format == image::ImageFormat::OpenExr {
         super::exr_strips::check(bytes)?;
     }
-    still_of(reader, format, max_side, default_orientation, resize, manage_jpeg)
+    still_of(reader, format, max_side, default_orientation, resize, manage_colour)
 }
 
 /// One picture of a format already known: a frame of a sequence (`super::frame`), an animation's first frame alone.
@@ -372,19 +417,23 @@ fn still_of(
     max_side: u32,
     default_orientation: u8,
     resize: fn(RgbaImage, u32) -> RgbaImage,
-    manage_jpeg: bool,
+    manage_colour: bool,
 ) -> anyhow::Result<Decoded> {
     let mut dec = reader.into_decoder()?;
     let (orientation, exif, adobe) = dec.exif_metadata().ok().flatten().map(|r| exif_fields(&r, default_orientation)).unwrap_or((default_orientation, Vec::new(), false));
-    // DirectLook decodes JPEGs here, bypassing the pane's colour transform (#2171).
+    // DirectLook decodes JPEGs and PNGs here, bypassing the pane's colour transform (#2171).
     // (on the Mac the layer that shows the picture is given the file's own profile)
-    let managed = cfg!(windows) && manage_jpeg && format == image::ImageFormat::Jpeg && dec.color_type() == image::ColorType::Rgb8;
-    let profile = if managed { dec.icc_profile().ok().flatten() } else { None };
+    let managed = cfg!(windows) && manage_colour && format == image::ImageFormat::Jpeg && dec.color_type() == image::ColorType::Rgb8;
+    let managed_png16 = cfg!(windows) && manage_colour && format == image::ImageFormat::Png && dec.color_type() == image::ColorType::Rgb16;
+    let profile = if managed || managed_png16 { dec.icc_profile().ok().flatten() } else { None };
     // (`from_decoder` sets the whole picture's memory aside from the header's numbers and asks no limit, which only
     // `ImageReader::decode` does: a 54-byte BMP could ask for terabytes, and the program ended; reported privately)
     decode_limits().reserve(dec.total_bytes())?;
     let img = orient(DynamicImage::from_decoder(dec)?, orientation);
     let (width, height) = (img.width(), img.height());
+    if managed_png16 && let Some(fitted) = profile.as_deref().and_then(|p| tagged_png16(&img, max_side, p)) {
+        return Ok(Decoded { source: DecodedSource::Image, frames: vec![(to_bgra(fitted), 0)], orientation, exif, width, height, file_alpha: None });
+    }
     let linear = matches!(format, image::ImageFormat::OpenExr | image::ImageFormat::Hdr);
     let mut whole = if linear { linear_to_srgb(img) } else { rgba8(img) };
     // Some programs write a TGA with a fourth byte that they leave at 0: a picture nobody could see is not what they meant.
@@ -394,7 +443,7 @@ fn still_of(
     let mut fitted = resize(whole, max_side);
     if managed && adobe && profile.is_none() {
         adobe_to_srgb(&mut fitted);
-    } else if let Some(profile) = profile.filter(|p| p.get(16..20) == Some(b"RGB ")) {
+    } else if managed && let Some(profile) = profile.filter(|p| p.get(16..20) == Some(b"RGB ")) {
         // Only transform the fitted pixels. A broken profile still leaves a usable picture.
         let (w, h) = fitted.dimensions();
         let rgb = DynamicImage::ImageRgba8(fitted).into_rgb8();
@@ -450,6 +499,81 @@ mod tests {
         ] {
             let kind = img.color();
             assert!(super::rgba8(img.clone()) == img.into_rgba8(), "{kind:?}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn directlook_converts_16_bit_pngs_without_losing_shadow_detail() {
+        use image::ImageEncoder;
+        let source = png::Decoder::new(Cursor::new(include_bytes!("../../../rf-win/tests/data/linear16.png"))).read_info().unwrap();
+        let profile = source.info().icc_profile.as_ref().unwrap().to_vec();
+        let encode = |alpha, tagged| {
+            let mut bytes = Vec::new();
+            let mut encoder = image::codecs::png::PngEncoder::new(&mut bytes);
+            if tagged {
+                encoder.set_icc_profile(profile.clone()).unwrap();
+            }
+            // Most of a step below the first nonzero byte. In linear light the raw 16-bit value
+            // still gives a nonzero sRGB byte, while half light gives 188.
+            let rgb = if alpha { vec![100u16, 32768, 32768, 32768] } else { vec![100, 32768, 32768] };
+            let bytes16 = rgb.into_iter().flat_map(u16::to_ne_bytes).collect::<Vec<_>>().repeat(16 * 8);
+            let format = if alpha { image::ExtendedColorType::Rgba16 } else { image::ExtendedColorType::Rgb16 };
+            encoder.write_image(&bytes16, 16, 8, format).unwrap();
+            bytes
+        };
+        for alpha in [false, true] {
+            let tagged = encode(alpha, true);
+            let untagged = encode(alpha, false);
+            for max_side in [16, 8] {
+                let d = with_image_crate(&tagged, max_side).unwrap();
+                let frame = &d.frames[0].0;
+                let expected_alpha = if alpha { 128 } else { 255 };
+                assert_eq!((d.width, d.height, frame.width, frame.height), (16, 8, max_side, max_side / 2));
+                let original = with_image_crate_oriented(&tagged, max_side, 1, shrink).unwrap();
+                if alpha {
+                    assert_eq!(frame.data, original.frames[0].0.data);
+                } else {
+                    let invalid = frame.data.chunks_exact(4).find(|p| p[0].abs_diff(188) > 2
+                        || p[1].abs_diff(188) > 2 || p[2].abs_diff(5) > 2 || p[3] != expected_alpha);
+                    assert!(invalid.is_none(), "fit={max_side}: {invalid:?}");
+                }
+                assert_eq!(with_image_crate(&untagged, max_side).unwrap().frames[0].0.data, original.frames[0].0.data);
+                assert_eq!(&original.frames[0].0.data[..4], &[128, 128, 0, expected_alpha]);
+            }
+        }
+    }
+
+    #[test]
+    fn directlook_limits_16_bit_png_resize_memory() {
+        assert!(png16_resize_fits(8256, 5504, 654, 436));
+        assert!(!png16_resize_fits(9000, 9000, 4096, 4096));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn directlook_keeps_windows_srgb_16_bit_png_values() {
+        use image::ImageEncoder;
+        let Some(windows) = std::env::var_os("SystemRoot") else { return };
+        let Ok(profile) = std::fs::read(Path::new(&windows).join("System32/spool/drivers/color/sRGB Color Space Profile.icm")) else { return };
+        if !crate::profile::is_windows_srgb_profile(&profile) { return; }
+        let mut same_name = profile.clone();
+        // Change only the creator signature. The profile still has the same description and colour data.
+        same_name[80..84].copy_from_slice(b"test");
+        let rgb = DynamicImage::ImageRgb16(image::ImageBuffer::from_pixel(16, 8, image::Rgb([100, 511, 32768])));
+        let encode = |tagged| {
+            let mut bytes = Vec::new();
+            let mut encoder = image::codecs::png::PngEncoder::new(&mut bytes);
+            if tagged { encoder.set_icc_profile(profile.clone()).unwrap(); }
+            let rgb = [100u16, 511, 32768].into_iter().flat_map(u16::to_ne_bytes).collect::<Vec<_>>().repeat(16 * 8);
+            encoder.write_image(&rgb, 16, 8, image::ExtendedColorType::Rgb16).unwrap();
+            bytes
+        };
+        for max_side in [16, 8] {
+            assert!(tagged_png16(&rgb, max_side, &same_name).is_some());
+            let tagged = with_image_crate(&encode(true), max_side).unwrap();
+            let untagged = with_image_crate(&encode(false), max_side).unwrap();
+            assert_eq!(tagged.frames[0].0.data, untagged.frames[0].0.data);
         }
     }
 

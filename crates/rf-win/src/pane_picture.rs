@@ -30,7 +30,7 @@ use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::core::{Interface, w};
 
 pub(crate) use rf_frames::profile::profile_to_srgb;
-use rf_frames::profile::{copy_bgra, srgb_source, transform_to_srgb};
+use rf_frames::profile::{copy_bgra, is_windows_srgb_profile, srgb_source, transform_to_srgb};
 
 use crate::shell::ensure_com;
 use crate::thumbs::Bgra;
@@ -133,10 +133,7 @@ fn embedded_profile(factory: &IWICImagingFactory, frame: &IWICBitmapFrameDecode,
     }
 }
 
-// WIC can change channel values even when converting the Windows standard
-// sRGB profile to EXIF sRGB. Match the whole profile, never its display name.
 fn already_srgb(profile: &IWICColorContext) -> bool {
-    use sha2::{Digest, Sha256};
     unsafe {
         if profile.GetType() == Ok(windows::Win32::Graphics::Imaging::WICColorContextExifColorSpace) {
             return profile.GetExifColorSpace() == Ok(1);
@@ -144,7 +141,7 @@ fn already_srgb(profile: &IWICColorContext) -> bool {
         let mut bytes = [0; 3144];
         let mut len = 0;
         profile.GetProfileBytes(&mut bytes, &mut len).is_ok() && len as usize == bytes.len()
-            && format!("{:x}", Sha256::digest(bytes)) == "2b3aa1645779a9e634744faf9b01e9102b0c9b88fd6deced7934df86b949af7e"
+            && is_windows_srgb_profile(&bytes)
     }
 }
 

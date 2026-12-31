@@ -17,6 +17,14 @@ fn ensure_com() {
     }
 }
 
+// WIC can change channel values even when converting the Windows standard
+// sRGB profile to EXIF sRGB. Match the whole profile, never its display name.
+pub fn is_windows_srgb_profile(bytes: &[u8]) -> bool {
+    use sha2::{Digest, Sha256};
+    bytes.len() == 3144
+        && format!("{:x}", Sha256::digest(bytes)) == "2b3aa1645779a9e634744faf9b01e9102b0c9b88fd6deced7934df86b949af7e"
+}
+
 // The camera and Photoshop readers have already unpacked their pixels. Keep the source
 // precision until WIC has applied the document profile, then return straight RGBA. With a CMYK profile `rgb` holds four
 // 8-bit parts a pixel, 0 for no ink.
