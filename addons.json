@@ -1628,6 +1628,39 @@
         }
       },
       "screenshots": []
+    },
+    {
+      "id": "cmfbuds",
+      "name": "CMF Buds",
+      "version": "0.1.2",
+      "license": "MIT",
+      "source": "https://github.com/D1verlin/cmfbuds",
+      "by": "community",
+      "author": "D1verlin",
+      "experimental": true,
+      "uninstall": "--uninstall",
+      "files": {
+        "x64": {
+          "url": "https://github.com/D1verlin/cmfbuds/releases/download/v0.1.2/cmfbuds-0.1.2-x64.zip",
+          "sha256": "0247190f74a4c307755d603556d26dc8c257cb6dbe182fb2f1f57b86e17be3cd",
+          "size": 310275
+        }
+      },
+      "icon": "https://raw.githubusercontent.com/D1verlin/cmfbuds/9e90c6add14fb240f76028ef8f20657dc1871ff8/docs/icon-v2.svg",
+      "summary": "Battery levels and noise control for CMF Buds Pro 2 and Nothing Ear right in the rustyfiles Dock.",
+      "description": "See the battery of your left earbud, right earbud and charging case right in the rustyfiles Dock (or on the Windows taskbar when the Dock is off), and switch between ANC, Transparent and Off from a compact flyout.\n\nThe widget follows rustyfiles' theme, accent colour, font, text size and language (19 languages) while it runs, and hides automatically when a fullscreen app or a Dock panel opens over it. Everything talks directly to your paired earbuds over local Bluetooth: nothing is sent over the network. Settings stay in %APPDATA%\\cmfbuds\\settings.toml; starting with Windows is off by default and removed when you uninstall.",
+      "usage": "Press Open to show the battery widget in the Dock. Left-click it (or press Open again) to open the battery and noise control flyout. Right-click it to pick the Dock side (left or right), hide when disconnected, show or hide the case battery, or turn on starting with Windows. Removing the add-on stops it and clears the startup entry while keeping your settings in %APPDATA%\\cmfbuds.",
+      "locales": {
+        "ru-RU": {
+          "summary": "Заряд батареи и управление шумоподавлением для CMF Buds Pro 2 и Nothing Ear прямо в rustyfiles Dock.",
+          "description": "Показывает заряд левого и правого наушника, а также кейса прямо в rustyfiles Dock (или на панели задач Windows, если док выключен). По клику открывает компактную панель в стиле rustyfiles для переключения режимов шумоподавления: Активное, Прозрачность и Выкл.\n\nВиджет автоматически подстраивается под тему, акцент, шрифт, масштаб текста и язык rustyfiles (19 языков) и сам прячется под полноэкранными окнами или открытыми панелями дока. Связь с наушниками идёт напрямую по локальному Bluetooth, без сетевых запросов. Настройки хранятся в %APPDATA%\\cmfbuds\\settings.toml; автозапуск выключен по умолчанию и удаляется при удалении аддона.",
+          "usage": "Нажмите «Открыть», чтобы виджет появился в доке. ЛКМ по виджету (или повторное нажатие «Открыть») открывает панель заряда и шумоподавления. ПКМ открывает настройки: сторона дока (слева или справа), отображение кейса, скрытие при отключении и автозапуск с Windows. При удалении процесс останавливается, автозапуск очищается, а настройки остаются в %APPDATA%\\cmfbuds."
+        }
+      },
+      "screenshots": [
+        "https://raw.githubusercontent.com/D1verlin/cmfbuds/9e90c6add14fb240f76028ef8f20657dc1871ff8/docs/flyout-dark.png",
+        "https://raw.githubusercontent.com/D1verlin/cmfbuds/9e90c6add14fb240f76028ef8f20657dc1871ff8/docs/flyout-light.png"
+      ]
     }
   ]
 }
