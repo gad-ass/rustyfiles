@@ -392,6 +392,15 @@ fn size_of(shot: &Shot) -> (f32, f32) {
     turned_size((shot.size.0 as f32, shot.size.1 as f32), shot.shape.turned)
 }
 
+/// From now on the picture is measured by its own size, not by its thumbnail's: the framing set on the thumbnail stays (as in
+/// `loaded`, #8512).
+fn own_size(dims: &mut Option<(f32, f32)>, zoom: &mut Option<f32>, size: (f32, f32)) {
+    if let (Some(zoom), Some((width, _))) = (zoom, *dims) {
+        *zoom = zoom::keep_shown_width(*zoom, width, size.0);
+    }
+    *dims = Some(size);
+}
+
 fn ready(d: rf_win::look::decode::Decoded) -> Ready {
     // A GIF can open on an opaque canvas and clear it before the next frame.
     let has_alpha = d.frames.iter().any(|(b, _)| b.data.chunks_exact(4).any(|p| p[3] < 255));
@@ -613,7 +622,8 @@ impl ImageView {
             if !v.dims_are_own
                 && let Some(shot) = p.shot()
             {
-                (v.dims, v.dims_are_own) = (Some(size_of(shot)), true);
+                own_size(&mut v.dims, &mut v.zoom, size_of(shot));
+                v.dims_are_own = true;
             }
             if p.moving() || p.path().as_ref() != Some(&v.path) {
                 v.back_to_first_layer(cx);
@@ -1293,6 +1303,19 @@ mod tests {
     #[test]
     fn two_turns_stand_the_picture_on_its_head() {
         assert_eq!(turned(2), (3, 2, vec![6, 5, 4, 3, 2, 1]));
+    }
+
+    #[test]
+    fn the_first_frame_of_a_film_keeps_the_framing_set_on_its_thumbnail() {
+        // a 256 wide thumbnail at 2x shows 512 wide, and so does the 3200 wide frame that takes over
+        let (mut dims, mut zoom) = (Some((256., 144.)), Some(2.));
+        super::own_size(&mut dims, &mut zoom, (3200., 1800.));
+        assert_eq!(dims, Some((3200., 1800.)));
+        assert!((zoom.unwrap() * 3200. - 512.).abs() < 1e-3, "{zoom:?}");
+        // one that fits the window goes on fitting it
+        let (mut dims, mut zoom) = (Some((256., 144.)), None);
+        super::own_size(&mut dims, &mut zoom, (3200., 1800.));
+        assert_eq!((dims, zoom), (Some((3200., 1800.)), None));
     }
 
     #[test]
