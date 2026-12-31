@@ -323,6 +323,7 @@ impl DesktopView {
         // an open menu closes on this press at once (a Discord report, 2026-12-10: it sometimes needed a second click): the desktop is
         // never activated by a click, so the menu's own close on losing activation does not run, and its watch of the buttons, a look
         // every 120 ms, misses a short click
+        let dismissed_ui = crate::fluent_menu::is_open(cx) || self.renaming.is_some();
         if crate::fluent_menu::is_open(cx) {
             crate::fluent_menu::close(window, cx);
         }
@@ -337,12 +338,17 @@ impl DesktopView {
             self.commit_rename(window, cx);
         }
         let additive = ev.modifiers.control || ev.modifiers.shift;
+        // Only treat clearing a selection as consuming the click when the desktop itself was already in the foreground;
+        // if another app was active, clicking exposed wallpaper should still reveal the desktop right away.
+        let desktop_was_foreground = self.cover.filter(|h| *h != 0).is_some_and(rf_win::window::is_foreground);
+        let cleared_selection = desktop_was_foreground && !additive && !self.sel.selected.is_empty();
         if !additive {
             self.sel.clear();
         }
         self.band_fade = None;
         let pt = self.map.to_canvas(f32::from(ev.position.x), f32::from(ev.position.y));
-        self.band = Some(Band { start: pt, cur: pt, base: self.sel.selected.clone(), additive });
+        let can_toggle_desktop = !dismissed_ui && !cleared_selection && !additive && ev.click_count == 1;
+        self.band = Some(Band { start: pt, cur: pt, base: self.sel.selected.clone(), additive, can_toggle_desktop, moved: false });
         cx.notify();
     }
 
@@ -381,9 +387,9 @@ impl DesktopView {
             self.cancel_pointer(cx);
             return;
         }
-        if self.band.is_some() {
-            if let Some(b) = &mut self.band {
-                b.cur = pt;
+        if let Some(b) = &mut self.band {
+            if !b.move_to(pt) {
+                return;
             }
             self.apply_band();
             cx.notify();
@@ -419,8 +425,7 @@ impl DesktopView {
 
     fn apply_band(&mut self) {
         let Some(b) = &self.band else { return };
-        let (r, base, additive) = (rect_of(b.start, b.cur), b.base.clone(), b.additive);
-        self.sel.rubber_band(&base, r, &self.placed, additive);
+        self.sel.rubber_band(&b.base, rect_of(b.start, b.cur), &self.placed, b.additive);
     }
 
     fn begin_drag(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -436,6 +441,30 @@ impl DesktopView {
         self.drag_icons.clear();
         self.drag = Some(Drag { ids, grabbed: press.id, start, cur: start, over: None, files });
         cx.notify();
+    }
+
+    /// Hands off an active internal file drag to Windows OLE drag if the mouse button is still held
+    /// and the dragged items can leave the desktop. Returns true when a handoff occurred.
+    pub(crate) fn handoff_drag_to_ole(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(d) = self.drag.as_ref() else { return false };
+        let layout_only = self.layout_only(&d.ids);
+        let paths = self.paths_of(&d.ids);
+        let under_public = self.under_public(&paths);
+        let button_held = rf_win::dnd::held_drag_button().is_some();
+        if !should_handoff_drag(d.files && !paths.is_empty(), layout_only, self.read_only(), under_public, button_held) {
+            return false;
+        }
+        self.leave_window_with_the_drag(window, cx);
+        true
+    }
+
+    /// When the desktop window loses activation (for example on Alt+Tab), promote an active file
+    /// drag to Windows OLE drag while the mouse button is still held instead of cancelling it.
+    pub(super) fn on_window_deactivated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.handoff_drag_to_ole(window, cx) {
+            return;
+        }
+        self.cancel_pointer(cx);
     }
 
     /// The pointer left the window with files in the drag: the system's drag takes over (as in the file list), so that other programs
@@ -483,11 +512,17 @@ impl DesktopView {
         if let Some(b) = self.band.take() {
             // the band fades out where it was let go, as KDE Plasma's does, unless animations are off: then it is gone at once
             let r = rect_of(b.start, b.cur);
+            let is_click = !b.moved && r.width() < 3 && r.height() < 3;
             if crate::settings::animations() && crate::settings::selection_fade_ms(cx.global::<crate::settings::Settings>()) > 0 && (r.width() >= 3 || r.height() >= 3) {
                 self.band_fade = Some(BandFade { rect: r, started: std::time::Instant::now() });
             }
             self.drag = None;
             self.press = None;
+            if is_click && b.can_toggle_desktop && self.cover.is_some() && cx.global::<crate::settings::Settings>().desktop_click_show_desktop {
+                crate::shell::keylayer::toggle_show_desktop();
+                cx.notify();
+                return;
+            }
             // The press deliberately did not activate the cover (see activation.rs), so a marquee or drag does not take the keyboard
             // from the program being typed in. A completed background click does: Explorer focuses its desktop on click, and Ctrl+A,
             // Delete and F2 need that focus. Activate on release, after the gesture, not on the press.
@@ -760,9 +795,15 @@ impl SlowClick {
     }
 }
 
+/// Whether an active internal desktop drag should be handed off to Windows OLE drag instead of
+/// cancelled when switching away from the desktop (for example on Alt+Tab). Pure.
+pub(super) fn should_handoff_drag(has_file_drag: bool, layout_only: bool, read_only: bool, under_public: bool, button_held: bool) -> bool {
+    has_file_drag && !layout_only && !read_only && !under_public && button_held
+}
+
 /// Whether a desktop item opens on one click under the single-click setting (issue 5013): the same choices as the file
 /// list's `hand_cursor`, so "Home only" leaves the desktop on double click. Pure.
-fn opens_on_single_click(pref: crate::settings::ClickPref, is_dir: bool) -> bool {
+pub(super) fn opens_on_single_click(pref: crate::settings::ClickPref, is_dir: bool) -> bool {
     match pref {
         crate::settings::ClickPref::Never | crate::settings::ClickPref::Home => false,
         crate::settings::ClickPref::Folders => is_dir,
@@ -772,8 +813,18 @@ fn opens_on_single_click(pref: crate::settings::ClickPref, is_dir: bool) -> bool
 
 #[cfg(test)]
 mod single_click_tests {
-    use super::opens_on_single_click;
+    use super::{opens_on_single_click, should_handoff_drag};
     use crate::settings::ClickPref;
+
+    #[test]
+    fn an_active_file_drag_hands_off_to_ole_while_the_mouse_button_is_held() {
+        assert!(should_handoff_drag(true, false, false, false, true));
+        assert!(!should_handoff_drag(false, false, false, false, true), "no file drag in progress");
+        assert!(!should_handoff_drag(true, true, false, false, true), "layout-only items stay on the desktop");
+        assert!(!should_handoff_drag(true, false, true, false, true), "read-only preview never starts an OLE drag");
+        assert!(!should_handoff_drag(true, false, false, true, true), "Public Desktop items cannot be moved out");
+        assert!(!should_handoff_drag(true, false, false, false, false), "mouse button already released");
+    }
 
     #[test]
     fn the_desktop_follows_the_single_click_setting() {

@@ -1128,6 +1128,7 @@ pub(crate) fn summary(p: &Palette, cx: &mut App) -> Option<Vec<AnyElement>> {
 /// A box with words, which are the box's: a click on them ticks it. Enter is "apply" on this page, also with the keyboard on a box;
 /// Space ticks it.
 fn tick(id: usize, p: &Palette, on: bool, words: impl Into<SharedString>, run: impl Fn(&mut App) + 'static) -> Stateful<Div> {
+    let words = words.into();
     let ring = p.text;
     h_flex()
         .id(("preset-tick", id))
@@ -1152,8 +1153,8 @@ fn tick(id: usize, p: &Palette, on: bool, words: impl Into<SharedString>, run: i
             }
         })
         .on_click(move |_, _, cx| run(cx))
-        .child(crate::disk_usage::check_box(("preset-tick-box", id), on, false, p))
-        .child(typography::BODY.apply(div()).min_w_0().whitespace_normal().when(!on, |d| d.text_color(p.text_secondary)).child(words.into()))
+        .child(crate::disk_usage::check_box(("preset-tick-box", id), on, false, p, words.clone()))
+        .child(typography::BODY.apply(div()).min_w_0().whitespace_normal().when(!on, |d| d.text_color(p.text_secondary)).child(words))
 }
 
 /// What in the parts taken would protect less against losing files or unsaved work: first on the page, and taken only with its own tick.

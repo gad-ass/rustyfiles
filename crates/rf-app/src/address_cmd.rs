@@ -5,9 +5,10 @@
 //! text confirmed with Enter, in this order:
 //!
 //! 1. the text is a PLACE, read exactly as before (`parse_location`: absolute or relative path, drive, `%VAR%`, `@alias`, `home`;
-//!    `shell:` places never get here). A relative name is also tried inside the open folder, first, so a folder or file there with
-//!    the typed name always wins over a program of that name. If a place exists the tab goes there.
+//!    `shell:` places never get here, see [`Workspace::enter_shell_name`]). A relative name is also tried inside the open folder,
+//!    first, so a folder or file there with the typed name always wins over a program of that name. If a place exists the tab goes there.
 //!    A phone's folder has no path: its address is made of names (`This PC\Phone\DCIM`) and is looked for next (`shell_address`).
+//!    So is a page of the Control Panel (`Control Panel\Programs`), which Windows shows in a window of its own.
 //! 2. only when no such place exists is the text a COMMAND: the first word (or the quoted first part) is the program, the rest are
 //!    its arguments as typed. The program is looked for as the Run box would (`rf_win::runcmd`), and started through the shell with
 //!    the open folder as the working directory (the profile folder when the tab shows something that is not a folder on disk). The
@@ -36,7 +37,7 @@ use std::time::{Duration, Instant};
 use rf_core::addrcmd::{self, Intent};
 use rf_win::runcmd::{self, Started};
 
-use crate::shell_address::Open;
+use crate::shell_address::{Open, Page, Panel};
 
 use super::*;
 
@@ -78,6 +79,9 @@ enum Outcome {
     File(PathBuf),
     /// A folder with no path on a disk, found by the names in its address (a phone's, issue 5694).
     Shell(Location),
+    /// A page of the Control Panel (issue 4404) or another place only Windows can show (discussion 8001): Windows' own window shows
+    /// it, the tab stays where it is.
+    Page(Page),
     /// No place and no program: the field does what it did before.
     Neither,
     /// A program was started (or Windows is still starting it, or the user declined its own prompt: nothing to show).
@@ -406,6 +410,25 @@ impl Workspace {
         cx.notify();
     }
 
+    /// The address field's Enter for a place by the name Windows has for it ([`is_shell_name`]). One without a folder on a disk did
+    /// nothing at all (discussion 8001). An Open/Save dialog still takes only the folders on a disk.
+    pub(super) fn enter_shell_name(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let asked = Asked::new(self.active_tab().clone(), cx);
+        let typed = Location::Path(PathBuf::from(&name));
+        let work = cx.background_spawn(async move { shell_name_in_time(&name) });
+        self.focus_active(window, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = work.await;
+            let _ = this.update_in(cx, |ws, window, cx| {
+                if ws.picker.is_none() || matches!(outcome, Outcome::Go(_)) {
+                    ws.finish_address_text(outcome, asked, typed, window, cx);
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn finish_address_text(&mut self, outcome: Outcome, asked: Asked, typed: Location, window: &mut Window, cx: &mut Context<Self>) {
         // (what a program did is told all the same)
         if !matches!(outcome, Outcome::Started | Outcome::Failed(_)) && !asked.wanted(cx) {
@@ -428,6 +451,16 @@ impl Workspace {
                 tab.update(cx, |v, cx| v.open_file_after_load(file, cx));
             }
             Outcome::Shell(loc) => go(self, loc, window, cx),
+            Outcome::Page(page) => {
+                let work = cx.background_spawn(async move { open_page(&page) });
+                cx.spawn_in(window, async move |_, cx| {
+                    if let Err(e) = work.await {
+                        log::warn!("address: Windows did not open the page: {e:#}");
+                        let _ = cx.update(|window, cx| crate::prompt::notice(t!("Açılamadı"), format!("{e:#}"), window, cx));
+                    }
+                })
+                .detach();
+            }
             Outcome::Neither => go(self, typed, window, cx),
             Outcome::Started => {}
             Outcome::Failed(why) => {
@@ -523,6 +556,73 @@ fn shell_place_in_time(text: &str, open: Option<&Open>) -> Option<Location> {
     })
 }
 
+/// [`crate::shell_address::control_panel`] with the same time limit.
+fn control_panel_in_time(text: &str) -> Panel {
+    let stop = Arc::new(AtomicBool::new(false));
+    let (text, stopped) = (text.to_string(), stop.clone());
+    within(SHELL_LOOK_LIMIT, move || crate::shell_address::control_panel(&text, &stopped)).unwrap_or_else(|| {
+        log::warn!("address: the Control Panel did not answer in time");
+        stop.store(true, Ordering::Relaxed);
+        Panel::Elsewhere
+    })
+}
+
+/// Whether the text names a place the way Windows does: `shell:Downloads`, `shell:::{GUID}`, or the bare `::{GUID}` of a place that
+/// rustyfiles does not list itself (`parse_location` takes the others).
+pub(super) fn is_shell_name(text: &str) -> bool {
+    let t = text.trim();
+    if t.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("shell:")) {
+        return true;
+    }
+    #[cfg(windows)]
+    let left_to_windows = t.starts_with("::{") && rf_win::shellfolder::is_applet(t);
+    #[cfg(not(windows))]
+    let left_to_windows = false;
+    left_to_windows
+}
+
+/// [`resolve_shell_name`] with a time limit.
+fn shell_name_in_time(name: &str) -> Outcome {
+    let name = name.to_string();
+    within(SHELL_LOOK_LIMIT, move || resolve_shell_name(&name)).unwrap_or_else(|| {
+        log::warn!("address: Windows did not answer in time for a place of its own");
+        Outcome::Neither
+    })
+}
+
+/// Where a name of [`is_shell_name`] leads. What is no folder is not opened: `shell:AppsFolder\<app>` would start a program. Runs on a
+/// worker thread.
+fn resolve_shell_name(name: &str) -> Outcome {
+    // (Windows takes a bare `::{GUID}` for some places only, not for Devices and Printers, and `shell:::{GUID}` for all of them)
+    let name = &if name.starts_with("::") { format!("shell:{name}") } else { name.to_string() };
+    if let Some(ours) = Location::from_shell_name(name) {
+        return Outcome::Shell(ours);
+    }
+    if let Some(p) = rf_win::shell::resolve_shell_path(name) {
+        return Outcome::Go(p);
+    }
+    if let Some(p) = rf_win::shellfolder::browsable(name) {
+        return Outcome::Shell(Location::Shell { parsing: p.parsing, name: p.name });
+    }
+    if rf_win::shellfolder::is_folder(name) {
+        // (by the name typed: the one Windows gives back for it can be such a bare `::{GUID}`)
+        return Outcome::Page(Page { parsing: name.clone(), is_folder: true });
+    }
+    Outcome::Neither
+}
+
+/// Opens a page of the Control Panel, or another place only Windows can show, in Windows' own window. Runs on a worker thread.
+fn open_page(page: &Page) -> anyhow::Result<()> {
+    if page.is_folder {
+        // (Explorer's own verb: the plain one is rustyfiles' when it is the default file manager, issue 2273)
+        rf_win::explorer_catch::quiet_for(Duration::from_secs(5));
+        if rf_win::default_fm::open_place_in_explorer(&page.parsing) {
+            return Ok(());
+        }
+    }
+    rf_win::shellfolder::open(&page.parsing)
+}
+
 /// Where the Enter of an Open/Save dialog leads, and whether that is a file to pick. `candidate` is the typed path read against the
 /// open folder, `dest` where it goes when nothing else is found. Runs on a worker thread.
 fn resolve_in_picker(text: &str, candidate: PathBuf, dest: Location, check_file: bool, by_names: bool, open_shell: Option<&Open>) -> (bool, Location) {
@@ -595,6 +695,14 @@ fn resolve_and_run(text: &str, typed: &Path, open_dir: Option<&Path>, open_shell
             Location::Path(p) if opens_as_file(&p, path_is_file_in_time(&p, Instant::now()), browse_archives, mount_disk_images) => Outcome::File(p),
             loc => Outcome::Shell(loc),
         };
+    }
+    if !matches!(intent, Intent::Place(_)) && crate::shell_address::may_be(typed) {
+        match control_panel_in_time(text) {
+            Panel::Page(page) => return Outcome::Page(page),
+            // (not the program `control` with the rest as its arguments)
+            Panel::NoSuchPage => return Outcome::Neither,
+            Panel::Elsewhere => {}
+        }
     }
     match intent {
         Intent::Place(p) => {
@@ -841,6 +949,67 @@ mod tests {
         std::fs::create_dir_all(d.join(&name)).unwrap();
         assert!(matches!(run(&name, Some(&d), true), O::Go(p) if p == d.join(&name)));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Issue 4404: the Control Panel by its name, whatever the setting for commands. Nothing is opened by the look.
+    #[test]
+    #[cfg(windows)]
+    fn the_control_panel_is_a_place_unless_the_open_folder_has_one_of_that_name() {
+        use super::Outcome as O;
+        let name = crate::t!("Denetim Masası");
+        let d = scratch("control-panel");
+        for commands in [false, true] {
+            assert!(matches!(run(name, None, commands), O::Page(p) if p.is_folder));
+            assert!(matches!(run(&format!("{name}\\"), Some(&d), commands), O::Page(_)));
+            // (not the program `control`)
+            assert!(matches!(run(&format!("{name}\\no such page"), Some(&d), commands), O::Neither));
+        }
+        std::fs::create_dir_all(d.join(name)).unwrap();
+        assert!(matches!(run(name, Some(&d), true), O::Go(p) if p == d.join(name)));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Discussion 8001. Nothing is opened by the look.
+    #[test]
+    #[cfg(windows)]
+    fn a_shell_name_leads_to_a_folder_a_tab_or_a_window_of_windows() {
+        use super::{Location, Outcome as O, resolve_shell_name};
+        assert!(matches!(resolve_shell_name("shell:Windows"), O::Go(p) if p.is_dir()));
+        assert!(matches!(resolve_shell_name("shell:RecycleBinFolder"), O::Shell(Location::RecycleBin)));
+        assert!(matches!(resolve_shell_name("shell:MyComputerFolder"), O::Shell(at) if at == Location::this_pc()));
+        assert!(matches!(resolve_shell_name("shell:Libraries"), O::Shell(Location::Shell { .. }) | O::Go(_)));
+        for page in ["shell:ControlPanelFolder", "shell:::{A8A91A66-3A7D-4424-8D24-04E180695C7A}", "::{A8A91A66-3A7D-4424-8D24-04E180695C7A}"] {
+            let O::Page(p) = resolve_shell_name(page) else { panic!("{page} opens in Windows' own window") };
+            assert!(p.is_folder && rf_win::shellfolder::is_folder(&p.parsing), "Windows takes the name {page} is opened by");
+        }
+        assert!(matches!(resolve_shell_name("shell:no such place"), O::Neither));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn an_app_in_the_apps_folder_is_not_started_by_its_shell_name() {
+        let mut app = None;
+        let _ = rf_win::shellfolder::list("shell:AppsFolder", &|| false, &mut |batch| {
+            if app.is_none() {
+                app = batch.into_iter().find(|c| !c.is_folder);
+            }
+        });
+        let app = app.expect("Windows has at least one app");
+        let id = app.parsing.rsplit('\\').next().unwrap();
+        assert!(matches!(super::resolve_shell_name(&format!("shell:AppsFolder\\{id}")), super::Outcome::Neither), "{id}");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn only_names_windows_gives_its_places_are_shell_names() {
+        use super::is_shell_name;
+        for t in ["shell:Downloads", "  Shell:startup ", "shell:::{A8A91A66-3A7D-4424-8D24-04E180695C7A}", "::{26EE0668-A00A-44D7-9371-BEB064C98683}"] {
+            assert!(is_shell_name(t), "{t}");
+        }
+        // (the last one, This PC, is a place rustyfiles lists itself)
+        for t in ["", "shell", "shellfolder", r"C:\shell", "çşğ", "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"] {
+            assert!(!is_shell_name(t), "{t}");
+        }
     }
 
     /// Issue 5694: a phone may take seconds to be looked through, and the user may be elsewhere by then.
