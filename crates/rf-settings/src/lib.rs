@@ -2363,6 +2363,9 @@ pub struct Settings {
     pub sidebar_tree: bool,
     /// The tree opens the branch to the open folder, marks it and scrolls it into view after every navigation.
     pub sidebar_tree_follow: bool,
+    /// Following the open folder also closes the branches that do not lead to it, in the tab in front (issue 6866). Off by default:
+    /// others keep several branches open on purpose.
+    pub sidebar_tree_close_others: bool,
     /// Following a pinned folder reveals it under Folders instead of selecting the shortcut (issue 7670).
     pub sidebar_tree_follow_pins: bool,
     /// The pinned folders always show, without their heading, and each has an arrow that opens its subfolders in place. Off by default.
@@ -3579,6 +3582,7 @@ impl Default for Settings {
             sidebar_network_drives_apart: false,
             sidebar_tree: false,
             sidebar_tree_follow: true,
+            sidebar_tree_close_others: false,
             sidebar_tree_follow_pins: false,
             sidebar_pins_tree: false,
             address_commands: true,
@@ -4458,7 +4462,16 @@ impl Settings {
     /// mistyped enum) falls back to its default instead of resetting every setting. Only a
     /// TOML syntax error fails.
     pub fn parse_lenient(text: &str) -> Result<Settings, toml::de::Error> {
-        let table: toml::Table = toml::from_str(text)?;
+        // (the channel's older name, which the settings are not filled up under: beside the default of the new name it was one field
+        // twice, and the user's choice was dropped as an invalid value, issue 8615)
+        let read = || -> Result<toml::Table, toml::de::Error> {
+            let mut table: toml::Table = toml::from_str(text)?;
+            if let Some(channel) = table.remove("update_channel") {
+                table.entry("beta_updates").or_insert(channel);
+            }
+            Ok(table)
+        };
+        let table = read()?;
         // (before the loop takes the table apart) a file from before the one switch that has the dock on: which parts does it not name?
         let unnamed: Vec<String> = if matches!(table.get("dock_enabled"), Some(toml::Value::Boolean(true))) && !table.contains_key("dock_one_switch") {
             crate::dock_parts::Part::ALL.iter().map(|p| p.field()).filter(|f| !table.contains_key(*f)).map(str::to_string).collect()
@@ -4472,7 +4485,7 @@ impl Settings {
             s.parts_unnamed_in_old_file = unnamed;
             return Ok(s);
         }
-        let table: toml::Table = toml::from_str(text)?;
+        let table = read()?;
         let mut base = toml::Table::try_from(Settings::default()).unwrap_or_default();
         // Only a value that already failed is taken apart: a table that cannot be read as a whole is tried field by field against
         // the defaults already in `base`, so one bad nested value does not take its valid neighbours down with it. Anything that
@@ -4798,6 +4811,21 @@ mod thumbnail_tests {
 mod history_excluded_tests {
     use super::Settings;
 
+    /// Issue 8615: a file that names the update channel only by its older name lost the choice.
+    #[test]
+    fn the_update_channel_is_read_under_its_older_name_too() {
+        use super::UpdateChannel;
+        let channel = |text: &str| Settings::parse_lenient(text).unwrap().beta_updates;
+        for name in ["beta_updates", "update_channel"] {
+            assert_eq!(channel(&format!("{name} = \"nightly\"")), UpdateChannel::Nightly, "{name}");
+            assert_eq!(channel(&format!("{name} = \"canary\"")), UpdateChannel::Canary, "{name}");
+            // (also when another value of the file cannot be read)
+            assert_eq!(channel(&format!("{name} = \"canary\"\ntheme = 7")), UpdateChannel::Canary, "{name}");
+            assert_eq!(channel(&format!("{name} = \"no such channel\"")), UpdateChannel::Stable, "{name}");
+        }
+        assert_eq!(channel("beta_updates = \"canary\"\nupdate_channel = \"nightly\""), UpdateChannel::Canary, "the newer name counts");
+    }
+
     /// Issue 5722: empty unless the user adds a folder, also for a file from before the setting; a list survives a save.
     #[test]
     fn the_folders_left_out_of_the_history_survive_a_save() {
@@ -4848,6 +4876,16 @@ mod layout_direction_tests {
         assert!(!LayoutDirection::Ltr.is_rtl(Lang::System));
         assert!(LayoutDirection::Rtl.is_rtl(Lang::System));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn closing_the_other_branches_of_the_tree_is_opt_in() {
+    let mut s = Settings::parse_lenient("sidebar_tree = true\nsidebar_tree_follow = true").unwrap();
+    assert!(!s.sidebar_tree_close_others);
+    s.sidebar_tree_close_others = true;
+    let saved = toml::to_string_pretty(&s).unwrap();
+    assert!(Settings::parse_lenient(&saved).unwrap().sidebar_tree_close_others);
 }
 
 #[cfg(test)]

@@ -93,6 +93,9 @@ fn commands() -> Vec<Cmd> {
         cmd!("Ara", "Ctrl+F", L::Search, FocusSearch),
         cmd!("Bu klasörü filtrele", "Ctrl+Shift+F", L::ListFilter, ToggleFilter),
         cmd!("Gizli öğeleri göster/gizle", "Ctrl+H", L::Eye, ToggleHidden),
+        // The View menu's switches can be given keys in Settings (issue 8033).
+        cmd!("Dosya uzantıları", "", L::FileType, ToggleFileExtensions),
+        cmd!("Küçük resimler", "", L::Image, ToggleThumbnails),
         cmd!("Detay görünümü", "Ctrl+Shift+1", L::List, ViewDetails),
         cmd!("Izgara görünümü", "Ctrl+Shift+2", L::LayoutGrid, ViewGrid),
         cmd!("Sütun görünümü", "Ctrl+Shift+3", L::Columns3, ViewColumns),
@@ -407,6 +410,17 @@ impl CommandPalette {
         cx.notify();
     }
 
+    /// Leaves out past folders that turned out not to be there any more, while the list is open.
+    pub fn leave_out(&mut self, gone: &[PathBuf], cx: &mut Context<Self>) {
+        let before = self.folders.len();
+        self.folders.retain(|v| !gone.contains(&v.path));
+        if self.folders.len() != before {
+            let selected = self.selected;
+            self.refilter(cx);
+            self.selected = selected.min(self.rows().saturating_sub(1));
+        }
+    }
+
     /// The rows drawn (and walked by Up/Down): the path row and the listed others (`listed`).
     fn rows(&self) -> usize {
         listed(self.mode, self.filtered.len()) + usize::from(self.path.is_some())
@@ -434,8 +448,7 @@ impl CommandPalette {
 
     fn row(&self, ix: usize, icon: L, label: String, keys: SharedString, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let sel = ix == self.selected;
-        h_flex()
-            .id(("pal", ix))
+        rf_ui::a11y::option(h_flex().id(("pal", ix)), label.clone(), sel)
             .h(px(ROW_H))
             .flex_shrink_0()
             .px_3()
@@ -658,6 +671,19 @@ mod tests {
             let keys: Vec<_> = shortcuts.iter().filter(|row| row.2 == name).map(|row| row.1).collect();
             assert_eq!(keys, [""], "{name} in Keyboard shortcuts");
             assert!(!super::english_name(name).is_empty(), "{name} has an English search term");
+        }
+    }
+
+    #[test]
+    fn file_extensions_and_thumbnails_can_have_shortcuts_but_start_without_keys() {
+        let palette = commands();
+        let shortcuts = super::shortcut_entries();
+        for (name, label) in [("ToggleFileExtensions", "File extensions"), ("ToggleThumbnails", "Thumbnails")] {
+            let count = palette.iter().filter(|c| (c.action)().name().rsplit("::").next() == Some(name)).count();
+            assert_eq!(count, 1, "{name} in the palette");
+            let keys: Vec<_> = shortcuts.iter().filter(|row| row.2 == name).map(|row| row.1).collect();
+            assert_eq!(keys, [""], "{name} in Keyboard shortcuts");
+            assert_eq!(super::english_name(name), label);
         }
     }
 

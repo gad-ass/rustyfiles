@@ -61,12 +61,17 @@ fn bytes(text: &str, range: Range<usize>) -> Range<usize> {
 /// How long composed text stands still before a search box hears of it.
 const SETTLE: Duration = Duration::from_millis(250);
 
-/// Whether a search box should hear of this composed text: it ends with a whole Korean syllable, or it is gone after one was told. The
+/// Whether a search box should hear of this composed text: it ends with a whole Korean syllable, or it changed after one was told. The
 /// letters of Pinyin and kana on the way to a word are no text to search for, and neither is a single Korean letter.
 fn tells(marked: &str, told: bool) -> bool {
-    match marked.chars().next_back() {
-        Some(c) => ('\u{AC00}'..='\u{D7A3}').contains(&c),
-        None => told,
+    told || marked.chars().next_back().is_some_and(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c))
+}
+
+/// `text` without the single Korean letter that `marked` ends with, if it does. Backspace leaves one of a syllable: 티 becomes ㅌ.
+fn without_letter(text: &SharedString, marked: &Range<usize>) -> SharedString {
+    match text[marked.clone()].char_indices().next_back() {
+        Some((at, '\u{3131}'..='\u{318E}')) => format!("{}{}", &text[..marked.start + at], &text[marked.end..]).into(),
+        _ => text.clone(),
     }
 }
 
@@ -220,6 +225,14 @@ impl InputState {
     }
 
     pub fn value(&self) -> SharedString { self.value.text.clone() }
+    /// The text a search box searches for after `Change` or `Composing`. It is `value`, except when Backspace took a composed syllable
+    /// apart that was searched for already: 러스티 is then 러스ㅌ, which finds nothing, so the search goes back to 러스 (issue 7824).
+    pub fn search_text(&self) -> SharedString {
+        match &self.composition {
+            Some(c) if self.told => without_letter(&self.value.text, &c.marked),
+            _ => self.value(),
+        }
+    }
     pub fn selected_range(&self) -> Range<usize> { self.value.range() }
     pub fn cursor(&self) -> usize { self.value.head }
     /// The text the edit behind the last `Change` took out: the selection that was typed over, for one. A subscriber cannot tell it from
@@ -496,11 +509,26 @@ mod tests {
         assert!(tells("티", false));
         assert!(tells("러스티", false), "Some input methods compose a whole word");
         assert!(!tells("ㅌ", false), "A single letter is no syllable yet");
-        assert!(!tells("ㅌ", true));
         assert!(!tells("zhang", false), "Pinyin before the characters are chosen");
         assert!(!tells("ち", false), "Kana before the word is chosen");
         assert!(tells("", true), "The syllable a search box has was deleted");
         assert!(!tells("", false));
+    }
+
+    #[test]
+    fn deleting_part_of_a_searched_korean_syllable_searches_for_the_text_before_it() {
+        let mut v = Value { text: "러스.txt".into(), anchor: 6, head: 6, extra: None };
+        let mut composition = None;
+        assert!(apply_preedit(&mut v, &mut composition, None, "티", None).is_none());
+        let marked = composition.as_ref().unwrap().marked.clone();
+        assert_eq!(without_letter(&v.text, &marked).as_str(), "러스티.txt", "A whole syllable is searched for");
+
+        assert!(apply_preedit(&mut v, &mut composition, None, "ㅌ", None).is_none());
+        let marked = composition.as_ref().unwrap().marked.clone();
+        assert_eq!(v.text.as_str(), "러스ㅌ.txt", "The box still shows the letter");
+        assert!(tells(&v.text[marked.clone()], true), "The search box hears that the syllable is gone");
+        assert_eq!(without_letter(&v.text, &marked).as_str(), "러스.txt", "The search leaves the letter out");
+        assert_eq!(without_letter(&"러스ㅌ".into(), &(0..9)).as_str(), "러스", "Some input methods compose a whole word");
     }
 
     #[test]

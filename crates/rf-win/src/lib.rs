@@ -151,6 +151,7 @@ pub mod convert_video;
 pub mod convert_documents;
 pub mod device_eject;
 pub mod scrollbars;
+pub mod saved_files;
 pub mod sendto;
 pub mod startup;
 pub mod single_instance;
