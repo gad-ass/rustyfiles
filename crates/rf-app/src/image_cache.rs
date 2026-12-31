@@ -191,6 +191,19 @@ fn type_icon_key(slot: &str, ext: &str, size: impl Hash, generation: u32) -> u64
     key_of(&[&slot, &ext, &size, &generation])
 }
 
+/// An icon pack's picture: a pack can have others for light and for dark.
+fn pack_key(pack: &str, dark: bool, names: &str, px: u32) -> u64 {
+    key_of(&[&"pack", &pack, &dark, &names, &px])
+}
+
+/// Light or dark was switched: the pack's picture of `before` stays until the other one is made.
+fn until_made(made: PackPicture, before: Option<&Slot>) -> PackPicture {
+    match (made, before) {
+        (PackPicture::Pending, Some(Slot::Ready(im, _))) => PackPicture::Ready(im.clone()),
+        (made, _) => made,
+    }
+}
+
 /// Follows the default apps while the program runs: a type given another app shows that app's icon at once, not after a restart
 /// (issue 1715). Only the icons kept per file type are asked for again, not the thumbnails or the icons of single files.
 #[cfg(windows)]
@@ -944,16 +957,18 @@ impl ImageCache {
         }
         let dark = crate::settings::effective_dark();
         let joined = names.join("\0");
-        let key = key_of(&[&"pack", &pack, &dark, &joined, &px]);
+        let key = pack_key(pack, dark, &joined, px);
+        let before = pack_key(pack, !dark, &joined, px);
         let pack = pack.to_string();
         let names: Vec<String> = names.iter().map(|n| (*n).to_string()).collect();
-        self.pack_picture(key, move || {
+        let made = self.pack_picture(key, move || {
             let names: Vec<&str> = names.iter().map(String::as_str).collect();
-            match crate::icon_theme::image_for_names(&pack, &names, px) {
+            match crate::icon_theme::image_for_names(&pack, dark, &names, px) {
                 Some(icon) => PackPicture::Ready(icon),
                 None => PackPicture::Native,
             }
-        }, cx)
+        }, cx);
+        until_made(made, self.map.get(&before))
     }
 
     /// Pack artwork for an entry, or `Native` when the shell owns it. Nothing reads a pack file or `desktop.ini` here.
@@ -1265,6 +1280,11 @@ impl ImageCache {
     /// in very small pictures", which would hide how big the picture is.
     pub fn thumbnail_real(&mut self, dir: &Path, e: &Entry, size: u32, box_px: u32, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
         self.thumbnail_as(dir, e, size, None, false, Some(box_px), false, cx).0
+    }
+
+    #[cfg(windows)]
+    pub fn picture_waiting(&self) -> bool {
+        self.pool.urgent_waiting()
     }
 
     /// A local photo already in memory should appear even during key repeat.
@@ -1632,6 +1652,24 @@ mod tests {
         assert_eq!(photo.source_for(&previous), None);
         assert_eq!(Slot::Ready(shown.clone(), None).source_for(&shown), None);
         assert_eq!(Slot::Pending.source_for(&shown), None);
+    }
+
+    /// Light or dark switched: a pack's picture has a place of its own for each, and the old one shows only until the new one is there.
+    #[test]
+    fn a_packs_picture_of_before_stays_only_until_the_other_is_made() {
+        use super::{Bgra, PackPicture, Slot, pack_key, to_render_image, until_made};
+        assert_ne!(pack_key("Papirus", true, "folder", 16), pack_key("Papirus", false, "folder", 16));
+        let picture = |v| to_render_image(&Bgra { width: 1, height: 1, data: vec![v, v, v, 255] }).unwrap();
+        let (light, dark) = (picture(250), picture(5));
+        let before = Slot::Ready(light.clone(), None);
+        let shown = |made, before| match until_made(made, before) {
+            PackPicture::Ready(im) => Some(im),
+            _ => None,
+        };
+        assert!(shown(PackPicture::Pending, Some(&before)).is_some_and(|im| std::sync::Arc::ptr_eq(&im, &light)));
+        assert!(shown(PackPicture::Ready(dark.clone()), Some(&before)).is_some_and(|im| std::sync::Arc::ptr_eq(&im, &dark)));
+        assert!(shown(PackPicture::Native, Some(&before)).is_none(), "the other variant has none: Windows' icon");
+        assert!(shown(PackPicture::Pending, None).is_none());
     }
 
     #[test]

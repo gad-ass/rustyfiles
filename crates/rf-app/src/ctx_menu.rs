@@ -355,6 +355,8 @@ impl FolderView {
         } else {
             fluent_menu::show_context_at_once(menu, pos, act(&me, move |v, w, cx| v.show_native_menu(background, w, cx)), window, cx)
         };
+        let kind = if background { "folder background" } else if self.selected_are_dirs() { "folders" } else { "files" };
+        menu_view.update(cx, |m, _| m.expect_rows(kind));
         if !background {
             self.prepare_again_after(&menu_view, items.clone(), cx);
         }
@@ -861,6 +863,13 @@ impl FolderView {
             }
             None => {}
         }
+        // a server's share, in the short menu too: Windows' own window with the address filled in (issue 1666)
+        if single_dir && let Some(share) = rf_win::network::share_root(&target_dir) {
+            v.push(Item::action(t!("Ağ sürücüsüne bağlan…"), icon(L::Network), move |w, _| {
+                let (owner, share) = (crate::workspace::Workspace::hwnd(w).unwrap_or(0), share.clone());
+                std::thread::spawn(move || rf_win::network::map_share_dialog(owner, &share));
+            }));
+        }
         // a folder of the user's own in the sidebar's Drives section (issue 408)
         if full && single_dir && crate::archive_view::split(&target_dir).is_none() && target_dir.parent().is_some() {
             let d = target_dir.clone();
@@ -1009,6 +1018,18 @@ impl FolderView {
                     }
                 });
             }));
+        }
+        // Linux: a file can be made executable or have its execute bits cleared (issue 4512). The row is checked
+        // when every selected file is executable; folders are left out, since their x bit means their contents can be entered.
+        // The listing already read the mode with the size, so the menu does not touch the disk on the interface thread.
+        #[cfg(target_os = "linux")]
+        if !in_archive && let Some(all_exec) = self.selection_all_executable(items, cx) {
+            let paths = items.to_vec();
+            let label = if all_exec { t!("Çalıştırma iznini kaldır") } else { t!("Çalıştırılabilir yap") };
+            v.push(
+                Item::action(label, icon(L::Play), act(me, move |v, w, cx| v.toggle_executable(paths.clone(), !all_exec, w, cx)))
+                    .checked(all_exec),
+            );
         }
         raise(&mut v, type_from, &mut type_at);
         v.push(Item::Separator);
@@ -3157,6 +3178,12 @@ fn computer_to_pin(items: &[rf_win::shellfolder::ShellChild]) -> Option<PathBuf>
     (item.is_folder && rf_win::network::server_root(&path).is_some()).then_some(path)
 }
 
+/// Whether the shell folder `parsing` is inside a phone or a camera, so that its items can be moved away. The phone's own page lists its
+/// storages, which stay where they are, as do the computers on the Network page. A device's name begins with `\\?\`. Pure.
+fn holds_device_files(parsing: &str) -> bool {
+    parsing.split_once(r"\\?\").is_some_and(|(_, device)| device.trim_end_matches('\\').contains('\\'))
+}
+
 /// A title without a one-letter access key in brackets at its end ("Bandizip (B)" -> "Bandizip"), with the `&` already gone. Pure.
 fn strip_bracket_key(title: &str) -> &str {
     let t = title.trim_end();
@@ -3650,6 +3677,7 @@ pub fn load_shell_more(menu: WeakEntity<fluent_menu::MenuView>, target: ShellTar
     if inline && let Some(m) = menu.upgrade() {
         m.update(cx, |m, _| m.hold_back("more"));
     }
+    let _ = menu.update(cx, |m, _| m.expect_rows("sidebar"));
     let names = names_of_target(&target);
     let (tx, rx) = oneshot::channel();
     rf_win::sta::run_menu(move |owner| {
@@ -3817,6 +3845,10 @@ impl FolderView {
         let me = cx.entity().downgrade();
         let mut menu = Menu::default();
         if !background {
+            // (Windows gives this menu no Cut of its own, though File Explorer shows one: issue 7836)
+            if holds_device_files(&parsing) {
+                menu.quick.push(Quick::new(L::Scissors, t!("Kes  (Ctrl+X)"), true, act(&me, |v, w, cx| v.copy_to_clipboard(Transfer::Move, w, cx))).keys("Ctrl+X"));
+            }
             menu.quick.push(Quick::new(L::Copy, t!("Kopyala  (Ctrl+C)"), true, act(&me, |v, w, cx| v.copy_to_clipboard(Transfer::Copy, w, cx))).keys("Ctrl+C"));
             // a computer of the Linux Network view: the rows a folder has for opening elsewhere (no shell adds them there)
             #[cfg(target_os = "linux")]
@@ -3875,6 +3907,7 @@ impl FolderView {
         } else {
             fluent_menu::show_context(menu, window.mouse_position(), window, cx)
         };
+        menu_view.update(cx, |m, _| m.expect_rows(if background { "device background" } else { "device items" }));
         let target = match items.as_slice() {
             [] => ShellTarget::Background(PathBuf::from(&parsing)),
             [one] => ShellTarget::One(one.clone()),
@@ -4144,6 +4177,19 @@ mod pin_tests {
         assert_eq!(computer_to_pin(&[item(r"\\nas\media", true)]), None, "a share is not a computer");
         assert_eq!(computer_to_pin(&[pc.clone(), pc]), None);
         assert_eq!(computer_to_pin(&[]), None);
+    }
+
+    #[test]
+    fn files_on_a_phone_can_be_cut_but_not_its_storages_or_computers() {
+        use super::holds_device_files;
+        const PHONE: &str = r"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}\\?\usb#vid_04e8&pid_6860#r58n#{6ac27878-a6fa-4155-ba85-f98f491d4f33}";
+        assert!(holds_device_files(&format!(r"{PHONE}\SID-{{10001,,1}}")), "The folders in the phone's storage");
+        assert!(holds_device_files(&format!(r"{PHONE}\SID-{{10001,,1}}\{{0009}}\{{003B}}")), "The photos in DCIM");
+        assert!(!holds_device_files(PHONE), "The phone's storages");
+        assert!(!holds_device_files(&format!(r"{PHONE}\")), "The same page, with a separator at the end");
+        assert!(!holds_device_files("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"), "The phone itself, on This PC");
+        assert!(!holds_device_files("::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}"), "The computers on the Network page");
+        assert!(!holds_device_files(r"::{26EE0668-A00A-44D7-9371-BEB064C98683}\0"), "The pages of the Control Panel");
     }
 }
 
