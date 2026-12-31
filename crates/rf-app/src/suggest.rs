@@ -778,8 +778,7 @@ pub(crate) fn invitation(p: &Palette, now_ms: i64, cx: &mut App) -> Option<AnyEl
                 .child(Icon::new(icon).size(px(16.)).text_color(p.accent))
                 .child(div().flex_1().min_w_0().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(title))
                 .child(
-                    div()
-                        .id(("invitation-close", card as usize))
+                    rf_ui::a11y::button(div().id(("invitation-close", card as usize)), t!("Sonra"))
                         .p_1()
                         .rounded(theme::RADIUS_SM)
                         .cursor_pointer()
@@ -847,8 +846,7 @@ pub fn quick_setup(p: &Palette, width: f32, cx: &App) -> AnyElement {
                 .child(div().text_xs().text_color(p.text_tertiary).child(format!("{done} / {}", items.len())))
                 .child(div().flex_1())
                 .child(
-                    div()
-                        .id("qs-close")
+                    rf_ui::a11y::button(div().id("qs-close"), t!("Kapat; Ayarlar › Yardım ve ipuçları'ndan yeniden açılır"))
                         .p_1()
                         .rounded(theme::RADIUS_SM)
                         .cursor_pointer()

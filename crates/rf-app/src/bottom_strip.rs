@@ -56,8 +56,7 @@ impl Strip {
             .child(div().flex_1().min_w_0().child(self.text.clone()))
             .children(self.buttons.iter().map(|b| {
                 let press = b.press.clone();
-                div()
-                    .id(b.id)
+                rf_ui::a11y::button(div().id(b.id), b.label)
                     .px_2()
                     .py_0p5()
                     .flex_shrink_0()
