@@ -11,6 +11,7 @@ pub mod app_icon {
     use std::path::PathBuf;
     pub fn candidates() -> Vec<PathBuf> { Vec::new() }
     pub fn apply(_wanted: Option<&str>) -> usize { 0 }
+    pub fn points_at_us(_target: &str) -> bool { false }
     pub fn apply_to_windows(_wanted: Option<&str>) -> usize { 0 }
 }
 
@@ -395,6 +396,7 @@ pub mod default_fm {
     }
     pub fn add_archives(_exe: &str, _classes: &str) -> bool { false }
     pub fn set_app_icon(_icon: Option<&str>, _classes: &str) -> bool { false }
+    pub fn set_menu_icon(_icon: Option<&str>, _classes: &str) -> bool { false }
     pub fn forwarded_recently(_arg: &str) -> bool { false }
     pub fn note_forward(_arg: &str) {}
     pub fn other_folder_handler(_classes: &str) -> Option<OtherHandler> { None }
@@ -876,6 +878,7 @@ pub mod localized {
 
 pub mod menu_theme {
     pub fn set_wanted(_dark: Option<bool>) {}
+    pub fn follow(_hwnd: isize) {}
 }
 
 pub mod mft {}
@@ -1044,6 +1047,7 @@ pub mod preview_host {
     pub fn reposition(_rect: [i32; 4]) {}
     pub fn hide() {}
     pub fn release_paths(_paths: &[std::path::PathBuf], _limit: std::time::Duration) -> bool { true }
+    pub fn keep_off(_paths: &[std::path::PathBuf]) {}
     pub fn detach_for_hide() {}
     pub fn hide_for_owner(_hwnd: isize) {}
     pub fn detach_from(_hwnd: isize) {}

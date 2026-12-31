@@ -573,8 +573,7 @@ fn targets_first(moves: Vec<rename::Step>, orig: &std::collections::HashMap<Stri
 }
 
 fn checkbox(id: &'static str, label: &'static str, on: bool, p: &Palette) -> Stateful<Div> {
-    h_flex()
-        .id(id)
+    rf_ui::a11y::checkbox(h_flex().id(id), label, on)
         .gap_2()
         .items_center()
         .cursor_pointer()
@@ -595,8 +594,7 @@ fn checkbox(id: &'static str, label: &'static str, on: bool, p: &Palette) -> Sta
 }
 
 fn chip(id: impl Into<ElementId>, label: &'static str, on: bool, p: &Palette) -> Stateful<Div> {
-    div()
-        .id(id)
+    rf_ui::a11y::toggle_button(div().id(id), label, on)
         .px_3()
         .py_1()
         .rounded(theme::RADIUS_SM)
@@ -608,8 +606,7 @@ fn chip(id: impl Into<ElementId>, label: &'static str, on: bool, p: &Palette) ->
 }
 
 fn button(id: &'static str, label: &'static str, primary: bool, enabled: bool, p: &Palette) -> Stateful<Div> {
-    div()
-        .id(id)
+    rf_ui::a11y::button(div().id(id), label)
         .h(px(32.))
         .px_4()
         .flex()
@@ -657,8 +654,7 @@ impl Render for BulkRename {
                     .child(div().text_xs().text_color(p.text_secondary).child(crate::i18n::items(self.names.len()))),
             )
             .child(
-                div()
-                    .id("br-close")
+                rf_ui::a11y::button(div().id("br-close"), t!("Kapat"))
                     .size(px(28.))
                     .flex()
                     .items_center()
@@ -918,6 +914,7 @@ impl Render for BulkRename {
             format!("{} {}", crate::i18n::items(changed), t!("değişecek"))
         };
 
+        let about = format!("{}\n{status}", crate::i18n::items(self.names.len()));
         let footer = h_flex()
             .px_4()
             .py_3()
@@ -951,7 +948,7 @@ impl Render for BulkRename {
                 .children(self.errors.iter().take(6).map(|(names, why)| div().child(crate::i18n::td(&format!("{names}: {why}")))))
         });
 
-        let card = v_flex()
+        let card = rf_ui::a11y::dialog(v_flex().id("bulk-rename"), t!("Toplu yeniden adlandır"), Some(about.into()))
             .overflow_hidden()
             .map(|d| match self.surface {
                 // (the window has the size, the round corners and the shadow)
