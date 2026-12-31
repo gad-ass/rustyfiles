@@ -1114,7 +1114,7 @@ fn tick(id: usize, p: &Palette, on: bool, words: &'static str, run: impl Fn(&mut
             }
         })
         .on_click(move |_, _, cx| run(cx))
-        .child(crate::disk_usage::check_box(("preset-tick-box", id), on, false, p))
+        .child(crate::disk_usage::check_box(("preset-tick-box", id), on, false, p, words))
         .child(typography::BODY.apply(div()).min_w_0().whitespace_normal().when(!on, |d| d.text_color(p.text_secondary)).child(words))
 }
 
