@@ -1,8 +1,9 @@
 //! What a picture file's bytes become with our own decoders (the `image` crate and the reader of `exr`): the pixels turned upright, in
 //! the screen's colours, made smaller. The rest of the viewer's decoding, which asks the system's codecs, is in rf-win's `look::decode`.
 
-use std::io::Cursor;
+use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::anyhow;
 use image::{AnimationDecoder, DynamicImage, ImageDecoder, RgbaImage};
@@ -273,14 +274,19 @@ fn decode_limits() -> image::Limits {
     image::Limits::default()
 }
 
+/// One frame as it is shown, and its time as the file says it (ms): a viewer and the converter each have their own rule for a time too
+/// short to be meant.
+fn frame_of(f: image::Frame, max_side: u32) -> (Bgra, u32) {
+    let (n, d) = f.delay().numer_denom_ms();
+    let ms = if d == 0 { 100 } else { n / d };
+    (to_bgra(shrink(f.into_buffer(), max_side)), ms)
+}
+
 fn frames_of<'a>(frames: image::Frames<'a>, max_side: u32) -> anyhow::Result<Vec<(Bgra, u32)>> {
     let mut out = Vec::new();
     let mut kept = 0usize;
     for f in frames {
-        let f = f?;
-        let (n, d) = f.delay().numer_denom_ms();
-        let ms = if d == 0 { 100 } else { (n / d).max(20) };
-        let frame = to_bgra(shrink(f.into_buffer(), max_side));
+        let (frame, ms) = frame_of(f?, max_side);
         kept = kept.saturating_add(frame.data.len());
         out.push((frame, ms));
         if out.len() >= MAX_FRAMES || kept >= MAX_FRAME_BYTES {
@@ -292,32 +298,121 @@ fn frames_of<'a>(frames: image::Frames<'a>, max_side: u32) -> anyhow::Result<Vec
 
 /// Animasyonlu GIF / APNG / WebP: birden çok kare varsa onları döner.
 fn animated(bytes: &[u8], format: image::ImageFormat, max_side: u32) -> Option<Vec<(Bgra, u32)>> {
-    use image::ImageDecoder;
+    let frames = frames_of(animation_frames(Cursor::new(bytes), format)?, max_side).ok()?;
+    (frames.len() > 1).then_some(frames)
+}
+
+/// The frames of a GIF, an animated PNG or an animated WebP, each decoded when it is asked for; `None` for any other picture.
+fn animation_frames<'a>(r: impl std::io::BufRead + Seek + 'a, format: image::ImageFormat) -> Option<image::Frames<'a>> {
     use image::codecs::{gif::GifDecoder, png::PngDecoder, webp::WebPDecoder};
-    let frames = match format {
+    match format {
         image::ImageFormat::Gif => {
-            let mut d = GifDecoder::new(Cursor::new(bytes)).ok()?;
+            let mut d = GifDecoder::new(r).ok()?;
             d.set_limits(decode_limits()).ok()?;
-            frames_of(d.into_frames(), max_side).ok()?
+            Some(d.into_frames())
         }
         image::ImageFormat::Png => {
-            let d = PngDecoder::with_limits(Cursor::new(bytes), decode_limits()).ok()?;
+            let d = PngDecoder::with_limits(r, decode_limits()).ok()?;
             if !d.is_apng().ok()? {
                 return None;
             }
-            frames_of(d.apng().ok()?.into_frames(), max_side).ok()?
+            Some(d.apng().ok()?.into_frames())
         }
         image::ImageFormat::WebP => {
-            let mut d = WebPDecoder::new(Cursor::new(bytes)).ok()?;
+            let mut d = WebPDecoder::new(r).ok()?;
             if !d.has_animation() {
                 return None;
             }
             d.set_limits(decode_limits()).ok()?;
-            frames_of(d.into_frames(), max_side).ok()?
+            Some(d.into_frames())
         }
-        _ => return None,
+        _ => None,
+    }
+}
+
+/// How many pictures a GIF holds, counted by going from block to block: none is decoded. `None` when the file ends early or something
+/// else than a block stands where one should.
+fn gif_frames(bytes: &[u8]) -> Option<usize> {
+    // (the colours after a header whose flags these are)
+    let colours = |flags: u8| if flags & 0x80 != 0 { 3 << ((flags & 7) + 1) } else { 0 };
+    let mut at = 13 + colours(*bytes.get(10)?);
+    let mut count = 0;
+    loop {
+        at += match bytes.get(at)? {
+            // a picture: its place and size, flags, colours of its own, the code size
+            0x2c => {
+                count += 1;
+                11 + colours(*bytes.get(at + 9)?)
+            }
+            // an extension: its kind
+            0x21 => 2,
+            0x3b => return Some(count),
+            _ => return None,
+        };
+        // the data of both: pieces of up to 255 bytes, each after its length, up to one of length 0
+        loop {
+            let len = usize::from(*bytes.get(at)?);
+            at += 1 + len;
+            if len == 0 {
+                break;
+            }
+        }
+    }
+}
+
+/// How many frames an animation holds, counted by going from chunk to chunk: none is decoded, and no number in the file is taken at
+/// its word. 0 when that cannot be told.
+fn frames_inside(bytes: &[u8], format: image::ImageFormat) -> usize {
+    // (a chunk: in WebP its name, its size and the data padded to an even size; in PNG its size, its name, the data and a checksum)
+    let (mut at, name_at, size_at, frame) = match format {
+        image::ImageFormat::WebP => (12, 0, 4, b"ANMF"),
+        image::ImageFormat::Png => (8, 4, 0, b"fcTL"),
+        image::ImageFormat::Gif => return gif_frames(bytes).unwrap_or(0),
+        _ => return 0,
     };
-    (frames.len() > 1).then_some(frames)
+    let mut count = 0;
+    while let Some(head) = bytes.get(at..).and_then(|b| b.first_chunk::<8>()) {
+        count += usize::from(&head[name_at..name_at + 4] == frame);
+        let size = [head[size_at], head[size_at + 1], head[size_at + 2], head[size_at + 3]];
+        let data = if name_at == 0 { (u32::from_le_bytes(size) as usize).next_multiple_of(2) } else { u32::from_be_bytes(size) as usize + 4 };
+        at += 8 + data;
+    }
+    count
+}
+
+/// A GIF, an animated PNG or an animated WebP for a player that takes the frames one by one (rf-win's `decode_full` decodes them all before
+/// it gives the first).
+pub struct Animation {
+    bytes: Arc<[u8]>,
+    format: image::ImageFormat,
+}
+
+impl Animation {
+    /// `None` for a picture that does not move (told by its header, before the file is read) and for one that cannot be read. A GIF
+    /// says nowhere how many frames it has: one with a single frame is an `Animation` too.
+    pub fn open(path: &Path) -> Option<Self> {
+        let mut file = std::io::BufReader::new(std::fs::File::open(path).ok()?);
+        let mut head = Vec::new();
+        file.by_ref().take(16).read_to_end(&mut head).ok()?;
+        let format = image::guess_format(&head).ok()?;
+        if !matches!(format, image::ImageFormat::Gif | image::ImageFormat::Png | image::ImageFormat::WebP) {
+            return None;
+        }
+        file.seek(SeekFrom::Start(0)).ok()?;
+        animation_frames(file, format)?;
+        Some(Self { bytes: std::fs::read(path).ok()?.into(), format })
+    }
+
+    /// How many frames it seems to have, without decoding one; 0 when that is not known. One that is broken gives fewer.
+    pub fn expected(&self) -> usize {
+        frames_inside(&self.bytes, self.format)
+    }
+
+    /// The frames from the first one on, each with its time (ms). A frame that cannot be decoded ends them.
+    pub fn frames(&self, max_side: u32) -> impl Iterator<Item = (Bgra, u32)> + use<> {
+        let frames = animation_frames(Cursor::new(self.bytes.clone()), self.format);
+        frames.into_iter().flatten().map_while(move |f| Some(frame_of(f.ok()?, max_side)))
+    }
 }
 
 pub fn with_image_crate(bytes: &[u8], max_side: u32) -> anyhow::Result<Decoded> {
@@ -575,6 +670,51 @@ mod tests {
             let untagged = with_image_crate(&encode(false), max_side).unwrap();
             assert_eq!(tagged.frames[0].0.data, untagged.frames[0].0.data);
         }
+    }
+
+    #[test]
+    fn the_frames_of_an_animation_are_counted_without_decoding() {
+        use image::ImageFormat::{Png, WebP};
+        let webp = |chunks: &[(&[u8; 4], u32, usize)]| {
+            let mut b = b"RIFF\0\0\0\0WEBP".to_vec();
+            for (name, size, data) in chunks {
+                b.extend_from_slice(*name);
+                b.extend_from_slice(&size.to_le_bytes());
+                b.extend(vec![0; *data]);
+            }
+            b
+        };
+        let film = webp(&[(b"VP8X", 10, 10), (b"ANMF", 5, 6), (b"ANMF", 4, 4), (b"EXIF", 2, 2)]);
+        assert_eq!(super::frames_inside(&film, WebP), 2, "an odd size is padded");
+        assert_eq!(super::frames_inside(&webp(&[(b"ANMF", u32::MAX, 0), (b"ANMF", 4, 4)]), WebP), 1, "a size past the end ends it");
+        assert_eq!(super::frames_inside(b"RIFF", WebP), 0);
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        for (name, size) in [(b"acTL", 8u32), (b"fcTL", 26), (b"IDAT", 3), (b"fcTL", 26), (b"fdAT", 7), (b"IEND", 0)] {
+            png.extend_from_slice(&size.to_be_bytes());
+            png.extend_from_slice(name);
+            png.extend(vec![0xff; size as usize + 4]);
+        }
+        assert_eq!(super::frames_inside(&png, Png), 2, "not the number in acTL");
+    }
+
+    #[test]
+    fn the_pictures_of_a_gif_are_counted_without_decoding() {
+        let data = |name: &str| Path::new(env!("CARGO_MANIFEST_DIR")).join("../rf-win/tests/data").join(name);
+        let count = |b: &[u8]| super::frames_inside(b, image::ImageFormat::Gif);
+        let film = std::fs::read(data("look/anim.gif")).unwrap();
+        assert_eq!(count(&film), 3);
+        assert_eq!(count(&std::fs::read(data("look/a.gif")).unwrap()), 1);
+        for end in 0..film.len() {
+            assert_eq!(count(&film[..end]), 0, "cut after {end} bytes");
+        }
+        // two pictures, the second with colours of its own; an extension between them
+        let mut made = b"GIF89a\x01\0\x01\0\0\0\0".to_vec();
+        made.extend_from_slice(b"\x2c\0\0\0\0\x01\0\x01\0\0\x02\x02\x44\x01\0");
+        made.extend_from_slice(b"\x21\xf9\x04\0\0\0\0\0");
+        made.extend_from_slice(b"\x2c\0\0\0\0\x01\0\x01\0\x80\x3b\x3b\x3b\x3b\x3b\x3b\x02\x02\x44\x01\0\x3b");
+        assert_eq!(count(&made), 2);
+        made[28] = 0x55;
+        assert_eq!(count(&made), 0, "no block starts like that");
     }
 
     #[test]

@@ -7,7 +7,7 @@ use anyhow::{Context, anyhow};
 use image::{DynamicImage, ImageDecoder, RgbaImage};
 
 pub(crate) use rf_frames::look::decode::tga_size;
-pub use rf_frames::look::decode::{Decoded, DecodedSource, exr_picture, is_raw};
+pub use rf_frames::look::decode::{Animation, Decoded, DecodedSource, exr_picture, is_raw};
 use rf_frames::look::decode::{
     exif_fields, fit, orient, shrink, shrink_raw_preview, shrink_to, to_bgra, with_image_crate, with_image_crate_frames, with_image_crate_oriented,
 };
@@ -185,11 +185,70 @@ fn read_at(file: &mut std::fs::File, offset: u64, bytes: &mut [u8]) -> std::io::
     file.read_exact(bytes)
 }
 
+/// The entries of one directory as tag and kind and count and the four value bytes read as a number.
+/// A short value sits in those bytes. A long value is named by the offset in those bytes.
+fn ifd_entries(file: &mut std::fs::File, offset: u32, little: bool) -> Option<Vec<(u16, u16, u32, u32)>> {
+    let word = |b: &[u8]| if little { u16::from_le_bytes([b[0], b[1]]) } else { u16::from_be_bytes([b[0], b[1]]) };
+    let long = |b: &[u8]| {
+        let bytes = [b[0], b[1], b[2], b[3]];
+        if little { u32::from_le_bytes(bytes) } else { u32::from_be_bytes(bytes) }
+    };
+    let mut count = [0; 2];
+    read_at(file, u64::from(offset), &mut count).ok()?;
+    let count = usize::from(word(&count));
+    if count > 1024 {
+        return None;
+    }
+    let mut entries = vec![0; count * 12];
+    read_at(file, u64::from(offset) + 2, &mut entries).ok()?;
+    Some(entries.chunks_exact(12).map(|entry| (word(entry), word(&entry[2..]), long(&entry[4..]), long(&entry[8..]))).collect())
+}
+
+/// The large preview an Olympus or OM System camera names in its maker note (#8512).
+/// CameraSettings holds a valid flag and the preview start and length. The start counts
+/// from the first byte of the maker note in the newer notes and from the file start in
+/// the oldest one. The maker note names its own byte order in the newer notes.
+fn olympus_preview(file: &mut std::fs::File, maker: (u32, u32), file_little: bool) -> Option<(u32, u32)> {
+    let mut head = [0; 16];
+    read_at(file, u64::from(maker.0), &mut head).ok()?;
+    let order = |bytes: &[u8]| match bytes {
+        b"II" => Some(true),
+        b"MM" => Some(false),
+        _ => None,
+    };
+    let (base, directory, little) = if head.starts_with(b"OLYMPUS\0") {
+        (maker.0, maker.0.checked_add(12)?, order(&head[8..10])?)
+    } else if head.starts_with(b"OM SYSTEM\0\0\0") {
+        (maker.0, maker.0.checked_add(16)?, order(&head[12..14])?)
+    } else if head.starts_with(b"OLYMP\0") {
+        (0, maker.0.checked_add(8)?, file_little)
+    } else {
+        return None;
+    };
+    let settings = ifd_entries(file, directory, little)?
+        .into_iter()
+        .find(|(tag, kind, count, _)| *tag == 0x2020 && matches!(kind, 4 | 13) && *count == 1)
+        .map(|(_, _, _, value)| base.checked_add(value))??;
+    let (mut valid, mut start, mut len) = (0, 0, 0);
+    for (tag, kind, count, value) in ifd_entries(file, settings, little)? {
+        if kind == 4 && count == 1 {
+            match tag {
+                0x0100 => valid = value,
+                0x0101 => start = value,
+                0x0102 => len = value,
+                _ => {}
+            }
+        }
+    }
+    if valid == 1 && start != 0 && len != 0 { Some((base.checked_add(start)?, len)) } else { None }
+}
+
 /// Read only the TIFF directories that can describe a standalone preview JPEG.
 fn tiff_previews(file: &mut std::fs::File, header: &[u8; 16]) -> Option<(Vec<(u32, u32)>, Option<u8>)> {
+    // An Olympus ORF is a TIFF container with its own magic in place of 42 (#8512).
     let little = match &header[..4] {
-        b"II\x2a\0" | b"II\x55\0" => true,
-        b"MM\0\x2a" => false,
+        b"II\x2a\0" | b"II\x55\0" | b"IIRO" | b"IIRS" => true,
+        b"MM\0\x2a" | b"MMOR" => false,
         _ => return None,
     };
     let word = |b: &[u8]| {
@@ -202,6 +261,7 @@ fn tiff_previews(file: &mut std::fs::File, header: &[u8; 16]) -> Option<(Vec<(u3
     let mut directories = vec![long(&header[4..])];
     let mut previews = Vec::new();
     let mut orientation = None;
+    let mut maker_note = None;
     for index in 0..16 {
         let Some(&offset) = directories.get(index) else {
             break;
@@ -233,6 +293,9 @@ fn tiff_previews(file: &mut std::fs::File, header: &[u8; 16]) -> Option<(Vec<(u3
                 if read_at(file, u64::from(long(data)), &mut offsets).is_ok() {
                     directories.extend(offsets.chunks_exact(4).map(long));
                 }
+            } else if tag == 37500 && kind == 7 && len > 4 {
+                // The maker note in the Exif directory names the Olympus preview (#8512).
+                maker_note = Some((long(data), len));
             } else if len == 1 {
                 let value = match kind {
                     3 => u32::from(word(data)),
@@ -246,6 +309,7 @@ fn tiff_previews(file: &mut std::fs::File, header: &[u8; 16]) -> Option<(Vec<(u3
                     274 if index == 0 && (1..=8).contains(&value) => orientation = Some(value as u8),
                     279 => strip_len = value,
                     330 => directories.push(value),
+                    34665 => directories.push(value),
                     513 => jpeg = value,
                     514 => jpeg_len = value,
                     _ => {}
@@ -264,6 +328,11 @@ fn tiff_previews(file: &mut std::fs::File, header: &[u8; 16]) -> Option<(Vec<(u3
         if next != 0 {
             directories.push(next);
         }
+    }
+    if let Some(maker) = maker_note
+        && let Some(preview) = olympus_preview(file, maker, little)
+    {
+        previews.push(preview);
     }
     Some((previews, orientation))
 }
@@ -1017,6 +1086,21 @@ mod tests {
     }
 
     #[test]
+    fn an_animation_gives_the_same_frames_one_by_one() {
+        let whole = decode_full(&data("look/anim.gif"), 4096).unwrap().frames;
+        let film = super::Animation::open(&data("look/anim.gif")).unwrap();
+        // (twice: a long film is read again for every round)
+        for _ in 0..2 {
+            let frames: Vec<_> = film.frames(4096).collect();
+            assert_eq!(frames.len(), whole.len());
+            assert!(frames.iter().zip(&whole).all(|(a, b)| a.0.data == b.0.data && a.1 == b.1));
+        }
+        for still in ["look/a.png", "look/a.webp", "look/rot6.jpg", "look/missing.gif"] {
+            assert!(super::Animation::open(&data(still)).is_none(), "{still}");
+        }
+    }
+
+    #[test]
     fn exif_orientation_read() {
         let d = decode_full(&data("look/rot6.jpg"), 4096).unwrap();
         assert_eq!(d.orientation, 6);
@@ -1079,6 +1163,53 @@ mod tests {
         assert_eq!(decoded.source, DecodedSource::EmbeddedJpeg);
         assert_eq!((decoded.width, decoded.height, decoded.orientation), (800, 1200, 6));
         assert_eq!((decoded.frames[0].0.width, decoded.frames[0].0.height), (683, 1024));
+    }
+
+    #[test]
+    fn orf_preview_comes_from_the_maker_note() {
+        let path = std::env::temp_dir().join(format!("rf-orf-preview-{}.orf", std::process::id()));
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+            .encode(&vec![64; 1600 * 1200 * 3], 1600, 1200, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        // The first directory names the Exif directory and the Exif directory names the
+        // maker note. CameraSettings in the maker note names the preview from the first
+        // byte of the maker note. The preview itself sits right after those directories.
+        let mut bytes = b"IIRO\x08\0\0\0".to_vec();
+        let entry = |bytes: &mut Vec<u8>, tag: u16, kind: u16, count: u32, value: u32| {
+            bytes.extend(tag.to_le_bytes());
+            bytes.extend(kind.to_le_bytes());
+            bytes.extend(count.to_le_bytes());
+            bytes.extend(value.to_le_bytes());
+        };
+        bytes.extend(2_u16.to_le_bytes());
+        entry(&mut bytes, 274, 3, 1, 6);
+        entry(&mut bytes, 34665, 4, 1, 38);
+        bytes.extend(0_u32.to_le_bytes());
+        bytes.extend(1_u16.to_le_bytes());
+        entry(&mut bytes, 37500, 7, 72 + jpeg.len() as u32, 56);
+        bytes.extend(0_u32.to_le_bytes());
+        bytes.extend(b"OLYMPUS\0II\x03\0");
+        bytes.extend(1_u16.to_le_bytes());
+        entry(&mut bytes, 0x2020, 13, 1, 30);
+        bytes.extend(0_u32.to_le_bytes());
+        bytes.extend(3_u16.to_le_bytes());
+        entry(&mut bytes, 0x0100, 4, 1, 1);
+        entry(&mut bytes, 0x0101, 4, 1, 72);
+        entry(&mut bytes, 0x0102, 4, 1, jpeg.len() as u32);
+        bytes.extend(0_u32.to_le_bytes());
+        assert_eq!(bytes.len(), 128);
+        bytes.extend_from_slice(&jpeg);
+        std::fs::write(&path, &bytes).unwrap();
+        let decoded = decode_raw_preview(&path, 1024).unwrap();
+        assert_eq!(decoded.source, DecodedSource::EmbeddedJpeg);
+        assert_eq!((decoded.width, decoded.height, decoded.orientation), (1200, 1600, 6));
+        // A preview the camera marks as not valid is left alone.
+        bytes[96] = 0;
+        std::fs::write(&path, &bytes).unwrap();
+        let rejected = decode_raw_preview(&path, 1024);
+        std::fs::remove_file(path).unwrap();
+        assert!(rejected.is_none());
     }
 
     #[test]
