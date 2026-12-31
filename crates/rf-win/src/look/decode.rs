@@ -305,7 +305,7 @@ fn animated(bytes: &[u8], format: image::ImageFormat, max_side: u32) -> Option<V
     (frames.len() > 1).then_some(frames)
 }
 
-fn with_image_crate(bytes: &[u8], max_side: u32) -> anyhow::Result<Decoded> {
+pub(super) fn with_image_crate(bytes: &[u8], max_side: u32) -> anyhow::Result<Decoded> {
     with_image_crate_frames(bytes, max_side, 1, shrink, true, true)
 }
 
@@ -328,11 +328,14 @@ fn png16_resize_fits(w: u32, h: u32, nw: u32, nh: u32) -> bool {
         && limits.reserve(bytes(nw, nh, 6)).is_ok()
 }
 
+/// Whether [`tagged_png16`] has anything to do for a picture with this profile.
+pub(super) fn own_colours(profile: &[u8]) -> bool {
+    (128..=4 << 20).contains(&profile.len()) && &profile[16..20] == b"RGB " && !crate::pane_picture::is_windows_srgb_profile(profile)
+}
+
 // Keep an RGB PNG's 16-bit samples through the preview fit and ICC transform.
 fn tagged_png16(img: &DynamicImage, max_side: u32, profile: &[u8]) -> Option<RgbaImage> {
-    if !(128..=4 << 20).contains(&profile.len()) || &profile[16..20] != b"RGB "
-        || crate::pane_picture::is_windows_srgb_profile(profile)
-    {
+    if !own_colours(profile) {
         return None;
     }
     let src = img.as_rgb16()?;
