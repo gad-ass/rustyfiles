@@ -2869,10 +2869,12 @@ fn sz_entry(item: &Item) -> sevenz_rust2::ArchiveEntry {
     } else {
         e = ArchiveEntry::from_path(&item.path, item.name.clone());
     }
+    // Always with attributes, as 7-Zip writes them: PeaZip knows a folder by them alone and showed ours as a file (issue 8716)
+    e.has_windows_attributes = true;
+    e.windows_attributes = if item.is_dir { 0x10 } else { 0x20 };
     if item.mode != 0 {
         // as 7-Zip does: the mode is the upper half of the Windows attributes, and 0x8000 says so
-        e.has_windows_attributes = true;
-        e.windows_attributes = (item.mode << 16) | 0x8000 | if item.is_dir { 0x10 } else { 0x20 };
+        e.windows_attributes |= (item.mode << 16) | 0x8000;
     }
     e
 }
@@ -4034,6 +4036,25 @@ mod tests {
 
     /// Issue 4195: Cancel on a 7z of one file. The cancel is asked for after the first megabyte is read; the
     /// compression has to end soon after, as cancelled, and leave no archive.
+    /// Issue 8716: PeaZip showed the folders of our 7z files as files. It goes by the Windows attributes, which only Linux and the Mac
+    /// got from us.
+    #[test]
+    fn a_7z_says_what_is_a_folder_in_the_attributes_too() {
+        let dir = std::env::temp_dir().join(format!("rf-7z-attributes-{}", std::process::id()));
+        fs::create_dir_all(dir.join("in/New folder/deep")).unwrap();
+        fs::write(dir.join("in/New folder/deep/a.txt"), b"a").unwrap();
+        fs::write(dir.join("in/empty.txt"), b"").unwrap();
+        let out = dir.join("t.7z");
+        compress(&[dir.join("in")], &out, Format::SevenZ, 5, &mut |_| {}, &|| false).unwrap();
+        let ar = sevenz_rust2::Archive::open(&out).unwrap();
+        assert_eq!(ar.files.len(), 5);
+        for e in &ar.files {
+            assert!(e.has_windows_attributes, "{}", e.name);
+            assert_eq!(e.windows_attributes & 0x30, if e.is_directory { 0x10 } else { 0x20 }, "{}", e.name);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn a_single_file_7z_stops_soon_after_a_cancel() {
         let out = tmp("7z-cancel-one");
