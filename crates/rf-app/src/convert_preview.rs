@@ -306,10 +306,15 @@ impl Helper {
             *self.began.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
         }
         self.asked.store(ask.id, Ordering::SeqCst);
-        write_ask(&mut self.input, ask)?;
         // (a pipe can take a question although its reader has just ended. Either that is seen here, or the thread that reads the answers
-        // sees the number of this question and reports it.)
-        if self.gone.load(Ordering::SeqCst) { Err(io::ErrorKind::BrokenPipe.into()) } else { Ok(()) }
+        // sees the number of this question.)
+        let sent = write_ask(&mut self.input, ask).and_then(|()| if self.gone.load(Ordering::SeqCst) { Err(io::ErrorKind::BrokenPipe.into()) } else { Ok(()) });
+        // Both can see it. The one that raises `answered` to this question reports it, or it would be answered twice: when that thread
+        // was first, its error is on the way and the question is done.
+        match sent {
+            Err(e) if self.answered.fetch_max(ask.id, Ordering::SeqCst) < ask.id => Err(e),
+            _ => Ok(()),
+        }
     }
 
     fn is_busy(&self) -> bool {
@@ -546,9 +551,73 @@ mod tests {
         assert_eq!(next(1), (1, Some(1)));
         assert_eq!(next(2), (2, None), "it ended on this one");
         assert_eq!(next(3), (3, Some(3)));
-        assert_eq!(starts.load(Ordering::SeqCst), 2);
+        // (2 may have been asked once more, in a new helper: when the first was seen to be gone before its end was reported)
+        assert!((2..=3).contains(&starts.load(Ordering::SeqCst)));
         drop(tx);
         work.join().unwrap();
+        assert!(futures::executor::block_on(out.next()).is_none(), "nothing is said twice");
+    }
+
+    /// A helper that ends with the first question, and whose end is reported before the question's sender looks: both its pipes in one.
+    struct Ends {
+        end: Sender<()>,
+        reported: Receiver<()>,
+    }
+
+    impl Write for Ends {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            let _ = self.end.send(());
+            let _ = self.reported.recv();
+            Ok(())
+        }
+    }
+
+    /// What it answers: nothing, until it is told to end. It is dropped with the thread that reads it.
+    struct Silent {
+        end: Receiver<()>,
+        _reported: Sender<()>,
+    }
+
+    impl Read for Silent {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            let _ = self.end.recv();
+            Ok(0)
+        }
+    }
+
+    fn silent() -> (Ends, Silent) {
+        let ((end, ended), (reported, seen)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
+        (Ends { end, reported: seen }, Silent { end: ended, _reported: reported })
+    }
+
+    #[test]
+    fn a_question_whose_helper_ends_is_answered_once() {
+        // the end is reported before `ask` looks: it has nothing to add, and no other helper gets the question
+        let starts = AtomicU64::new(0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (answers, out) = futures::channel::mpsc::unbounded();
+        tx.send(ask(1)).unwrap();
+        drop(tx);
+        serve(&rx, &answers, PATIENCE, |answers| {
+            starts.fetch_add(1, Ordering::SeqCst);
+            let (input, output) = silent();
+            Helper::new(Box::new(input), Box::new(output), Box::new(|| {}), answers)
+        });
+        drop(answers);
+        let said: Vec<(u64, bool)> = futures::executor::block_on(out.map(|a| (a.id, a.result.is_ok())).collect());
+        assert_eq!(said, [(1, false)]);
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+
+        // it cannot be written to and ends after that: `ask` says so, and the thread that reads says nothing
+        let (answers, mut out) = futures::channel::mpsc::unbounded();
+        let (Ends { end, .. }, output) = silent();
+        let mut h = Helper::new(Box::new(io::Cursor::new([0u8; 0])), Box::new(output), Box::new(|| {}), answers).unwrap();
+        assert!(h.ask(&ask(1)).is_err());
+        end.send(()).unwrap();
+        assert!(futures::executor::block_on(out.next()).is_none());
     }
 
     #[test]
@@ -590,10 +659,10 @@ mod tests {
         while !h.gone.load(Ordering::SeqCst) {
             std::thread::yield_now();
         }
-        assert!(h.ask(&ask(1)).is_err(), "so another one is asked");
+        // either another one is asked, or the reading thread saw the number of the question and says that it ended: never both, or none
+        let sent = h.ask(&ask(1)).is_ok();
         h.give_up();
         drop(their_in);
-        // (the reading thread may have seen the number too; then it says so, and not more than once)
-        assert!(futures::executor::block_on(out.next()).is_none_or(|a| a.id <= 1 && a.result.is_err()));
+        assert_eq!(futures::executor::block_on(out.next()).map(|a| (a.id, a.result.is_ok())), sent.then_some((1, false)));
     }
 }
