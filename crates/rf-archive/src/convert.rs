@@ -742,10 +742,11 @@ fn write_7z(list: &[Member], s: &mut Stream, part: &mut Part, level: u32) -> Res
             e.last_modified_date = t;
             e.has_last_modified_date = true;
         }
+        // (as `compress` writes it)
+        e.has_windows_attributes = true;
+        e.windows_attributes = if m.is_dir { 0x10 } else { 0x20 };
         if m.mode.is_some() || m.link {
-            // (as `compress` writes it)
-            e.has_windows_attributes = true;
-            e.windows_attributes = (m.unix_mode() << 16) | 0x8000 | if m.is_dir { 0x10 } else { 0x20 };
+            e.windows_attributes |= (m.unix_mode() << 16) | 0x8000;
         }
         e
     };
