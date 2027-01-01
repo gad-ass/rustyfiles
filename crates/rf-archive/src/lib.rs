@@ -215,9 +215,11 @@ const LIST_DECODE_MAX: u64 = 1 << 30;
 /// The most members a tar listing reads.
 const LIST_TAR_MAX: usize = 2_000_000;
 
-/// The `Options::only` matcher, with the answers of `Options::taken`.
+/// The `Options::only` matcher, with the answers of `Options::taken`. The selection is a set:
+/// it is asked about every member of the archive, and scanning it each time made extracting a
+/// large selection from a large archive quadratic in the two sizes.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct Only(Vec<String>, HashMap<PathBuf, Taken>, bool);
+pub(crate) struct Only(HashSet<String>, HashMap<PathBuf, Taken>, bool);
 
 impl Only {
     pub(crate) fn new(opts: &Options) -> Only {
@@ -233,13 +235,26 @@ impl Only {
 
     /// Whether `rel` itself is a selected item, not something in a selected folder.
     pub(crate) fn picked(&self, rel: &Path) -> bool {
-        self.0.contains(&only_norm(&rel.to_string_lossy(), self.2))
+        self.0.contains(&*only_norm_cow(&rel.to_string_lossy(), self.2))
+    }
+
+    /// The selected item that brings `p` (both through [`only_norm`]): `p` itself, or the
+    /// longest folder above it, which is a prefix of `p` ending just before a `/`. Asking the
+    /// set about those few prefixes replaces scanning the whole selection. An internal `//`
+    /// stays as it is, so a selected `a//b` still brings `a//b/c` and not `a/b`.
+    fn bringing<'a>(&self, p: &'a str) -> Option<&'a str> {
+        if self.0.contains(p) {
+            return Some(p);
+        }
+        // Longest first, so the first hit is the deepest selected folder above `p`.
+        p.match_indices('/').rev().map(|(i, _)| &p[..i]).find(|s| self.0.contains(*s))
     }
 
     /// How many folders of `rel` are above the selected item that brings it (0 when everything is extracted).
     pub(crate) fn above(&self, rel: &Path) -> usize {
-        let p = only_norm(&rel.to_string_lossy(), self.2);
-        self.0.iter().filter(|s| brings(s, &p)).map(|s| s.matches('/').count()).max().unwrap_or(0)
+        let rel = rel.to_string_lossy();
+        let p = only_norm_cow(&rel, self.2);
+        self.bringing(&p).map_or(0, |s| s.matches('/').count())
     }
 
     pub(crate) fn wants(&self, rel: &Path) -> bool {
@@ -249,20 +264,27 @@ impl Only {
         if self.0.is_empty() {
             return true;
         }
-        let p = only_norm(&rel.to_string_lossy(), self.2);
-        self.0.iter().any(|s| brings(s, &p))
+        let rel = rel.to_string_lossy();
+        let p = only_norm_cow(&rel, self.2);
+        self.bringing(&p).is_some()
     }
-}
-
-/// Whether the selected item `s` is `p` or a folder above it (both through [`only_norm`]).
-fn brings(s: &str, p: &str) -> bool {
-    p == s || (p.len() > s.len() && p.starts_with(s) && p.as_bytes()[s.len()] == b'/')
 }
 
 fn only_norm(s: &str, case_sensitive: bool) -> String {
     let path = s.replace('\\', "/");
     let path = path.trim_matches('/');
     if case_sensitive { path.to_owned() } else { path.to_lowercase() }
+}
+
+/// [`only_norm`] without the allocation when it would hand back the same text: no `\` to turn
+/// into `/`, no edge `/` to trim, and lowercasing cannot change it. Case-sensitive matching
+/// never lowercases; otherwise plain ASCII with no capital is already lowercase, while a
+/// non-ASCII letter might still fold (the Kelvin sign folds to `k`), so those take the
+/// allocating path, as does anything else the check cannot prove unchanged.
+fn only_norm_cow<'a>(s: &'a str, case_sensitive: bool) -> Cow<'a, str> {
+    let unchanged = !s.contains('\\') && !s.starts_with('/') && !s.ends_with('/')
+        && (case_sensitive || (s.is_ascii() && !s.bytes().any(|b| b.is_ascii_uppercase())));
+    if unchanged { Cow::Borrowed(s) } else { Cow::Owned(only_norm(s, case_sensitive)) }
 }
 
 impl Options {
@@ -3642,6 +3664,68 @@ mod tests {
             assert_eq!(st.files, 2, "{name}");
             assert_same(&root.join("sub"), &dest.join("proje/sub"));
             assert!(!dest.join("proje/a.txt").exists() && !dest.join("proje/empty").exists(), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_selection_matcher_keeps_its_old_answers() {
+        let only = |only: Vec<&str>| Only::new(&Options { only: only.into_iter().map(str::to_owned).collect(), ..Default::default() });
+
+        // Backslashes, edge slashes, case and duplicates all normalize to the one selection.
+        let o = only(vec![r"\Proje\SUB\", "/proje/sub/", "PROJE/SUB"]);
+        assert!(o.wants(Path::new("proje/sub/b.txt")));
+        assert!(o.wants(Path::new(r"PROJE\sub\deep\c.txt")));
+        assert!(!o.wants(Path::new("proje/submarine/b.txt")), "a shared prefix is not a folder above it");
+        assert!(!o.wants(Path::new("proje/a.txt")));
+        assert!(o.picked(Path::new("proje/sub")));
+        assert!(!o.picked(Path::new("proje/sub/b.txt")));
+        assert_eq!(o.above(Path::new("proje/sub/deep/c.txt")), 1);
+
+        // The deepest selected folder above an entry is the one that counts for `above`.
+        let o = only(vec!["a", "a/b/c", "a/b/c"]);
+        assert_eq!(o.above(Path::new("a/b/c/d.txt")), 2);
+        assert_eq!(o.above(Path::new("a/b/c")), 2);
+        assert_eq!(o.above(Path::new("a/b/x.txt")), 0);
+        assert_eq!(o.above(Path::new("elsewhere/x.txt")), 0);
+
+        // An internal `//` in a selection is kept, not tidied into a single `/`.
+        let o = only(vec!["a//b"]);
+        assert!(o.wants(Path::new("a//b/c.txt")));
+        assert!(!o.wants(Path::new("a/b/c.txt")));
+        assert!(o.picked(Path::new("a//b")));
+        assert_eq!(o.above(Path::new("a//b/c.txt")), 2);
+
+        // No selection, or one that normalizes away to nothing, extracts everything.
+        for o in [only(vec![]), only(vec!["", "/", r"\"])] {
+            assert!(o.wants(Path::new("anything/at/all.txt")));
+            assert_eq!(o.above(Path::new("anything/at/all.txt")), 0);
+            assert!(!o.picked(Path::new("anything/at/all.txt")));
+        }
+
+        // Case-sensitive matching keeps the archive's own spelling.
+        let o = Only::new(&Options { only: vec!["Proje/Sub".into()], only_case_sensitive: true, ..Default::default() });
+        assert!(o.wants(Path::new("Proje/Sub/b.txt")));
+        assert!(!o.wants(Path::new("proje/sub/b.txt")));
+
+        // A non-ASCII letter that folds still folds: the Kelvin sign lowercases to `k`.
+        let o = only(vec!["\u{212a}elvin.txt"]);
+        assert!(o.picked(Path::new("kelvin.txt")));
+        assert!(o.picked(Path::new("\u{212a}ELVIN.TXT")));
+
+        // `Taken::Skip` wins over the selection, and over extracting everything.
+        let taken = HashMap::from([(PathBuf::from("proje/sub/b.txt"), Taken::Skip)]);
+        let o = Only::new(&Options { only: vec!["proje".into()], taken: taken.clone(), ..Default::default() });
+        assert!(!o.wants(Path::new("proje/sub/b.txt")));
+        assert!(o.wants(Path::new("proje/sub/c.txt")));
+        let o = Only::new(&Options { taken, ..Default::default() });
+        assert!(!o.wants(Path::new("proje/sub/b.txt")));
+
+        // The borrowed fast path is taken only where normalization changes nothing.
+        assert!(matches!(only_norm_cow("proje/sub/b.txt", false), Cow::Borrowed(_)));
+        assert!(matches!(only_norm_cow("Proje/Sub/B.txt", true), Cow::Borrowed(_)));
+        for s in ["Proje/Sub/b.txt", r"proje\sub\b.txt", "/proje/sub/b.txt", "proje/sub/b.txt/", "\u{212a}elvin.txt"] {
+            assert!(matches!(only_norm_cow(s, false), Cow::Owned(_)), "{s}");
+            assert_eq!(&*only_norm_cow(s, false), only_norm(s, false));
         }
     }
 

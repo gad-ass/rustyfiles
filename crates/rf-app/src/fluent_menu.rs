@@ -371,6 +371,8 @@ type MenuKind = (&'static str, String);
 struct LateRows {
     of_type: BTreeMap<MenuKind, f32>,
     last: BTreeMap<&'static str, f32>,
+    /// Whether Windows had nothing for "Show more options" the last time (issue 8518: its arrow showed for a moment and went).
+    empty: BTreeMap<MenuKind, bool>,
 }
 
 impl LateRows {
@@ -382,6 +384,10 @@ impl LateRows {
     /// The last height for this type of file, else the last one of the same kind of menu, else nothing.
     fn expected(&self, kind: &MenuKind) -> f32 {
         self.of_type.get(kind).or_else(|| self.last.get(kind.0)).copied().unwrap_or(0.)
+    }
+
+    fn stayed_empty(&self, kind: &MenuKind) -> bool {
+        self.empty.get(kind).copied().unwrap_or(false)
     }
 }
 const HOVER_DELAY: Duration = Duration::from_millis(220);
@@ -416,6 +422,8 @@ pub struct MenuView {
     held: std::collections::HashMap<&'static str, Item>,
     /// The kind of menu Windows' rows were asked for ([`MenuView::expect_rows`]).
     kind: Option<MenuKind>,
+    /// "Show more options" had nothing under it in the last menu of this kind: no arrow until Windows' rows are there.
+    more_was_empty: bool,
     /// The height of the rows just before Windows' rows came.
     own_h: f32,
     hover_gen: u64,
@@ -626,6 +634,7 @@ fn show_ex(
         filled: None,
         held: Default::default(),
         kind: None,
+        more_was_empty: false,
         own_h: 0.,
         hover_gen: 0,
         leave_gen: 0,
@@ -1627,7 +1636,9 @@ impl MenuView {
     /// opens before its rows are there knows how much room they take. Called before the menu is on the screen.
     /// `file_type`: the extension of the files it is for, empty where there is none.
     pub fn expect_rows(&mut self, kind: &'static str, file_type: String) {
-        self.kind = Some((kind, file_type));
+        let kind = (kind, file_type);
+        self.more_was_empty = ROOM.lock().stayed_empty(&kind);
+        self.kind = Some(kind);
     }
 
     fn rows_height(&self) -> f32 {
@@ -1668,6 +1679,9 @@ impl MenuView {
             self.filled = Some((ix, Instant::now()));
         }
         let empty = matches!(&p, Pending::Ready(v) if v.is_empty());
+        if key == "more" && matches!(p, Pending::Ready(_)) && let Some(kind) = &self.kind {
+            ROOM.lock().empty.insert(kind.clone(), empty);
+        }
         // a held-back row whose items came: it joins the menu at the end
         if !empty && matches!(p, Pending::Ready(_)) && let Some(item) = self.held.remove(key) {
             let mut root: Vec<Item> = self.root.iter().cloned().collect();
@@ -2192,7 +2206,7 @@ impl MenuView {
                     .child(r)
                     .into_any_element()
             }
-            Item::Sub { label, icon, hint, .. } => rf_ui::a11y::menu_item(div().id(("mr", level * 1000 + ix)), label.clone(), true, None, Some(self.open.get(level) == Some(&ix)), highlighted)
+            Item::Sub { label, icon, hint, items, .. } => rf_ui::a11y::menu_item(div().id(("mr", level * 1000 + ix)), label.clone(), true, None, Some(self.open.get(level) == Some(&ix)), highlighted)
                 .h(px(m.row_h))
                 .flex_shrink_0()
                 .when(!self.surface.glass(), |d| d.rounded(px(4.)).when(highlighted, |d| d.bg(p.menu_hover_fill())))
@@ -2209,7 +2223,10 @@ impl MenuView {
                     label.clone(),
                     icon.clone(),
                     hint.clone(),
-                    RowEnd::Arrow,
+                    match items {
+                        Sub::Pending { key: "more", .. } if self.more_was_empty && !self.pending.contains_key("more") => RowEnd::Room,
+                        _ => RowEnd::Arrow,
+                    },
                     true,
                     liquid::tick_slot(column, false),
                     side_col.then_some(None),
@@ -2806,6 +2823,10 @@ mod tests {
     fn late_rows_are_remembered_for_each_type_of_file() {
         let of = |t: &str| ("files", t.to_string());
         let mut rows = super::LateRows::default();
+        let folder = ("items", String::new());
+        assert!(!rows.stayed_empty(&folder), "the first menu shows the arrow");
+        rows.empty.insert(folder.clone(), true);
+        assert!(rows.stayed_empty(&folder) && !rows.stayed_empty(&("items", "mp4".into())));
         assert_eq!(rows.expected(&of("mp4")), 0.);
         rows.remember(&of("mp4"), 512.);
         rows.remember(&of("jpg"), 320.);

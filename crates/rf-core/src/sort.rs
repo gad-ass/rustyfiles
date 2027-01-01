@@ -81,10 +81,6 @@ impl SortSpec {
     }
 
     /// Folders before files (or the reverse), when the spec asks; `None` = decided by the key.
-    fn folder_order(&self, a: &Entry, b: &Entry) -> Option<Ordering> {
-        self.folder_order_when(folders_first_by_name_only(), a, b)
-    }
-
     /// `by_name_only`: [`set_folders_first_by_name_only`].
     fn folder_order_when(&self, by_name_only: bool, a: &Entry, b: &Entry) -> Option<Ordering> {
         if by_name_only && !matches!(self.key, SortKey::Name | SortKey::Path) {
@@ -127,7 +123,13 @@ impl SortSpec {
     /// only where the name decides, and must give [`natural_cmp`]'s order (a sort gives it from
     /// [`NameKeys`]).
     fn compare_with(&self, a: &Entry, b: &Entry, names: impl FnOnce() -> Ordering) -> Ordering {
-        self.compare_key_with(a, b, || Ordering::Equal).then_with(|| self.directed(names()))
+        self.compare_with_when(folders_first_by_name_only(), a, b, names)
+    }
+
+    /// [`compare_with`](Self::compare_with) with the folders-first setting handed in, so a sort
+    /// reads it once instead of once per comparison.
+    fn compare_with_when(&self, by_name_only: bool, a: &Entry, b: &Entry, names: impl FnOnce() -> Ordering) -> Ordering {
+        self.compare_key_with_when(by_name_only, a, b, || Ordering::Equal).then_with(|| self.directed(names()))
     }
 
     /// [`compare`](Self::compare) by the key alone, without breaking ties by name: entries the
@@ -141,7 +143,12 @@ impl SortSpec {
     /// caller that made it once (see [`NameKeys`]).
     #[inline]
     fn compare_key_with(&self, a: &Entry, b: &Entry, names: impl FnOnce() -> Ordering) -> Ordering {
-        if let Some(o) = self.folder_order(a, b) {
+        self.compare_key_with_when(folders_first_by_name_only(), a, b, names)
+    }
+
+    #[inline]
+    fn compare_key_with_when(&self, by_name_only: bool, a: &Entry, b: &Entry, names: impl FnOnce() -> Ordering) -> Ordering {
+        if let Some(o) = self.folder_order_when(by_name_only, a, b) {
             return o;
         }
         if let Some(o) = self.sync_none_order(a, b) {
@@ -168,8 +175,12 @@ impl SortSpec {
     /// [`compare_ranked`](Self::compare_ranked) with the order of the two names handed in (see
     /// [`compare_with`](Self::compare_with)).
     fn compare_ranked_with(&self, a: &Entry, ra: u32, b: &Entry, rb: u32, names: impl FnOnce() -> Ordering) -> Ordering {
+        self.compare_ranked_with_when(folders_first_by_name_only(), a, ra, b, rb, names)
+    }
+
+    fn compare_ranked_with_when(&self, by_name_only: bool, a: &Entry, ra: u32, b: &Entry, rb: u32, names: impl FnOnce() -> Ordering) -> Ordering {
         if !self.key.needs_ranks() {
-            return self.compare_with(a, b, names);
+            return self.compare_with_when(by_name_only, a, b, names);
         }
         if self.key == SortKey::Path {
             // The folder of the hit comes first, so every folder's hits stay one run. "Folders
@@ -179,9 +190,9 @@ impl SortSpec {
             if by_folder != Ordering::Equal {
                 return by_folder;
             }
-            return self.folder_order(a, b).unwrap_or_else(|| self.directed(names()));
+            return self.folder_order_when(by_name_only, a, b).unwrap_or_else(|| self.directed(names()));
         }
-        if let Some(o) = self.folder_order(a, b) {
+        if let Some(o) = self.folder_order_when(by_name_only, a, b) {
             return o;
         }
         if self.key == SortKey::Tag {
@@ -205,24 +216,42 @@ impl SortSpec {
 
     /// Sorts indices into `entries` (we sort indices, not entries, so re-sorting is cheap).
     pub fn sort_indices(&self, entries: &[Entry], idx: &mut [u32]) {
-        // Directory listings often arrive in name order. For a large listing, checking that
-        // order avoids building a key for every name when there is nothing to rearrange.
-        if self.key == SortKey::Name
-            && idx.len() >= 20_000
-            // A change at the end is common after a listing is updated.
-            && self.compare(&entries[idx[idx.len() - 2] as usize], &entries[idx[idx.len() - 1] as usize]) != Ordering::Greater
-            && idx.windows(2).all(|w| self.compare(&entries[w[0] as usize], &entries[w[1] as usize]) != Ordering::Greater)
-        {
-            return;
+        // Read once for the whole sort, not once per comparison.
+        let (spec, by_name_only) = (*self, folders_first_by_name_only());
+        // Directory listings often arrive in name order (NTFS enumerates roughly so). Checking
+        // that order avoids building a key for every name when there is nothing to rearrange.
+        // A few pairs spread over the listing are asked first, so a listing that is not in
+        // order usually fails on one of them instead of after a scan of the whole of it; the
+        // early return still needs every neighbouring pair in order, ties included the way
+        // `sort_big` breaks them, so what it returns is what the sort would have made.
+        if spec.key == SortKey::Name && idx.len() >= 1_000 {
+            let in_order = |at: usize| {
+                let (x, y) = (idx[at], idx[at + 1]);
+                match spec.compare_with_when(by_name_only, &entries[x as usize], &entries[y as usize], || {
+                    natural_cmp(entries[x as usize].shown(), entries[y as usize].shown())
+                }) {
+                    Ordering::Less => true,
+                    Ordering::Equal => x < y,
+                    Ordering::Greater => false,
+                }
+            };
+            let last = idx.len() - 2;
+            if [last / 4, last / 2, last * 3 / 4, last].iter().all(|&at| in_order(at)) && (0..=last).all(in_order) {
+                return;
+            }
         }
-        if !self.names_decide() {
-            sort_big(idx, |&x, &y| self.compare(&entries[x as usize], &entries[y as usize]));
+        if !spec.names_decide() {
+            sort_big(idx, |&x, &y| {
+                spec.compare_with_when(by_name_only, &entries[x as usize], &entries[y as usize], || {
+                    natural_cmp(entries[x as usize].shown(), entries[y as usize].shown())
+                })
+            });
             return;
         }
         let keys = NameKeys::new(entries, idx, COLLATOR.get().copied());
         sort_big(idx, |&x, &y| {
             let (a, b) = (&entries[x as usize], &entries[y as usize]);
-            self.compare_with(a, b, || keys.compare(x, y, a, b))
+            spec.compare_with_when(by_name_only, a, b, || keys.compare(x, y, a, b))
         });
     }
 
@@ -233,10 +262,11 @@ impl SortSpec {
             return self.sort_indices(entries, idx);
         }
         let rank = |i: u32| ranks.get(i as usize).copied().unwrap_or(crate::sortkeys::NO_RANK);
+        let (spec, by_name_only) = (*self, folders_first_by_name_only());
         let keys = NameKeys::new(entries, idx, COLLATOR.get().copied());
         sort_big(idx, |&x, &y| {
             let (a, b) = (&entries[x as usize], &entries[y as usize]);
-            self.compare_ranked_with(a, rank(x), b, rank(y), || keys.compare(x, y, a, b))
+            spec.compare_ranked_with_when(by_name_only, a, rank(x), b, rank(y), || keys.compare(x, y, a, b))
         });
     }
 }
@@ -304,14 +334,25 @@ struct NameKeys {
     /// fills it).
     others: Vec<char>,
     collate: Option<fn(char, char) -> Ordering>,
+    /// [`turkish`], read once for the whole sort instead of once per character in [`rank`].
+    turkish: bool,
 }
 
 const NO_KEY: (u32, u32) = (u32::MAX, 0);
 
 impl NameKeys {
     fn new(entries: &[Entry], idx: &[u32], collate: Option<fn(char, char) -> Ordering>) -> Self {
-        let mut keys = NameKeys { weights: Vec::new(), spans: vec![NO_KEY; entries.len()], others: Vec::new(), collate };
+        // About twenty weights a name (its letters, the stem's end, a digit run's extra
+        // weights): room for them made once, instead of the block doubling its way there.
+        let mut keys = NameKeys {
+            weights: Vec::new(),
+            spans: vec![NO_KEY; entries.len()],
+            others: Vec::new(),
+            collate,
+            turkish: turkish(),
+        };
         if !spread(idx.len()) {
+            keys.weights.reserve(idx.len().saturating_mul(20));
             for &i in idx {
                 if let Some(e) = entries.get(i as usize) {
                     keys.spans[i as usize] = keys.push_key(e.shown());
@@ -321,10 +362,17 @@ impl NameKeys {
         }
         // a big folder: pieces made on all cores, then put end to end in their order
         use rayon::prelude::*;
+        let turkish = keys.turkish;
         let pieces: Vec<(NameKeys, Vec<(u32, u32, u32)>)> = idx
             .par_chunks(KEY_PIECE)
             .map(|chunk| {
-                let mut piece = NameKeys { weights: Vec::new(), spans: Vec::new(), others: Vec::new(), collate };
+                let mut piece = NameKeys {
+                    weights: Vec::with_capacity(chunk.len().saturating_mul(20)),
+                    spans: Vec::new(),
+                    others: Vec::new(),
+                    collate,
+                    turkish,
+                };
                 let mut spans = Vec::with_capacity(chunk.len());
                 for &i in chunk {
                     if let Some(e) = entries.get(i as usize) {
@@ -360,18 +408,40 @@ impl NameKeys {
         (start as u32, (self.weights.len() - start) as u32)
     }
 
+    fn push_digit_run(&mut self, run: &[u8]) {
+        let zeros = run.iter().take_while(|&&d| d == b'0').count();
+        self.weights.push(DIGIT_RUN);
+        self.weights.push((run.len() - zeros) as u32 + 1);
+        self.weights.extend(run[zeros..].iter().map(|&d| u32::from(d - b'0') + 1));
+        self.weights.push(run.len() as u32 + 1);
+    }
+
     fn push_part(&mut self, name: &str) {
+        // A plain ASCII part is already in the spelling its order is taken from, so it needs
+        // neither of `as_sorted`'s two scans for a character it cannot hold, nor a `char` at a
+        // time: its bytes weigh what [`RANK_ASCII`] says, the Turkish capital I aside.
+        if name.is_ascii() {
+            let bytes = name.as_bytes();
+            let mut at = 0;
+            while at < bytes.len() {
+                let b = bytes[at];
+                if b.is_ascii_digit() {
+                    let end = digit_end(bytes, at);
+                    self.push_digit_run(&bytes[at..end]);
+                    at = end;
+                } else {
+                    self.weights.push(if self.turkish && b == b'I' { RANK_TURKISH_I } else { RANK_ASCII[b as usize] });
+                    at += 1;
+                }
+            }
+            return;
+        }
         let name = as_sorted(name);
         let mut name = &*name;
         while let Some(c) = name.chars().next() {
             if c.is_ascii_digit() {
                 let end = digit_end(name.as_bytes(), 1);
-                let run = &name.as_bytes()[..end];
-                let zeros = run.iter().take_while(|&&d| d == b'0').count();
-                self.weights.push(DIGIT_RUN);
-                self.weights.push((run.len() - zeros) as u32 + 1);
-                self.weights.extend(run[zeros..].iter().map(|&d| u32::from(d - b'0') + 1));
-                self.weights.push(run.len() as u32 + 1);
+                self.push_digit_run(&name.as_bytes()[..end]);
                 name = &name[end..];
             } else {
                 let w = rank(c);
@@ -507,17 +577,22 @@ impl SortSpec {
     /// sort of several keys makes each name's key once too (see [`NameKeys`]).
     #[inline]
     fn compare_then_with(&self, then: &SortThen, a: &Entry, b: &Entry, names: impl Fn() -> Ordering) -> Ordering {
+        self.compare_then_with_when(folders_first_by_name_only(), then, a, b, names)
+    }
+
+    #[inline]
+    fn compare_then_with_when(&self, by_name_only: bool, then: &SortThen, a: &Entry, b: &Entry, names: impl Fn() -> Ordering) -> Ordering {
         if then.is_empty() {
-            return self.compare_with(a, b, &names);
+            return self.compare_with_when(by_name_only, a, b, &names);
         }
-        let mut o = self.compare_key_with(a, b, &names);
+        let mut o = self.compare_key_with_when(by_name_only, a, b, &names);
         for (key, dir) in then.keys.iter().flatten() {
             if o != Ordering::Equal {
                 return o;
             }
             // (no folder preference here: it was applied by the first comparison)
             let next = SortSpec { key: *key, dir: *dir, dirs_first: false, files_first: false };
-            o = next.compare_key_with(a, b, &names);
+            o = next.compare_key_with_when(by_name_only, a, b, &names);
         }
         if o == Ordering::Equal && self.key != SortKey::Name && then.position(SortKey::Name).is_none() { names() } else { o }
     }
@@ -531,14 +606,18 @@ impl SortSpec {
         // A date usually settles the order before the name, even inside a type or sync group.
         let by_date = matches!(self.key, SortKey::Modified | SortKey::Created)
             || (self.key != SortKey::Name && matches!(then.keys[0], Some((SortKey::Modified | SortKey::Created, _))));
-        if by_date || (!self.names_decide() && then.position(SortKey::Name).is_none()) {
-            sort_big(idx, |&x, &y| self.compare_then(then, &entries[x as usize], &entries[y as usize]));
+        let (spec, by_name_only) = (*self, folders_first_by_name_only());
+        if by_date || (!spec.names_decide() && then.position(SortKey::Name).is_none()) {
+            sort_big(idx, |&x, &y| {
+                let (a, b) = (&entries[x as usize], &entries[y as usize]);
+                spec.compare_then_with_when(by_name_only, then, a, b, || natural_cmp(a.shown(), b.shown()))
+            });
             return;
         }
         let keys = NameKeys::new(entries, idx, COLLATOR.get().copied());
         sort_big(idx, |&x, &y| {
             let (a, b) = (&entries[x as usize], &entries[y as usize]);
-            self.compare_then_with(then, a, b, || keys.compare(x, y, a, b))
+            spec.compare_then_with_when(by_name_only, then, a, b, || keys.compare(x, y, a, b))
         });
     }
 }
@@ -883,6 +962,28 @@ fn title_with(s: &str, turkish: bool) -> String {
     flush(&mut word, &mut out);
     out
 }
+
+/// What [`rank`] gives each ASCII character, worked out once: a name's key is made a character
+/// at a time, and the branchy way through `rank` (and its read of the Turkish setting) was paid
+/// for every one of them. The Turkish capital I is the one character whose weight depends on
+/// that setting, so it stands apart.
+const RANK_ASCII: [u32; 128] = {
+    let mut table = [0; 128];
+    let mut at = 0;
+    while at < 128 {
+        let l = (at as u8).to_ascii_lowercase();
+        table[at] = match l {
+            b'a'..=b'z' => 0x1000 + (l - b'a') as u32 * 4,
+            b'0'..=b'9' => 0x100 + l as u32,
+            _ => l as u32,
+        };
+        at += 1;
+    }
+    table
+};
+
+/// The weight of a capital `I` on a Turkish locale: the dotless ı, just before i (see [`rank`]).
+const RANK_TURKISH_I: u32 = 0x1000 + (b'i' - b'a') as u32 * 4 - 2;
 
 /// Case-insensitive sort weight of a character (two digits are compared as numbers before this is asked).
 /// - Punctuation and symbols (ASCII) before digits and letters, as in Explorer. WHY the digits have a weight of their own (issue
@@ -1302,6 +1403,56 @@ mod tests {
             assert!(indices.windows(2).all(|w| spec.compare(&entries[w[0] as usize], &entries[w[1] as usize]) != Ordering::Greater));
             assert_eq!(indices, sorted);
         }
+    }
+
+    #[test]
+    fn the_ascii_weights_are_the_weights_rank_gives() {
+        for b in 0..128u8 {
+            // the Turkish capital I is the one weight that depends on the setting
+            if b != b'I' || !turkish() {
+                assert_eq!(RANK_ASCII[b as usize], rank(b as char), "{b}");
+            }
+        }
+        assert_eq!(RANK_TURKISH_I, rank('ı'));
+        // and a key made the fast way orders a mixed list as `natural_cmp` does
+        let names = ["_x9.txt", "I2.txt", "i10.txt", "file02", "File2", "~a", "9a", "[a]", "Z.txt", "a-1.txt", "a.txt"];
+        let entries: Vec<Entry> = names.iter().map(|n| e(n, EntryKind::File, 0, 0)).collect();
+        let all: Vec<u32> = (0..entries.len() as u32).collect();
+        let keys = NameKeys::new(&entries, &all, None);
+        for &x in &all {
+            for &y in &all {
+                let (a, b) = (&entries[x as usize], &entries[y as usize]);
+                assert_eq!(keys.compare(x, y, a, b), natural_cmp(a.shown(), b.shown()), "{} {}", a.name, b.name);
+            }
+        }
+    }
+
+    #[test]
+    fn a_listing_already_in_name_order_is_left_as_it_is() {
+        // folders first, then files, each in name order, with one name twice
+        let mut entries: Vec<Entry> = (0..600).map(|i| e(&format!("folder {i:04}"), EntryKind::Dir, 0, 0)).collect();
+        entries.extend((0..900).map(|i| e(&format!("file {i:04}.txt"), EntryKind::File, 0, 0)));
+        entries.push(e("file 0899.txt", EntryKind::File, 0, 0));
+        let spec = SortSpec::default();
+        let mut idx: Vec<u32> = (0..entries.len() as u32).collect();
+        spec.sort_indices(&entries, &mut idx);
+        assert_eq!(idx, (0..entries.len() as u32).collect::<Vec<_>>());
+        // the same name twice, the later entry first: the sort puts them by entry, so the
+        // check that leaves a listing alone must not leave this one
+        idx.swap(1499, 1500);
+        spec.sort_indices(&entries, &mut idx);
+        assert_eq!(idx, (0..entries.len() as u32).collect::<Vec<_>>());
+        // one pair out of order in the middle is still sorted
+        idx.swap(700, 701);
+        spec.sort_indices(&entries, &mut idx);
+        assert_eq!(idx, (0..entries.len() as u32).collect::<Vec<_>>());
+        // and in the other direction
+        let desc = SortSpec { dir: SortDir::Desc, ..SortSpec::default() };
+        let mut idx: Vec<u32> = (0..entries.len() as u32).collect();
+        desc.sort_indices(&entries, &mut idx);
+        let sorted = idx.clone();
+        desc.sort_indices(&entries, &mut idx);
+        assert_eq!(idx, sorted);
     }
 
     #[test]

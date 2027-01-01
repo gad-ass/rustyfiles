@@ -1615,9 +1615,11 @@ pub fn restore_drive(letter: char, cx: &mut App) {
 /// workspace (a deferred call, a task): it updates them all.
 pub fn release_paths(paths: &[PathBuf], cx: &mut App) {
     let list = cx.try_global::<OpenWorkspaces>().map(|g| g.0.clone()).unwrap_or_default();
+    // keyed once here, so every window and pane shares it instead of rescanning `paths` (see `GonePaths`)
+    let mut gone = GonePaths::new(paths);
     for (handle, ws) in list {
         let Some(ws) = ws.upgrade() else { continue };
-        let _ = handle.update(cx, |_, _, cx| ws.update(cx, |w, cx| w.release_paths(paths, cx)));
+        let _ = handle.update(cx, |_, _, cx| ws.update(cx, |w, cx| w.release_paths(&mut gone, cx)));
     }
 }
 
@@ -6339,19 +6341,19 @@ impl Workspace {
         cx.notify();
     }
 
-    fn release_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+    fn release_paths(&mut self, gone: &mut GonePaths, cx: &mut Context<Self>) {
         // a pane inside a folder that goes holds its watcher there: it goes to the folder above the one that goes
         let views: Vec<Entity<FolderView>> =
             self.tabs.iter().flat_map(|t| std::iter::once(t.left.clone()).chain(t.right.clone())).collect();
         for v in views {
             let Some(here) = v.read(cx).location().path().map(Path::to_path_buf) else { continue };
-            let gone = paths.iter().find(|p| goes_with(&here, p));
-            if let Some(parent) = gone.and_then(|p| p.parent()).map(Path::to_path_buf) {
+            let parent = gone.first_match(&here).and_then(|p| p.parent()).map(Path::to_path_buf);
+            if let Some(parent) = parent {
                 v.update(cx, |v, cx| v.navigate(Location::Path(parent), cx));
             }
         }
         for tree in self.side_tree.views() {
-            tree.update(cx, |t, cx| t.release_paths(paths, cx));
+            tree.update(cx, |t, cx| t.release_paths(gone.paths, cx));
         }
     }
 
@@ -14636,9 +14638,92 @@ fn goes_with(here: &Path, gone: &Path) -> bool {
         // ("docs" and "Docs" are two folders on Linux)
         return here.starts_with(gone);
     }
-    let key = |p: &Path| p.to_string_lossy().trim_start_matches(r"\\?\").trim_end_matches('\\').to_lowercase();
-    let (here, gone) = (key(here), key(gone));
+    let (here, gone) = (gone_key(here), gone_key(gone));
     !gone.is_empty() && (here == gone || (here.starts_with(&gone) && here.as_bytes().get(gone.len()) == Some(&b'\\')))
+}
+
+/// How `goes_with` compares two paths as text: no `\\?\` in front, no `\` at the end, all lower case, so `C:` and
+/// `C:\` are the same key.
+fn gone_key(p: &Path) -> String {
+    p.to_string_lossy().trim_start_matches(r"\\?\").trim_end_matches('\\').to_lowercase()
+}
+
+/// The paths about to go, keyed once for every pane in every window. Deleting or moving a large selection used to
+/// scan every path for every pane, remaking both keys (two allocations and a lowercasing) for every comparison.
+///
+/// A pane goes with the first path in the list that contains it, and it still does: each map keeps the first index
+/// of its key, a pane looks up its own key and every ancestor key, and the smallest index found is that first
+/// path, so the pane moves to the same folder above it as before. For a text key the ancestors are the prefixes
+/// of the pane's key that end just before a `\`, which is exactly what `goes_with` accepts (a `/` does not count,
+/// and `C:\Work` gives `c:` for its drive, the same key as `C:`). On Linux an absolute path is compared part by
+/// part instead, so those are keyed by their parts and a pane looks up every prefix of its own parts.
+///
+/// The maps are built only when a pane finds nothing in the first 256 paths: a small selection, or one a pane
+/// matches early, keeps the old scan and builds nothing.
+struct GonePaths<'a> {
+    paths: &'a [PathBuf],
+    built: bool,
+    by_key: std::collections::HashMap<String, usize>,
+    by_parts: std::collections::HashMap<Vec<std::ffi::OsString>, usize>,
+}
+
+impl<'a> GonePaths<'a> {
+    fn new(paths: &'a [PathBuf]) -> Self {
+        Self { paths, built: false, by_key: Default::default(), by_parts: Default::default() }
+    }
+
+    /// The first of the paths that `here` is or is inside, as `paths.iter().find(|p| goes_with(here, p))` gave.
+    fn first_match(&mut self, here: &Path) -> Option<&Path> {
+        if !self.built {
+            let head = self.paths.len().min(256);
+            if let Some(p) = self.paths[..head].iter().find(|p| goes_with(here, p)) {
+                return Some(p);
+            }
+            if self.paths.len() <= 256 {
+                return None;
+            }
+            self.built = true;
+            // a selection is usually all one kind of path, so size that map for all of it; the other grows if used
+            if cfg!(not(windows)) && self.paths[0].is_absolute() {
+                self.by_parts = std::collections::HashMap::with_capacity(self.paths.len());
+            } else {
+                self.by_key = std::collections::HashMap::with_capacity(self.paths.len());
+            }
+            for (i, p) in self.paths.iter().enumerate() {
+                if cfg!(not(windows)) && p.is_absolute() {
+                    self.by_parts.entry(p.components().map(|c| c.as_os_str().to_os_string()).collect()).or_insert(i);
+                } else {
+                    let key = gone_key(p);
+                    if !key.is_empty() {
+                        self.by_key.entry(key).or_insert(i);
+                    }
+                }
+            }
+        }
+        let mut best: Option<usize> = None;
+        if !self.by_key.is_empty() {
+            let here = gone_key(here);
+            for (cut, b) in here.bytes().enumerate() {
+                if b == b'\\' {
+                    if let Some(&i) = self.by_key.get(&here[..cut]) {
+                        best = Some(best.map_or(i, |b| b.min(i)));
+                    }
+                }
+            }
+            if let Some(&i) = self.by_key.get(here.as_str()) {
+                best = Some(best.map_or(i, |b| b.min(i)));
+            }
+        }
+        if cfg!(not(windows)) && here.is_absolute() && !self.by_parts.is_empty() && best != Some(0) {
+            let parts: Vec<std::ffi::OsString> = here.components().map(|c| c.as_os_str().to_os_string()).collect();
+            for n in 1..=parts.len() {
+                if let Some(&i) = self.by_parts.get(&parts[..n]) {
+                    best = Some(best.map_or(i, |b| b.min(i)));
+                }
+            }
+        }
+        best.map(|i| self.paths[i].as_path())
+    }
 }
 
 /// Where a pane that showed `was`, `from` itself or a folder inside it (`goes_with`), stands once `from` is called `to`.
@@ -14667,6 +14752,54 @@ mod goes_with_tests {
             assert!(goes("/home/me/Work/App", "/home/me/Work") && goes("/home/me/Work", "/home/me/Work/"));
             assert!(!goes("/home/me/Work 2", "/home/me/Work") && !goes("/home/me/work", "/home/me/Work") && !goes("/home/me", "/home/me/Work"));
         }
+    }
+
+    #[test]
+    fn keying_a_large_selection_finds_the_same_path_as_scanning_it() {
+        use std::path::{Path, PathBuf};
+        // enough paths that no pane is answered by the scan of the first 256 alone, and none of them contains a
+        // folder below, so the one path added at the end decides every answer
+        let filler: Vec<PathBuf> = (0..260).map(|i| PathBuf::from(format!(r"Z:\filler{i}\file.txt"))).collect();
+        let folders = [
+            r"C:\Work\App", r"c:\work", r"C:\Work\", r"\\?\C:\Work", r"\\?\C:\Work\App\", "C:", r"C:\", r"c:\", r"C:\Work 2",
+            r"C:\Work2\App", r"D:\Work\App", "", r"\", r"\\", r"C:/Work/App", r"C:/Work", r"C:\Work/App", "docs", r"docs\sub",
+            "Docs", r"DOCS\SUB", r"\docs", r"\docs\sub", r"\\server\share\dir", r"\\server\share", r"\\?\UNC\server\share\dir",
+            r"C:\Ärger\App", r"c:\ärger", "/home/me/Work/App", "/home/me/Work", "/home/me/Work/", "/home/me/work",
+            "/home/me/Work 2", "/", "/home", "/home//me/./Work", "/home/me/../me/Work", "/home/me/.", "home/me/Work",
+        ];
+        for here in folders {
+            for gone in folders {
+                let mut paths = filler.clone();
+                paths.push(PathBuf::from(gone));
+                let want = paths.iter().find(|p| super::goes_with(Path::new(here), p)).map(PathBuf::as_path);
+                let mut keyed = super::GonePaths::new(&paths);
+                assert_eq!(keyed.first_match(Path::new(here)), want, "here {here:?}, gone {gone:?}");
+                assert!(keyed.built, "the maps were not built for here {here:?}, gone {gone:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn keying_a_large_selection_keeps_the_first_match_and_its_folder_above() {
+        use std::path::{Path, PathBuf};
+        let filler: Vec<PathBuf> = (0..260).map(|i| PathBuf::from(format!(r"Z:\filler{i}\file.txt"))).collect();
+        // both contain the pane: the first in the list wins, so the pane moves to the folder above that one
+        for gone in [[r"C:\Work\App", r"C:\Work"], [r"C:\Work", r"C:\Work\App"]] {
+            let mut paths = filler.clone();
+            paths.extend(gone.iter().map(PathBuf::from));
+            let here = Path::new(r"C:\Work\App\Sub");
+            let want = paths.iter().find(|p| super::goes_with(here, p)).expect("a match");
+            let mut keyed = super::GonePaths::new(&paths);
+            let first = keyed.first_match(here).expect("a match");
+            assert_eq!(first, Path::new(gone[0]), "gone {gone:?}");
+            assert_eq!(first.parent(), want.parent(), "gone {gone:?}");
+        }
+        // a pane that matches early is answered by the scan, with nothing built
+        let mut paths = vec![PathBuf::from(r"C:\Work")];
+        paths.extend(filler);
+        let mut keyed = super::GonePaths::new(&paths);
+        assert_eq!(keyed.first_match(Path::new(r"C:\Work\App")), Some(Path::new(r"C:\Work")));
+        assert!(!keyed.built, "an early match built the maps");
     }
 }
 
