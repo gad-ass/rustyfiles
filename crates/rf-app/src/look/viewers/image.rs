@@ -338,7 +338,8 @@ pub struct ImageView {
     looks_for_sequence: bool,
     /// The state the file had when its picture was read, to read it again when a render writes over it.
     stamp: Option<Stamp>,
-    whole_frame: Option<Task<()>>,
+    /// The frame the film stopped at, on its way to be loaded whole.
+    whole_frame: Option<(PathBuf, Task<()>)>,
     /// Where the mouse button went down on the picture.
     pressed_at: Option<(f32, f32)>,
     /// The longer side of the pictures the player makes, in the screen's pixels.
@@ -552,6 +553,11 @@ async fn turn_to_decode(path: &Path, dims: Option<(f32, f32)>) -> Option<futures
     if is_heavy(dims) { Some(TURN.lock().await) } else { None }
 }
 
+/// Whether the film has left the frame `of`: it runs, or stands at another one.
+fn is_passed(of: &Path, moving: bool, now: Option<&Path>) -> bool {
+    moving || now != Some(of)
+}
+
 impl ImageView {
     fn new(path: PathBuf, dims: Option<(u32, u32)>, layers: Option<Layers>, pane: Option<Hsla>, raw: bool, active: Rc<Cell<bool>>, cx: &mut Context<Self>) -> Self {
         let pane = pane.map(|bg| ((0.0, 0.0), bg));
@@ -676,6 +682,10 @@ impl ImageView {
         let player = cx.new(|cx| Player::new(line, name, shape, reader::look_budget(), fps, cx));
         cx.observe(&player, |v, player, cx| {
             let p = player.read(cx);
+            // (the film went on: a frame that still waits for its turn gives its place up, and the next picture does not wait for it)
+            if v.whole_frame.as_ref().is_some_and(|(of, _)| is_passed(of, p.moving(), p.path().as_deref())) {
+                v.whole_frame = None;
+            }
             // (opened at a frame that does not read, the film would play at the size of its icon)
             if !v.dims_are_own
                 && let Some(shot) = p.shot()
@@ -722,8 +732,14 @@ impl ImageView {
             return self.run_pending_actions(cx);
         }
         let file = path.clone();
-        let load = cx.background_spawn(async move { rf_win::look::frame::open(&file).and_then(|f| f.whole(MAX_SIDE)).map(ready_frame) });
-        self.whole_frame = Some(cx.spawn(async move |this, cx| {
+        let load = cx.background_spawn(async move {
+            // (a step through very large frames is a step through very large pictures: a frame that is passed while it waits is not
+            // read. The film never waits: it reads its own small pictures. The size is the file's own, `dims` may be a smaller copy's)
+            let _turn = turn_to_decode(&file, None).await;
+            rf_win::look::frame::open(&file).and_then(|f| f.whole(MAX_SIDE)).map(ready_frame)
+        });
+        let stop = path.clone();
+        let whole = cx.spawn(async move |this, cx| {
             let loaded = match load.await {
                 Ok(d) => Ok(Self::turn_like_view(&this, d, cx).await),
                 Err(fault) => Err(fault),
@@ -749,7 +765,8 @@ impl ImageView {
                 v.loaded(Ok(d), None, cx);
                 v.show_chosen(cx);
             });
-        }));
+        });
+        self.whole_frame = Some((stop, whole));
     }
 
     /// The player's picture, while it is the one to show: the film runs, or the frame it stopped at is not loaded whole yet.
@@ -1404,6 +1421,16 @@ mod tests {
         Probe { ext: Probe::ext_of(&path), path, head: Vec::new(), is_dir: false, exists: true }
     }
 
+    /// What waits for its turn is a task of the view, so closing the view ends it; the film going on does too.
+    #[test]
+    fn a_frame_the_film_has_left_is_not_loaded_whole() {
+        let (of, other) = (std::path::Path::new("shot.0010.exr"), std::path::Path::new("shot.0011.exr"));
+        assert!(!super::is_passed(of, false, Some(of)));
+        assert!(super::is_passed(of, false, Some(other)), "a step on");
+        assert!(super::is_passed(of, true, Some(of)), "played on");
+        assert!(super::is_passed(of, false, None), "gone");
+    }
+
     /// Issue 8952: of two very large pictures the second waits, one that is passed meanwhile gives its place up, and a picture of an
     /// ordinary size never waits.
     #[test]
@@ -1415,8 +1442,29 @@ mod tests {
         let mut passed = Box::pin(super::turn_to_decode(path, Some((15000., 15000.))));
         assert!(passed.as_mut().now_or_never().is_none());
         assert!(super::turn_to_decode(path, Some((6000., 4000.))).now_or_never().is_some_and(|turn| turn.is_none()));
+        // (a frame a film stops at: its size is read from the file, here the header of a bitmap without its pixels)
+        let frame = std::env::temp_dir().join(format!("rf-image-heavy-{}.bmp", std::process::id()));
+        for (side, waits) in [(8000i32, true), (4000, false)] {
+            let mut head = b"BM".to_vec();
+            head.extend([54u32, 0, 54, 40].map(u32::to_le_bytes).concat());
+            head.extend([side, side].map(i32::to_le_bytes).concat());
+            head.extend([1u16, 24].map(u16::to_le_bytes).concat());
+            head.extend([0u8; 24]);
+            std::fs::write(&frame, head).unwrap();
+            assert_eq!(rf_win::look::decode::dimensions(&frame), Some((side as u32, side as u32)));
+            assert_eq!(super::turn_to_decode(&frame, None).now_or_never().is_none(), waits, "{side}");
+        }
+        let _ = std::fs::remove_file(&frame);
         drop(passed);
+        // (one that is passed just as its turn comes hands it on)
+        let mut passed = Box::pin(super::turn_to_decode(path, Some((8000., 8000.))));
+        assert!(passed.as_mut().now_or_never().is_none());
+        let mut next = Box::pin(super::turn_to_decode(path, Some((15000., 15000.))));
+        assert!(next.as_mut().now_or_never().is_none());
         drop(first);
+        drop(passed);
+        assert!(next.as_mut().now_or_never().flatten().is_some());
+        drop(next);
         assert!(super::turn_to_decode(path, Some((15000., 15000.))).now_or_never().flatten().is_some());
     }
 
