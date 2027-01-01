@@ -2883,6 +2883,9 @@ pub fn route_ipc(msg: String, cx: &mut App) {
 /// Time limit for probing a configured startup/Win+E folder before falling back to Home (matches `lib.rs`'s `is_dir_bounded` 2 s cap).
 const STARTUP_PROBE_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// How long the first window waits for the same answer (a disk that is awake gives it in well under a millisecond).
+const FIRST_WINDOW_PROBE_LIMIT: std::time::Duration = std::time::Duration::from_millis(200);
+
 /// Intermediate outcome of [`route_ipc_step`]: either handled immediately or awaiting a background folder probe.
 enum RouteStep {
     Done(bool),
@@ -2892,13 +2895,27 @@ enum RouteStep {
 /// Runs [`verify_local_folder`] off the UI thread with a [`STARTUP_PROBE_LIMIT`] cap so a sleeping drive cannot stall a launch.
 /// On timeout, returns `false` (falling back to Home) while letting the detached probe populate the cache once the drive answers.
 async fn probe_startup_folder_bounded(candidate: PathBuf, cx: &mut AsyncApp) -> bool {
+    probe_startup_folder_within(STARTUP_PROBE_LIMIT, candidate, cx).await
+}
+
+/// Asks about the folder rustyfiles starts in before the first window is made, so that the window opens there. It opened on Home and
+/// moved to the folder a moment later, seen at every Win+E that started the program (Discord, 2027-01-01). A folder that does not answer
+/// within [`FIRST_WINDOW_PROBE_LIMIT`] (a sleeping drive) does not hold the window up: it opens on Home and follows, as before.
+pub(crate) async fn know_startup_folder(cx: &mut AsyncApp) {
+    let Some(candidate) = cx.update(|cx| startup_folder_candidate(cx.global::<crate::settings::Settings>())) else { return };
+    if cached_startup_folder(&candidate).is_none() {
+        probe_startup_folder_within(FIRST_WINDOW_PROBE_LIMIT, candidate, cx).await;
+    }
+}
+
+async fn probe_startup_folder_within(limit: std::time::Duration, candidate: PathBuf, cx: &mut AsyncApp) -> bool {
     let probe = candidate.clone();
     let probe_task = cx.background_spawn(async move {
         let ok = verify_local_folder(&probe);
         store_startup_folder_check(probe, ok);
         ok
     });
-    let timeout = cx.background_executor().timer(STARTUP_PROBE_LIMIT);
+    let timeout = cx.background_executor().timer(limit);
     match futures::future::select(probe_task, timeout).await {
         futures::future::Either::Left((ok, _)) => ok,
         futures::future::Either::Right((_, pending)) => {
@@ -3330,6 +3347,12 @@ fn same_place(a: &Location, b: &Location, this_pc_opens_home: bool) -> bool {
 /// `pages_in_new_tab`.
 fn click_opens_tab(on: bool, dialog: bool, front: &Location, to: &Location, this_pc_opens_home: bool) -> bool {
     on && !dialog && !one_tab_per_window(to) && !same_place(front, to, this_pc_opens_home)
+}
+
+/// With `pages_in_new_tab` on: whether the page `to` gets a tab of its own, with `front` in the tab in front. One of these pages in front
+/// keeps its tab too: Settings took the Recycle Bin's (issue 8575).
+fn page_wants_own_tab(front: &Location, to: &Location) -> bool {
+    matches!(to, Location::Settings | Location::RecycleBin | Location::Downloads) && *front != Location::Home && front != to
 }
 
 /// Whether Ctrl+click on a place of the sidebar may open it in the other pane of a split tab and not in a new tab: the setting `on` is
@@ -4773,7 +4796,7 @@ impl Workspace {
             FolderEvent::NetworkSharePassword(root, refused) => this.ask_share_password(root.clone(), *refused, emitter.clone(), window, cx),
             FolderEvent::Picked(paths) => crate::picker::picked(this, paths.clone(), window, cx),
             FolderEvent::PickerText(text) => crate::picker::pasted_text(this, text, window, cx),
-            FolderEvent::SidebarMenu(path) => this.sidebar_menu(path.clone(), None, window, cx),
+            FolderEvent::SidebarMenu(path) => this.sidebar_menu(path.clone(), None, None, window, cx),
             FolderEvent::NetworkMenu => this.network_menu(window, cx),
             #[cfg(target_os = "linux")]
             FolderEvent::ConnectNetwork(uri, open) => {
@@ -6978,11 +7001,8 @@ impl Workspace {
             return;
         }
         // Settings, the Recycle Bin and hyperdownload's page (issue 8575) in a tab of their own when the setting says so, unless the tab
-        // in front shows nothing to keep: Home, or one of these pages (issue 386: "prevent the user from losing their current position")
-        if matches!(loc, Location::Settings | Location::RecycleBin | Location::Downloads)
-            && cx.global::<crate::settings::Settings>().pages_in_new_tab
-            && !matches!(self.active_tab().read(cx).location(), Location::Home | Location::Settings | Location::RecycleBin | Location::Downloads)
-        {
+        // in front shows Home or the page itself (issue 386: "prevent the user from losing their current position")
+        if cx.global::<crate::settings::Settings>().pages_in_new_tab && page_wants_own_tab(self.active_tab().read(cx).location(), &loc) {
             let (from, count) = (self.tabs[self.active].left.entity_id(), self.tabs.len());
             self.open_tab_beside(loc, None, true, window, cx);
             // (only a tab made for it: a page that is open once per window may have come to the front instead)
@@ -9241,8 +9261,9 @@ impl Workspace {
     }
 
     /// Right-click on a sidebar folder/drive: the Explorer menu (eject, properties, format…)
-    /// plus open in new tab/window and pin/unpin. `row`: the sidebar's row it was asked for on, which its Rename turns into a box.
-    fn sidebar_menu(&mut self, path: PathBuf, row: Option<sidebar_rename::RenameRow>, window: &mut Window, cx: &mut Context<Self>) {
+    /// plus open in new tab/window and pin/unpin. `row`: the sidebar's row it was asked for on, which its Rename turns into a box. `network_row`:
+    /// the name of the network location whose row it was.
+    fn sidebar_menu(&mut self, path: PathBuf, row: Option<sidebar_rename::RenameRow>, network_row: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
         #[cfg(windows)]
         let shift = unsafe {
             windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(windows::Win32::UI::Input::KeyboardAndMouse::VK_SHIFT.0 as i32) < 0
@@ -9254,7 +9275,7 @@ impl Workspace {
             self.address_menu(path, address, window, cx);
             return;
         }
-        self.sidebar_menu_at(path, row, shift, window.mouse_position(), window, cx);
+        self.sidebar_menu_at(path, row, network_row, shift, window.mouse_position(), window, cx);
     }
 
     /// The menu of a right click on Network (the sidebar's entry and heading, Home's network heading, the crumb): Open, the Windows
@@ -9346,7 +9367,7 @@ impl Workspace {
     }
 
     /// The sidebar's folder menu at `at`; `classic`: Windows' own menu (extended verbs) instead of ours.
-    fn sidebar_menu_at(&mut self, path: PathBuf, row: Option<sidebar_rename::RenameRow>, classic: bool, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+    fn sidebar_menu_at(&mut self, path: PathBuf, row: Option<sidebar_rename::RenameRow>, network_row: Option<&str>, classic: bool, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         use crate::fluent_menu::{Item, Menu, MenuIcon, Sub};
         // Settings › Context menu › "Always the classic Windows menu" holds here as in the file list: the sidebar's items and Home's
         // cards (Quick access, drives) come through this menu and kept opening ours (Discord report, Windows 10 LTSC, 1.3.1). Every
@@ -9646,17 +9667,17 @@ impl Workspace {
                 }
             };
             let rename = {
-                let (me, path) = (me.clone(), path.clone());
+                let (me, path, from_network) = (me.clone(), path.clone(), network_row.is_some());
                 move |w: &mut Window, cx: &mut App| {
-                    let _ = me.update(cx, |ws, cx| ws.rename_in_row(path.clone(), row.clone(), w, cx));
+                    let _ = me.update(cx, |ws, cx| ws.rename_in_row(path.clone(), row.clone(), from_network, w, cx));
                 }
             };
             // A network location is a shortcut: Delete takes the shortcut away, as Explorer's does. It was handed on as the address the
             // shortcut points at, and the server was told to delete what it holds (issue 8853). A pinned one keeps the pin's menu.
             #[cfg(windows)]
-            let location = (!is_pinned).then(|| self.places.read(cx).network.iter().find(|(_, t)| *t == path).map(|(name, _)| name.clone())).flatten();
+            let location = crate::network_menu::location_to_remove(&self.places.read(cx).network, &path, network_row, is_pinned);
             #[cfg(not(windows))]
-            let location = None::<String>;
+            let location = { let _ = network_row; None::<String> };
             let root = root || crate::network_menu::is_server_root(&path);
             let trash = match location {
                 Some(name) => {
@@ -11574,7 +11595,7 @@ impl Workspace {
                             MouseButton::Right,
                             cx.listener(move |this, _: &MouseDownEvent, window, cx| {
                                 cx.stop_propagation();
-                                this.sidebar_menu(dir.clone(), None, window, cx);
+                                this.sidebar_menu(dir.clone(), None, None, window, cx);
                             }),
                         )
                     })
@@ -11762,7 +11783,7 @@ impl Workspace {
         cx: &mut Context<Self>,
         theme_names: &'static [&'static str],
     ) -> impl IntoElement + use<> {
-        self.sidebar_item_with_shell_icon(id, icon, icon_color, label, target, active, pin_indicator, extra, p, cx, theme_names, None)
+        self.sidebar_item_with_shell_icon(id, icon, icon_color, label, target, active, pin_indicator, extra, p, cx, theme_names, None, None)
     }
 
     /// The picture a tab shows for its folder: the icon pack's, Windows' own when the tabs show those (`windows_icons`), or else the
@@ -11823,6 +11844,7 @@ impl Workspace {
         cx: &mut Context<Self>,
         theme_names: &'static [&'static str],
         shell_icon: Option<&str>,
+        network_row: Option<String>,
     ) -> impl IntoElement + use<> {
         let target2 = target.clone();
         let target3 = target.clone();
@@ -12147,7 +12169,7 @@ impl Workspace {
                     MouseButton::Right,
                     cx.listener(move |this, _: &MouseDownEvent, window, cx| {
                         cx.stop_propagation();
-                        this.sidebar_menu(path.clone(), Some(menu_row.clone()), window, cx);
+                        this.sidebar_menu(path.clone(), Some(menu_row.clone()), network_row.as_deref(), window, cx);
                     }),
                 )
             })
@@ -12797,6 +12819,7 @@ impl Workspace {
                     cx,
                     crate::icon_theme::FOLDER_NAMES,
                     Some(known.this_pc_name()),
+                    None,
                 );
                 col = col.child(row);
             }
@@ -13009,6 +13032,7 @@ impl Workspace {
                     cx,
                     names,
                     c.shell_icon.as_deref(),
+                    None,
                 ));
             }
             #[cfg(windows)]
@@ -13076,7 +13100,7 @@ impl Workspace {
             for (i, (name, target)) in network.into_iter().enumerate() {
                 let loc = Location::Path(target);
                 let active = cur == loc;
-                col = col.child(self.sidebar_item(("sb-net", i).into(), L::Network, p.text_secondary, name, loc, active, false, None, p, cx, &["folder-network", "folder-remote", "network-server"]));
+                col = col.child(self.sidebar_item_with_shell_icon(("sb-net", i).into(), L::Network, p.text_secondary, name.clone(), loc, active, false, None, p, cx, &["folder-network", "folder-remote", "network-server"], None, Some(name)));
             }
             col = col.children(net_drive_rows);
         }
@@ -15426,7 +15450,7 @@ fn drop_extract_labels(sources: &[PathBuf], dest: &std::path::Path) -> Option<(S
     let named = if sources.len() > 1 {
         t!("Her birini kendi klasörüne çıkar").to_string()
     } else {
-        format!("{} {}\\", t!("Klasöre çıkar:"), crate::ops::archive_stem(&sources[0]))
+        format!("{} {}\\", t!("Klasöre çıkar:"), rf_archive::own_dir_name(&sources[0]))
     };
     Some((here, named))
 }
@@ -18511,6 +18535,19 @@ mod launch_tests {
     }
 
     #[test]
+    fn a_page_in_its_own_tab_does_not_take_another_pages() {
+        use super::page_wants_own_tab;
+        let folder = Location::Path(PathBuf::from(r"C:\Docs"));
+        assert!(page_wants_own_tab(&folder, &Location::Settings));
+        // issue 8575: Settings opened in the Recycle Bin's tab
+        assert!(page_wants_own_tab(&Location::RecycleBin, &Location::Settings));
+        assert!(page_wants_own_tab(&Location::Settings, &Location::Downloads));
+        assert!(!page_wants_own_tab(&Location::Home, &Location::Settings));
+        assert!(!page_wants_own_tab(&Location::RecycleBin, &Location::RecycleBin));
+        assert!(!page_wants_own_tab(&Location::RecycleBin, &folder));
+    }
+
+    #[test]
     fn startup_folder_helpers_reject_unc_and_cache_verified_results() {
         use super::{
             FolderCheckCache, WIN_E_ARG, WIN_E_PLACE, WindowStart, forwarded_launch_with, is_unc_syntax, launch_window_start_with,
@@ -20044,6 +20081,12 @@ mod launch_reuse_tests {
         // Compound archive extension (e.g. .tar.gz) strips both suffixes.
         let (_, tar_named) = drop_extract_labels(&[PathBuf::from("photos.tar.gz")], &dir).expect("tar.gz should offer extraction");
         assert!(tar_named.contains("photos\\"), "expected photos stem in {tar_named:?}");
+
+        // The label names the folder the extraction makes: for comic.cbz it said "comic.cbz\" and the files went to "comic".
+        for (name, folder) in [("comic.cbz", "comic"), ("app.jar", "app"), ("x.part1.rar", "x"), ("x.7z.001", "x")] {
+            let (_, named) = drop_extract_labels(&[PathBuf::from(name)], &dir).unwrap_or_else(|| panic!("{name} should offer extraction"));
+            assert!(named.ends_with(&format!(" {folder}\\")), "expected {folder} for {name} in {named:?}");
+        }
 
         // Multiple archives: "Extract here" + "Extract each to its own folder"
         let multi = drop_extract_labels(&[PathBuf::from("a.zip"), PathBuf::from("b.7z")], &dir);

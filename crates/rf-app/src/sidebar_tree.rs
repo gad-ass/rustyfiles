@@ -1872,9 +1872,9 @@ impl Workspace {
             }
             TreeEvent::OpenTab(path, shift) => self.open_tab_as_set(Location::Path(path.clone()), *shift, window, cx),
             TreeEvent::OpenBeside(path) => self.open_place_beside(Location::Path(path.clone()), false, window, cx),
-            TreeEvent::Menu(id, path) => self.sidebar_menu(path.clone(), Some(sidebar_rename::RenameRow::Tree(tree, *id)), window, cx),
+            TreeEvent::Menu(id, path) => self.sidebar_menu(path.clone(), Some(sidebar_rename::RenameRow::Tree(tree, *id)), None, window, cx),
             // from the keyboard: not the physical Shift key's classic menu, and next to the row, not at the mouse
-            TreeEvent::KeyMenu(id, path, at) => self.sidebar_menu_at(path.clone(), Some(sidebar_rename::RenameRow::Tree(tree, *id)), false, *at, window, cx),
+            TreeEvent::KeyMenu(id, path, at) => self.sidebar_menu_at(path.clone(), Some(sidebar_rename::RenameRow::Tree(tree, *id)), None, false, *at, window, cx),
             TreeEvent::Leave => {
                 // (Settings → "tab_focus_cycle": the round goes on from the tree to the left pane)
                 if cx.global::<crate::settings::Settings>().tab_focus_cycle {
@@ -1883,7 +1883,7 @@ impl Workspace {
                 self.focus_active(window, cx);
                 self.active_tab().clone().update(cx, |v, cx| v.keyboard_entered(cx));
             }
-            TreeEvent::Rename(id, path) => self.rename_in_row(path.clone(), Some(sidebar_rename::RenameRow::Tree(tree, *id)), window, cx),
+            TreeEvent::Rename(id, path) => self.rename_in_row(path.clone(), Some(sidebar_rename::RenameRow::Tree(tree, *id)), false, window, cx),
             // the same delete the folder menu's Trash row runs, question and all
             TreeEvent::Delete(path, permanent) => {
                 self.active_tab().clone().update(cx, |v, cx| v.delete_paths(vec![path.clone()], *permanent, window, cx));

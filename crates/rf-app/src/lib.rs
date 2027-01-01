@@ -2452,6 +2452,9 @@ pub fn main() {
                 // on the screen while the app went on, the sidebar and the list never drawn, until something else made the window paint)
                 let first = if open_look_settings { Some(Location::Settings) } else { start };
                 cx.spawn(async move |cx| {
+                    if first.is_none() && !no_session {
+                        workspace::know_startup_folder(cx).await;
+                    }
                     let _ = cx.update(|cx| {
                         if no_session {
                             // A window saved before an update can contain the same crashing tab (issue 8143).

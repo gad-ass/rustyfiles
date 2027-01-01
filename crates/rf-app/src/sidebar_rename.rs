@@ -177,20 +177,21 @@ pub(super) fn name_taken(path: &Path, name: &str) -> bool {
 }
 
 /// Whether the new name of `path` is asked in a dialog although it has a row: an FTP or SFTP folder, pinned or not, and a network
-/// location (`network`: their names and addresses) that is not `pinned`. WHY: the box in a row takes the name on a press elsewhere too,
+/// location: the row clicked was one's (`network_row`), or it is one of `network` (their names and addresses) and not `pinned`, the
+/// same rows as `network_menu::location_to_remove` takes for one. WHY: the box in a row takes the name on a press elsewhere too,
 /// and what it renames here is a folder on a server, where Ctrl+Z may not bring the old name back; and a network location's row shows
 /// the name of the shortcut, not of the folder the new name is for. Pure.
-fn asks_in_dialog(path: &Path, pinned: bool, network: &[(String, PathBuf)]) -> bool {
-    rf_win::ftp::is_remote(path) || (!pinned && network.iter().any(|(_, target)| target == path))
+fn asks_in_dialog(path: &Path, network_row: bool, pinned: bool, network: &[(String, PathBuf)]) -> bool {
+    rf_win::ftp::is_remote(path) || network_row || (!pinned && network.iter().any(|(_, target)| target == path))
 }
 
 impl Workspace {
     /// Renames the folder `path` in the `row` it was asked for in; in a dialog where there is none (Home's cards, the address bar), for
     /// what [`asks_in_dialog`] says, and on the rail, whose rows are icons and whose full sidebar goes in when the pointer leaves it.
     /// Every Rename of the sidebar and its tree comes through here.
-    pub(super) fn rename_in_row(&mut self, path: PathBuf, row: Option<RenameRow>, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn rename_in_row(&mut self, path: PathBuf, row: Option<RenameRow>, network_row: bool, window: &mut Window, cx: &mut Context<Self>) {
         let pinned = network_pin::pin_of(&self.current_pins(cx), &path).is_some();
-        let dialog = self.sidebar_rail || asks_in_dialog(&path, pinned, &self.places.read(cx).network);
+        let dialog = self.sidebar_rail || asks_in_dialog(&path, network_row, pinned, &self.places.read(cx).network);
         let Some(row) = row.filter(|_| !dialog) else { return self.rename_place(path, window, cx) };
         // (a drive's root has no name to change)
         let Some(old) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else { return };
@@ -435,7 +436,7 @@ mod tests {
     fn a_folder_on_a_server_is_renamed_in_a_dialog() {
         let (site, share) = ("ftp://host/pub", r"\\nas\media\Films");
         let network = [("My site".to_string(), PathBuf::from(site)), ("Films".to_string(), PathBuf::from(share))];
-        let asks = |path: &str, pinned: bool| asks_in_dialog(Path::new(path), pinned, &network);
+        let asks = |path: &str, pinned: bool| asks_in_dialog(Path::new(path), false, pinned, &network);
         for pinned in [false, true] {
             assert!(!asks(r"C:\Demo\Reports", pinned), "a folder of this PC");
             assert!(!asks(r"\\nas\media\Music", pinned) && !asks(r"Z:\Music", pinned), "a share that is no network location");
@@ -443,6 +444,7 @@ mod tests {
         }
         assert!(asks(share, false), "a network location: its row has the shortcut's name");
         assert!(!asks(share, true), "its pin has the folder's");
+        assert!(asks_in_dialog(Path::new(share), true, true, &network), "the network location's own row, though it is pinned too");
     }
 
     #[test]

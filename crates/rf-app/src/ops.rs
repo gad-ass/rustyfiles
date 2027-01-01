@@ -453,18 +453,6 @@ fn holder_rows(holders: &[rf_win::lockers::Locker]) -> Vec<(String, String)> {
         .collect()
 }
 
-/// "photos.tar.gz" → "photos" (pure string work; the unique folder is chosen at extract time).
-pub(crate) fn archive_stem(p: &std::path::Path) -> String {
-    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let lower = name.to_lowercase();
-    for suf in [".tar.gz", ".tar.zst", ".tar.xz", ".tar.bz2", ".tgz", ".tzst", ".txz", ".tbz2", ".tbz", ".zip", ".7z", ".rar", ".iso", ".tar", ".gz", ".xz", ".zst", ".bz2"] {
-        if lower.ends_with(suf) && name.len() > suf.len() && name.is_char_boundary(name.len() - suf.len()) {
-            return name[..name.len() - suf.len()].to_string();
-        }
-    }
-    name
-}
-
 /// What "Flatten folder" did, for undo / redo: every file's (old, new) path and the folders it
 /// removed.
 #[derive(Debug, Clone, Default)]
@@ -2077,7 +2065,7 @@ impl FolderView {
                 v.push(item(MENU_EXTRACT_HERE, t!("Buraya çıkar")));
                 v.push(item(MENU_EXTRACT_SMART, t!("Akıllı çıkar")));
                 if items.len() == 1 {
-                    v.push(item(MENU_EXTRACT_TO, &format!("{} {}{}", t!("Klasöre çıkar:"), archive_stem(&items[0]), std::path::MAIN_SEPARATOR)));
+                    v.push(item(MENU_EXTRACT_TO, &format!("{} {}{}", t!("Klasöre çıkar:"), rf_archive::own_dir_name(&items[0]), std::path::MAIN_SEPARATOR)));
                 } else {
                     v.push(item(MENU_EXTRACT_TO, t!("Her birini kendi klasörüne çıkar")));
                 }

@@ -14617,6 +14617,28 @@ impl FolderView {
         const DL_BAR: f32 = 220.;
         const DL_SIZE: f32 = 100.;
         const DL_FS: f32 = 80.;
+        // the text size of the cards' capacity line when its units are written out (Arabic): a little smaller when that keeps both sizes
+        // on one line, the same on every card (issue 8437)
+        let capacity_px = {
+            let (rem, cols) = (window.rem_size(), f32::from(tile_cols(avail, 240., 340., 12.)));
+            // the room beside the icon and the usage button, as `pin_name_w` has it for the folders
+            let card = (self.content_width - rem * 3. - rem * 0.75 * (cols - 1.)) / cols - rem * 1.5 - px(2.);
+            let line = card - px(28. + 28.) - rem * 0.75 * 2.;
+            let (base, style) = (rem * 0.75, window.text_style());
+            let width = |text: &str, size: Pixels| window.text_system().layout_line(text, size, &[style.to_run(text.len())], None).width;
+            let lines: Vec<(String, String, Pixels)> = drives
+                .iter()
+                .filter(|d| !drives_list && !d.no_media && d.total > 0 && !crate::places::is_google_drive_mount(d))
+                .filter_map(|d| {
+                    let (free, total) = crate::rtl::capacity_parts(&format::size(d.free), t!("boş"), &format::size(d.total))?;
+                    // (the per cent and the gaps keep their size; each of the three texts is laid out in whole screen pixels)
+                    let pct = width(&crate::i18n::pct((d.used_fraction() * 100.).round()), base);
+                    Some((free, total, line - pct - rem * 0.75 - px(3. / window.scale_factor())))
+                })
+                .collect();
+            // (measured at each size: text does not shrink evenly with it)
+            px(one_line_text_px(f32::from(base), f32::from(rem * 0.625), |size| lines.iter().all(|(free, total, room)| width(free, px(size)) + width(total, px(size)) <= *room)))
+        };
         let mut drive_cards: [Vec<AnyElement>; 3] = Default::default();
         let mut drive_roots: [Vec<(PathBuf, bool)>; 3] = Default::default();
         let mut drive_names: [Vec<String>; 3] = Default::default();
@@ -14772,9 +14794,9 @@ impl FolderView {
                                             .text_xs()
                                             .text_color(p.text_secondary)
                                             .child(if let Some((free, total)) = crate::rtl::capacity_parts(&format::size(d.free), t!("boş"), &format::size(d.total)).filter(|_| !cloud_mount && !d.no_media && d.total > 0) {
-                                                // (the total goes under the free size when both do not fit: Arabic writes the units out, and the
+                                                // (the total goes under the free size when both do not fit, even a little smaller: Arabic writes the units out, and the
                                                 // total was cut off, issue 8437)
-                                                h_flex().flex_1().flex_wrap().gap_x_1().min_w_0().overflow_hidden().child(free).child(total)
+                                                h_flex().flex_1().flex_wrap().gap_x_1().min_w_0().overflow_hidden().text_size(capacity_px).child(free).child(total)
                                             } else {
                                                 div().min_w_0().overflow_hidden().text_ellipsis().child(if d.no_media {
                                                 let status = if cfg!(target_os = "linux") { t!("Bağlanmamış") } else { t!("Sürücüde medya yok") };
@@ -15513,6 +15535,12 @@ fn tile_cols(avail: f32, min: f32, max: f32, gap: f32) -> u16 {
     need.min(fit) as u16
 }
 
+/// The largest text size from `base` down to `min`, half a pixel at a time, that `fits`; `base` when none does: below `min` a text is
+/// hard to read, so it wraps instead.
+fn one_line_text_px(base: f32, min: f32, fits: impl Fn(f32) -> bool) -> f32 {
+    std::iter::successors(Some(base), |size| Some(size - 0.5)).take_while(|size| *size >= min).find(|size| fits(*size)).unwrap_or(base)
+}
+
 /// The width of each of `cols` tiles that share a row of `avail` px, `gap` apart: whole pixels, so that they are all alike, and
 /// never less than `w`, the width of the chosen size (issue 3845).
 fn filled_tile_w(w: f32, avail: f32, cols: usize, gap: f32) -> f32 {
@@ -16076,7 +16104,17 @@ mod tile_tests {
         }
     }
 
-    use super::{grid_hover_step, tile_cols};
+    use super::{grid_hover_step, one_line_text_px, tile_cols};
+
+    /// Issue 8437: an Arabic capacity line goes on one line a little smaller, but never so small that it is hard to read.
+    #[test]
+    fn a_capacity_line_gets_smaller_only_as_far_as_it_stays_readable() {
+        let up_to = |most: f32| one_line_text_px(12., 10., |size| size <= most);
+        assert_eq!(up_to(14.), 12., "it fits as it is");
+        assert_eq!(up_to(11.2), 11.);
+        assert_eq!(up_to(10.), 10., "the smallest still counts");
+        assert_eq!(up_to(9.9), 12., "too small to read: two lines at the usual size");
+    }
 
     #[test]
     fn a_sliced_tile_stays_lit_whichever_order_its_slices_are_told_in() {

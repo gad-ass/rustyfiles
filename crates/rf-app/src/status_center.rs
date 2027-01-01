@@ -3390,6 +3390,14 @@ fn fmt_duration_with(secs: f32, (sec, min, hour): (&str, &str, &str)) -> String 
 
 #[cfg(test)]
 mod tests {
+    /// Issue 7499: in Arabic the button is at the left end of the bar.
+    #[test]
+    fn the_popup_opens_on_the_side_of_its_button() {
+        use gpui::px;
+        assert_eq!(super::popup_left(px(1000.), false), px(592.));
+        assert_eq!(super::popup_left(px(1000.), true), px(8.));
+    }
+
     #[test]
     fn the_preview_lets_go_before_each_try_of_an_item_in_use() {
         use std::cell::Cell;
@@ -4164,8 +4172,13 @@ pub fn sync_popup(ops: &Entity<Ops>, cx: &mut App) {
     }
 }
 
+/// Where the popup starts in a window of `width`, so that it is under its button: 8 px in from the window's right edge, or from its left
+/// one when the layout is right to left. (Issue 7499: only [`render_flyout`] had this, and the popup opened at the far side.)
+fn popup_left(width: Pixels, rtl: bool) -> Pixels {
+    if rtl { px(8.) } else { width - px(8. + FLYOUT_W) }
+}
+
 fn open_popup(ops: &Entity<Ops>, owner: AnyWindowHandle, cx: &mut App) -> Option<AnyWindowHandle> {
-    // anchored under the title-bar button: right edge 8 px in from the window's
     let explorer_style = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
     let (origin, width, dark, display, surface) = owner
         .update(cx, |_, w, cx| {
@@ -4174,7 +4187,7 @@ fn open_popup(ops: &Entity<Ops>, owner: AnyWindowHandle, cx: &mut App) -> Option
         })
         .ok()?;
     let top = ops.read(cx).under.map_or(theme::titlebar_h() + px(theme::address_row_h(false) - 4.), |bottom| bottom + px(4.));
-    let x = origin.x + width - px(8. + FLYOUT_W);
+    let x = origin.x + popup_left(width, gpui::layout_rtl());
     let bounds = Bounds::new(point(x, origin.y + top), size(px(FLYOUT_W), px(120.)));
     let opts = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),

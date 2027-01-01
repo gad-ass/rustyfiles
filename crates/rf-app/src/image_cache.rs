@@ -180,6 +180,23 @@ fn shell_state_key(parsing: &str, px: u32, state: u8, fit: Option<u32>) -> u64 {
     key_of(&[&"shell-state", &parsing, &px, &state, &fit])
 }
 
+fn shell_state_request(key: u64, parsing: &str, px: u32, state: u8, fit: Option<u32>) -> Request {
+    let mut req = Request::new(key, PathBuf::from(parsing), px, Kind::Thumbnail);
+    req.fit = fit;
+    // The desktop and the sidebar spell the same bin identifier in different cases.
+    #[cfg(windows)]
+    if parsing.strip_prefix("::").is_some_and(|id| id.eq_ignore_ascii_case(rf_core::desktop::virtuals::VirtualKind::RecycleBin.clsid())) {
+        req.recycle_full = match state {
+            1 => Some(false),
+            2 => Some(true),
+            _ => None,
+        };
+    }
+    #[cfg(not(windows))]
+    let _ = state;
+    req
+}
+
 /// Changes when the icons of customised folders are to be asked for again (`refresh_folder_icons`).
 static FOLDER_ICON_GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -1274,11 +1291,7 @@ impl ImageCache {
     /// The desktop gives the box in physical pixels so even a larger shell bitmap is filtered before painting.
     pub fn shell_icon_state(&mut self, parsing: &str, px: u32, state: u8, fit: Option<u32>, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
         let key = shell_state_key(parsing, px, state, fit);
-        let r = self.lookup(key, || {
-            let mut req = Request::new(key, PathBuf::from(parsing), px, Kind::Thumbnail);
-            req.fit = fit;
-            req
-        }, true);
+        let r = self.lookup(key, || shell_state_request(key, parsing, px, state, fit), true);
         self.evict_over_budget();
         self.release_evicted(cx);
         r
@@ -1826,6 +1839,23 @@ mod tests {
         assert_ne!(key, shell_state_key("bin", 48, 1, Some(36)));
         assert_ne!(key, shell_state_key("bin", 60, 1, Some(60)));
         assert_ne!(key, shell_state_key("bin", 48, 2, Some(48)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_bin_picture_request_carries_the_state_of_its_cache_key() {
+        use rf_core::desktop::virtuals::VirtualKind;
+        let bin = VirtualKind::RecycleBin.parsing_name();
+        let sidebar = bin.to_ascii_lowercase();
+        let request = |name: &str, state, fit| super::shell_state_request(super::shell_state_key(name, 48, state, fit), name, 48, state, fit);
+        let empty = request(&bin, 1, Some(48));
+        let full = request(&bin, 2, Some(48));
+        assert_ne!(empty.key, full.key);
+        assert_eq!((empty.recycle_full, empty.fit), (Some(false), Some(48)));
+        assert_eq!(full.recycle_full, Some(true));
+        assert_eq!(request(&sidebar, 1, None).recycle_full, Some(false));
+        assert_eq!(request(&bin, 0, None).recycle_full, None);
+        assert_eq!(request(&VirtualKind::ThisPc.parsing_name(), 1, None).recycle_full, None);
     }
 
     /// A row's icon is asked at the pixels it is drawn at, so that Windows hands over the drawing made for that size.

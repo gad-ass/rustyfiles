@@ -28,6 +28,19 @@ pub fn is_server_root(p: &Path) -> bool {
     ftp_address(p).is_some_and(|url| url.to_string_lossy().split_once("://").is_some_and(|(_, rest)| !rest.trim_end_matches('/').contains('/')))
 }
 
+/// Two Windows network locations can open the same address. The row the user clicked
+/// tells us which shortcut to remove, even when the address is also pinned (issue 8853).
+#[cfg(any(windows, test))]
+pub fn location_to_remove(shortcuts: &[(String, PathBuf)], path: &Path, row: Option<&str>, is_pinned: bool) -> Option<String> {
+    if let Some(name) = row {
+        return Some(name.to_string());
+    }
+    if is_pinned {
+        return None;
+    }
+    shortcuts.iter().find(|(_, target)| target == path).map(|(name, _)| name.clone())
+}
+
 /// The FTP connections the user has: the network locations that point at an FTP site, then the FTP folders pinned in the sidebar,
 /// each once. (name to show, address to open). The name never carries a password. Pure.
 pub fn ftp_connections(shortcuts: &[(String, PathBuf)], pins: &[PathBuf]) -> Vec<(String, PathBuf)> {
@@ -75,6 +88,23 @@ mod tests {
         for inside in ["ftp://host/pub", "ftp://host/pub/", "sftp://u@host:22/home", r"\\server\share", r"C:\ftp"] {
             assert!(!is_server_root(Path::new(inside)), "{inside}");
         }
+    }
+
+    #[test]
+    fn removing_the_second_location_keeps_the_first_one_at_the_same_address() {
+        let path = PathBuf::from("ftp://example.test/");
+        let places = vec![("First".to_string(), path.clone()), ("Second".to_string(), path.clone())];
+        assert_eq!(location_to_remove(&places, &path, Some("Second"), false).as_deref(), Some("Second"));
+    }
+
+    #[test]
+    fn a_network_location_and_a_pin_to_it_have_their_own_menus() {
+        let path = PathBuf::from("ftp://example.test/");
+        let places = vec![("Work".to_string(), path.clone())];
+        assert_eq!(location_to_remove(&places, &path, Some("Work"), true).as_deref(), Some("Work"));
+        assert_eq!(location_to_remove(&places, &path, None, true), None);
+        assert_eq!(location_to_remove(&places, &path, None, false).as_deref(), Some("Work"));
+        assert_eq!(location_to_remove(&places, Path::new("ftp://other.test/"), None, false), None);
     }
 
     #[test]
