@@ -2184,7 +2184,7 @@ impl QuickSearch {
             (Target::Path { path, dir: false }, How::Open) => {
                 let p = path.clone();
                 launch(move || {
-                    if let Err(e) = rf_win::openrules::open(&p) {
+                    if let Err(e) = rf_win::openrules::open_and_note(&p) {
                         log::warn!("quick search: open {}: {e:#}", p.display());
                     }
                 });
@@ -2605,8 +2605,7 @@ impl Render for QuickSearch {
                             .text_color(p.text_tertiary)
                             .child(div().flex_1().child(section_title(item.section)))
                             .child(
-                                div()
-                                    .id("qs-forget-all")
+                                rf_ui::a11y::button(div().id("qs-forget-all"), t!("Temizle"))
                                     .px_1()
                                     .rounded(theme::RADIUS_SM)
                                     .cursor_pointer()
@@ -2644,8 +2643,7 @@ impl Render for QuickSearch {
             let icon = self.icon(item, &p, cx);
             let recent = item.section == Section::Recent;
             list = list.child(
-                h_flex()
-                    .id(("qs", ix))
+                rf_ui::a11y::option(h_flex().id(("qs", ix)), title.clone(), sel)
                     .group("qs-row")
                     .relative()
                     .h(px(ROW_H))
@@ -2683,8 +2681,7 @@ impl Render for QuickSearch {
                     // a recent item can be taken off the list: its × under the pointer, Shift+Delete on the selected row (issue 1230)
                     .when(recent, |d| {
                         d.child(
-                            div()
-                                .id(("qs-forget", ix))
+                            rf_ui::a11y::button(div().id(("qs-forget", ix)), t!("Listeden kaldır (Shift+Delete)"))
                                 .flex_shrink_0()
                                 .p_1()
                                 .rounded(theme::RADIUS_SM)
@@ -2700,8 +2697,7 @@ impl Render for QuickSearch {
                         )
                     })
                     .child(
-                        div()
-                            .id(("qs-actions", ix))
+                        rf_ui::a11y::menu_button(div().id(("qs-actions", ix)), t!("Eylemler"), true)
                             .flex_shrink_0()
                             .p_1()
                             .rounded(theme::RADIUS_SM)
@@ -2944,8 +2940,7 @@ impl Render for QuickSearch {
                                 .when(!bar, |d| d.children(hypersearch_logo()))
                                 .when(bar && !query.is_empty(), |d| {
                                     d.child(
-                                        div()
-                                            .id("qs-clear")
+                                        rf_ui::a11y::button(div().id("qs-clear"), t!("Temizle"))
                                             .flex_shrink_0()
                                             .cursor_pointer()
                                             .opacity(0.7)

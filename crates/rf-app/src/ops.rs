@@ -1292,6 +1292,7 @@ impl FolderView {
 
     /// Deletes the selection, asking first per Settings → "Confirm before deleting".
     pub fn delete_selected(&mut self, permanent: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.forget_slow_click();
         #[cfg(windows)]
         if self.location().cloud_address().is_some() {
             let Some(target) = self.cloud_target() else { return };
@@ -1924,7 +1925,8 @@ impl FolderView {
         let mut quiet = true;
         if !new_name.is_empty() && new_name != old {
             if let Some(dir) = self.parent_of(ei).map(|d| d.to_path_buf()) {
-                let from = dir.join(&old);
+                // (`old` is another name than the listed one after a rename the listing has not taken yet)
+                let from = if old == *self.entry(ei).name { self.entry(ei).path_in(&dir) } else { dir.join(&old) };
                 let is_dir = self.entry(ei).is_dir();
                 let prev_renamed = self.renamed_overlay();
                 self.set_reselect_renamed(new_name.clone());
@@ -2756,6 +2758,7 @@ impl FolderView {
                         failed = Some(format!("{e:#}"));
                         break;
                     }
+                    rf_win::openrules::note_opened(f);
                 }
                 let _ = tx.send(failed);
             });
