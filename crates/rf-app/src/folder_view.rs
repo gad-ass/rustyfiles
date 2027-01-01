@@ -12595,7 +12595,7 @@ impl FolderView {
                     cells.push((ColKey::Size, col("h-size", t!("Boyut"), SortKey::Size, Some(px(w[3])), right, cx).relative().child(handle(3, cx))));
                 }
                 if vis.duration {
-                    cells.push((ColKey::Duration, plain("h-duration", t!("Süre"), w[DURATION_COL]).child(handle(DURATION_COL, cx))));
+                    cells.push((ColKey::Duration, self.duration_header(w[DURATION_COL], p, cx).child(handle(DURATION_COL, cx))));
                 }
                 let accent = p.accent;
                 let grips: Vec<(ColKey, AnyElement)> = cells
