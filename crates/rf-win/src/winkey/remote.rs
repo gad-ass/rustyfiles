@@ -6,15 +6,17 @@
 //!
 //! HOW SURE EACH SIGNAL IS
 //! * `mstsc.exe` (Remote Desktop Connection), `msrdc.exe` and `msrdcw.exe` (the Microsoft Remote Desktop / RDP client of Windows 11
-//!   and the store): the program's file name. Reliable, nothing else runs under those names.
+//!   and the store), and virtual machine clients (`vmware.exe`, `vmplayer.exe`, `vmware-vmrc.exe`, `vmware-view.exe`, `vmware-kvm.exe`,
+//!   `vmware-remotemks.exe`, `mkssandbox.exe`, `virtualboxvm.exe`, `vmconnect.exe`): the program's file name. Reliable, nothing else
+//!   runs under those names, and their own keyboard hooks/capture handle Alt+Tab and the Windows key while in front.
 //! * Chrome Remote Desktop has no window of its own on the controlling PC: the session is a tab of the browser (or its installed
 //!   app window), and the window's title is the tab's title, which Chrome Remote Desktop sets to "<computer> - Chrome Remote
 //!   Desktop". So the signal is a browser program plus that title. Good while the tab is the active one (which is exactly when keys
 //!   reach it); it also matches the service's own page before a connection is made, where leaving Alt+Tab to Windows is harmless.
 //!   Not seen on a live session here: the title comes from the service's page and the reporter's report, not from a capture.
-//! * RustDesk, AnyDesk and TeamViewer show the remote computer, their own address book and, on the controlled PC, a "you are being
-//!   controlled" window from one and the same program. Only a window over the whole monitor is surely the remote computer
-//!   (issue 7598), so in a smaller window the keys stay ours. Not tried on a live session here.
+//! * RustDesk, AnyDesk, TeamViewer and UltraViewer (issue 8709) show the remote computer, their own address book and, on the
+//!   controlled PC, a "you are being controlled" window from one and the same program. Only a window over the whole monitor is surely
+//!   the remote computer (issue 7598), so in a smaller window the keys stay ours. Not tried on a live session here.
 //! * `remoting_*` / `remote_assistance_host*` programs (the host side of Chrome Remote Desktop, when it is used on the same PC).
 
 use std::sync::Mutex;
@@ -22,11 +24,24 @@ use std::sync::Mutex;
 /// The browsers Chrome Remote Desktop can run in.
 const BROWSERS: &[&str] = &["chrome.exe", "msedge.exe", "brave.exe", "vivaldi.exe", "opera.exe", "chromium.exe"];
 
-/// Remote-desktop clients known by their program's file name alone.
-const CLIENTS: &[&str] = &["mstsc.exe", "msrdc.exe", "msrdcw.exe"];
+/// Remote-desktop and virtual-machine clients known by their program's file name alone.
+const CLIENTS: &[&str] = &[
+    "mstsc.exe",
+    "msrdc.exe",
+    "msrdcw.exe",
+    "vmware.exe",
+    "vmplayer.exe",
+    "vmware-vmrc.exe",
+    "vmware-view.exe",
+    "vmware-kvm.exe",
+    "vmware-remotemks.exe",
+    "mkssandbox.exe",
+    "virtualboxvm.exe",
+    "vmconnect.exe",
+];
 
 /// Remote-desktop programs whose window is the remote computer for sure only when it covers the monitor (see above).
-const FULL_SCREEN_CLIENTS: &[&str] = &["rustdesk.exe", "anydesk.exe", "teamviewer.exe"];
+const FULL_SCREEN_CLIENTS: &[&str] = &["rustdesk.exe", "anydesk.exe", "teamviewer.exe", "ultraviewer_desktop.exe"];
 
 /// The part of a tab's title that marks a Chrome Remote Desktop session or its page.
 const CRD_TITLE: &str = "chrome remote desktop";
@@ -195,6 +210,24 @@ mod tests {
         assert!(is_remote_client(r"C:\Windows\System32\mstsc.exe", "", false));
         assert!(is_remote_client(r"C:\Program Files\Remote Desktop\msrdc.exe", "PC - Remote Desktop", false));
         assert!(is_remote_client("MSRDCW.EXE", "", false));
+    }
+
+    #[test]
+    fn virtual_machine_clients_are_known_by_their_program() {
+        for exe in [
+            r"C:\Program Files (x86)\VMware\VMware Workstation\vmware.exe",
+            r"C:\Program Files (x86)\VMware\VMware Workstation\vmplayer.exe",
+            r"C:\Program Files (x86)\VMware\VMware Workstation\vmware-kvm.exe",
+            r"C:\Program Files (x86)\VMware\VMware Workstation\vmware-remotemks.exe",
+            r"C:\Program Files (x86)\VMware\VMware Workstation\x64\mksSandbox.exe",
+            "vmware-vmrc.exe",
+            "VMWARE-VIEW.EXE",
+            r"C:\Program Files\Oracle\VirtualBox\VirtualBoxVM.exe",
+            r"C:\Windows\System32\vmconnect.exe",
+        ] {
+            assert!(is_remote_client(exe, "", false), "{exe}");
+        }
+        assert!(!is_remote_client(r"C:\Program Files\Oracle\VirtualBox\VirtualBox.exe", "", true), "manager UI is not a VM console");
     }
 
     #[test]
