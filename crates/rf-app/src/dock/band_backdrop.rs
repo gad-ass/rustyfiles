@@ -60,6 +60,8 @@ pub(super) struct MonInput {
     pub band: Rect,
     /// How far (device px) the full middle glass stands out of `band`.
     pub reach: i32,
+    /// The middle island does not grow to its whole height as the bar goes (`thin::island_stays_low`).
+    pub low_island: bool,
     pub left_glass: Option<Rect>,
     pub middle_glass: Option<Rect>,
     pub right_glass: Option<Rect>,
@@ -368,6 +370,9 @@ fn resolve_style_change(current: Style, incoming: Style, active: bool, animation
 /// The bar, its corner radius and the room its window needs past the strip ([`Spec::reach`]).
 fn bar_on_the_way(inp: &MonInput, progress: f32) -> ([f32; 4], f32, i32) {
     let (mut bar_ltrb, radius_px, _) = merge_bar_frame(inp.middle_glass.unwrap_or(inp.band), inp.band, inp.radius_px, inp.edge, progress);
+    if inp.low_island {
+        return (bar_ltrb, radius_px, inp.reach);
+    }
     // (its height from its own way: the island's in `middle_glass` is a frame old, and behind a growing island the bar was low by that much)
     let out = inp.reach as f32 * (1.0 - progress.clamp(0.0, 1.0));
     match inp.edge {
@@ -1111,6 +1116,7 @@ mod tests {
             edge: DockEdge::Bottom,
             band,
             reach: 0,
+            low_island: false,
             left_glass: None,
             middle_glass: Some(Rect::new(900, 1388, 1660, 1436)),
             right_glass: None,
@@ -1154,6 +1160,20 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// An island that is low for good has a low bar come out of it: grown to the whole dock's height, the bar stood out over the icons.
+    #[test]
+    fn a_bar_out_of_a_low_island_stays_as_low_as_the_island() {
+        let low = Rect::new(900, 1392, 1660, 1436);
+        let inp = MonInput { reach: 16, low_island: true, middle_glass: Some(low), ..sample_input(Style::Solid, true, false) };
+        for i in 0..=100 {
+            let t = i as f32 / 100.0;
+            let (bar, ..) = bar_on_the_way(&inp, t);
+            assert!(bar[1] <= 1392.0 && bar[1] >= 1380.0 && bar[3] >= 1436.0, "at {t}: {bar:?}");
+        }
+        assert_eq!(bar_on_the_way(&inp, 0.0).0, [900.0, 1392.0, 1660.0, 1436.0]);
+        assert_eq!(bar_on_the_way(&inp, 1.0).0, [0.0, 1380.0, 2560.0, 1440.0]);
     }
 
     /// Another look for a whole bar comes in over the present one; a bar that is not whole, or stands without animations, changes as before.

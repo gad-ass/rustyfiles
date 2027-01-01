@@ -251,6 +251,12 @@ pub fn is_zoomed_on(mon: MonId, cx: &App) -> bool {
     cx.try_global::<ThinHost>().and_then(|h| h.mon(mon).map(|m| m.model.inputs.zoomed)).unwrap_or(false)
 }
 
+/// The middle island is low with the bar gone too (the bar is the Dock's style, or the island is kept low), so it does not grow as the
+/// bar goes back into it.
+pub fn island_stays_low(cx: &App) -> bool {
+    cx.try_global::<ThinHost>().is_some_and(|h| h.one_bar)
+}
+
 /// Whether the initial maximised-window walk after enabling tracking is still in flight (issue 1065).
 pub fn is_read_pending(cx: &App) -> bool {
     cx.try_global::<ThinHost>().is_some_and(|h| h.first_read_pending)
