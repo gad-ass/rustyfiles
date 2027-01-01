@@ -107,6 +107,19 @@ fn item_of(me: &Me, cmd: ItemCmd, paths: &[PathBuf], cx: &App) -> Item {
     }
 }
 
+/// "Run as administrator" as the side button of Open, as a file window's menu has it. WHY: on the desktop, where most program
+/// shortcuts are, it was only under "Show more options" (a Discord report, 2027-01-01).
+fn run_as_admin_beside(open: Item, program: PathBuf) -> Item {
+    open.side(L::ShieldCheck, t!("Yönetici olarak çalıştır"), true, move |_, _| {
+        let p = program.clone();
+        rf_win::sta::run(move |owner| {
+            if let Err(e) = rf_win::ctxmenu::invoke_verb(owner, &ShellTarget::One(p), "runas", cursor()) {
+                log::warn!("desktop runas: {e:#}");
+            }
+        });
+    })
+}
+
 fn cursor() -> (i32, i32) {
     let mut pt = POINT::default();
     unsafe {
@@ -306,12 +319,19 @@ impl DesktopView {
         let archives = ids.iter().all(|i| self.item(i).is_some_and(|it| rf_archive::is_supported(std::path::Path::new(&it.name))));
         let image = single && self.item(&ids[0]).is_some_and(|it| rf_win::fileactions::is_image(std::path::Path::new(&it.name)));
         let ctx = ItemCtx { read_only: self.read_only(), bin_full, bin_locked: self.is_scratch(), compress: cx.global::<crate::settings::Settings>().menu.compress, archives, image, dock_pin, start_pin, ferry: crate::ferry::running(cx) };
+        let as_admin = self.admin_program(&ids);
         let items: Vec<Item> = item_menu(&kinds, ctx)
             .into_iter()
             .map(|row| match row {
                 Row::Sep => Item::Separator,
                 Row::More => Item::Sub { hint: None, mnemonic: None, label: t!("Diğer seçenekleri göster").into(), icon: icon(L::Ellipsis), items: Sub::Pending { key: "more", fallback: None }, click: None },
-                Row::Cmd(cmd, enabled) => item_of(&me, cmd, &self.paths_of(&ids), cx).enabled(enabled),
+                Row::Cmd(cmd, enabled) => {
+                    let row = item_of(&me, cmd, &self.paths_of(&ids), cx).enabled(enabled);
+                    match (cmd, &as_admin) {
+                        (ItemCmd::Open, Some(p)) => run_as_admin_beside(row, p.clone()),
+                        _ => row,
+                    }
+                }
             })
             .collect();
         let q = item_quick(&kinds, ctx);
@@ -334,6 +354,15 @@ impl DesktopView {
                 view.update(cx, |m, cx| m.set_pending("more", none, cx));
             }
         }
+    }
+
+    /// The one selected program, or shortcut to a program, that can be started as administrator.
+    fn admin_program(&self, ids: &[ItemId]) -> Option<PathBuf> {
+        let [id] = ids else { return None };
+        if self.item(id).is_none_or(|it| it.is_dir || it.is_virtual()) {
+            return None;
+        }
+        self.path_of(id).filter(|p| rf_win::fileactions::is_runnable(p) || rf_win::fileactions::is_program_shortcut(p))
     }
 
     /// The second menu of the classic menu's Ferry row: the devices nearby and Ferry's settings (issue 8104).

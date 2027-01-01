@@ -1175,7 +1175,9 @@ impl Places {
             if !alive {
                 break;
             }
-            cx.background_executor().timer(std::time::Duration::from_secs(5)).await;
+            // (one on the cable that was missing is looked for again at once: it has most likely been unplugged)
+            let wait = if misses.keys().any(|name| on_cable(name)) { 1 } else { 5 };
+            cx.background_executor().timer(std::time::Duration::from_secs(wait)).await;
         })
         .detach();
         // The drives' free space moves without a drive coming or going (an install, a delete, a download), and nothing else reads
@@ -2369,6 +2371,13 @@ mod pins_follow_tests {
 
 /// How many looks in a row (5 s apart) a device may be missing from This PC before it leaves the sidebar.
 const DEVICE_MISSES: u8 = 4;
+/// The same for one on a USB cable, which does not come and go by itself: it stayed for 15 to 20 s after it was unplugged (issue 8661).
+const CABLE_MISSES: u8 = 2;
+
+/// Whether a device's name under This PC is that of one plugged in over USB (`::{This PC}\\\?\usb#vid_...`).
+fn on_cable(parsing: &str) -> bool {
+    parsing.to_ascii_lowercase().contains(r"\\?\usb#")
+}
 
 /// Phones have no drive letter. The shell binds their drop handler by parsing name (issue 7191).
 pub(crate) fn send_to_devices(devices: &[rf_win::shellfolder::ShellChild]) -> impl Iterator<Item = (PathBuf, String, L)> + '_ {
@@ -2395,7 +2404,7 @@ fn steady_devices(
         }
         let n = misses.entry(d.parsing.clone()).or_insert(0);
         *n += 1;
-        if *n < limit {
+        if *n < if on_cable(&d.parsing) { limit.min(CABLE_MISSES) } else { limit } {
             out.push(d.clone());
         } else {
             misses.remove(&d.parsing);
@@ -2463,6 +2472,20 @@ mod steady_device_tests {
         // the third look in a row without it: gone
         shown = steady_devices(&shown, vec![dev("phone")], &mut misses, 3);
         assert_eq!(shown.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["phone"]);
+    }
+
+    /// Issue 8661: an unplugged phone stayed on Home for 15 to 20 s.
+    #[test]
+    fn a_device_on_the_cable_leaves_sooner_than_one_on_the_network() {
+        let (mut phone, mut receiver) = (dev("phone"), dev("receiver"));
+        phone.parsing = r"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}\\\?\USB#VID_04E8#{6AC27878}".into();
+        receiver.parsing = r"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}\uuid:1234".into();
+        let mut misses = Default::default();
+        let both = vec![phone, receiver];
+        let once = steady_devices(&both, vec![], &mut misses, super::DEVICE_MISSES);
+        assert_eq!(once.len(), 2, "one look may miss it");
+        let twice = steady_devices(&once, vec![], &mut misses, super::DEVICE_MISSES);
+        assert_eq!(twice.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["receiver"]);
     }
 
     #[test]

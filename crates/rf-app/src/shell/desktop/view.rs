@@ -31,6 +31,7 @@ use rf_core::entry::{Entry, EntryKind};
 use super::args::PreviewArgs;
 use super::drop::{self, Accepts, DropAction, Over, Where};use super::geometry::Mapping;
 use super::glass_icon::{self, Behind};
+use super::glass_inside;
 use super::label;
 use super::label_halo;
 use super::label_shadow::{self, Area, LightGrid, Shadow};
@@ -257,7 +258,35 @@ struct GlassPlace {
     colour: Option<Rgb>,
     at: (i32, i32),
     side: u32,
+    /// Which reading of the folder its papers are from (`GlassInside::reading`).
+    inside: u64,
 }
+
+/// What a glass folder was found to hold. The last finding stays in use while the folder is read again.
+struct GlassInside {
+    asked: InsideOf,
+    since: std::time::Instant,
+    /// Counts up with every finding; 0 = none yet.
+    reading: u64,
+    /// `None`: a shortcut that leads to no plain folder.
+    papers: Option<Arc<Vec<glass_icon::Paper>>>,
+    seen: u64,
+}
+
+/// What a reading of a folder stands on: when one of these changes it is read again.
+#[derive(Clone, PartialEq)]
+struct InsideOf {
+    path: std::path::PathBuf,
+    /// A shortcut, not the folder itself.
+    link: bool,
+    modified_ms: i64,
+    count: usize,
+    side: u32,
+    refreshed: u32,
+}
+
+/// How long a folder waits for its papers before it is drawn without them.
+const GLASS_PATIENCE: std::time::Duration = std::time::Duration::from_millis(700);
 
 /// A folder's glass picture. The one of the last place stays up until the one of the new place is made.
 struct GlassIcon {
@@ -427,6 +456,8 @@ pub struct DesktopView {
     /// The folders of glass (`hyperglass_icons`), and the ones this frame was the first to ask for.
     glass: HashMap<ItemId, GlassIcon>,
     glass_wanted: Vec<(ItemId, GlassPlace)>,
+    glass_inside: HashMap<ItemId, GlassInside>,
+    inside_wanted: Vec<(ItemId, InsideOf)>,
     halo_frame: u64,
     /// Painted last and tested first, without changing the grid order used for keyboard navigation.
     pub(super) expanded: Option<ItemId>,
@@ -606,6 +637,8 @@ impl DesktopView {
             halos_wanted: Vec::new(),
             glass: HashMap::new(),
             glass_wanted: Vec::new(),
+            glass_inside: HashMap::new(),
+            inside_wanted: Vec::new(),
             halo_frame: 0,
             expanded: None,
             label_layout: HashMap::new(),
@@ -1254,15 +1287,41 @@ impl DesktopView {
         .detach();
     }
 
-    /// A plain folder's picture as HyperGlass, when the setting asks for it: `None` = this item is not drawn as glass, `Some(None)` = its
+    /// The picture of a plain folder, or of a shortcut to one, as HyperGlass, when the setting asks for it: `None` = this item is not drawn as glass, `Some(None)` = its
     /// glass is being made. `at`: the icon's place on the canvas.
     fn glass_for(&mut self, it: &DesktopItem, at: (i32, i32), frame: &Frame, cx: &mut Context<Self>) -> Option<Option<Arc<RenderImage>>> {
-        if !it.is_dir || it.is_virtual() || !cx.global::<crate::settings::Settings>().hyperglass_icons {
+        let link = !it.is_dir && std::path::Path::new(&it.name).extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk"));
+        if !(it.is_dir || link) || it.is_virtual() || !cx.global::<crate::settings::Settings>().hyperglass_icons {
             return None;
         }
         // (a folder with its own icon, a theme's folder picture and an icon pack are the user's choice for this very picture)
         let dir = self.backend.as_ref()?.dir_of(it.origin)?;
-        if !self.images.update(cx, |c, cx| c.plain_folder(&dir.join(&it.name), it.modified_ms, it.attrs, cx)) {
+        let path = dir.join(&it.name);
+        // (a shortcut has no folder attributes of its own; the folder it leads to is looked at by `glass_inside`)
+        if !self.images.update(cx, |c, cx| c.plain_folder(&path, it.modified_ms, if link { 0 } else { it.attrs }, cx)) {
+            return None;
+        }
+        let now = self.halo_frame;
+        let count = if frame.folder_thumbs && !it.cloud_placeholder { glass_icon::Shape::papers(frame.icon_px, self.map.window_scale) } else { 0 };
+        let of = InsideOf { link, modified_ms: it.modified_ms, count, side: frame.icon_px, refreshed: rf_win::thumbs::picture_generation(&dir, &it.name), path };
+        let inside = match self.glass_inside.entry(it.id.clone()) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                self.inside_wanted.push((it.id.clone(), of.clone()));
+                e.insert(GlassInside { asked: of.clone(), since: std::time::Instant::now(), reading: 0, papers: None, seen: now })
+            }
+        };
+        inside.seen = now;
+        if inside.asked != of {
+            inside.asked = of.clone();
+            self.inside_wanted.push((it.id.clone(), of));
+        }
+        let reading = inside.reading;
+        if reading == 0 && inside.since.elapsed() < GLASS_PATIENCE {
+            return Some(None);
+        }
+        // (a shortcut is a folder only once it was found to be one)
+        if link && inside.papers.is_none() {
             return None;
         }
         let live = self.cover.is_some() && self.live_active;
@@ -1277,8 +1336,8 @@ impl DesktopView {
             colour: wall.filter(|w| w.0.is_none()).map(|w| w.1),
             at: (on_picture(at.0), on_picture(at.1)),
             side: frame.icon_px,
+            inside: reading,
         };
-        let now = self.halo_frame;
         let icon = self.glass.entry(it.id.clone()).or_insert_with(|| GlassIcon { have: None, asked: GlassPlace { side: 0, ..place.clone() }, seen: now });
         icon.seen = now;
         if icon.asked != place {
@@ -1286,6 +1345,38 @@ impl DesktopView {
             self.glass_wanted.push((it.id.clone(), place));
         }
         Some(icon.have.clone())
+    }
+
+    /// Reads the folders this frame was the first to ask for, one after the other on one worker, and forgets the ones that are gone.
+    fn look_inside(&mut self, cx: &mut Context<Self>) {
+        let now = self.halo_frame;
+        self.glass_inside.retain(|_, g| g.seen == now);
+        if self.inside_wanted.is_empty() {
+            return;
+        }
+        let wanted = std::mem::take(&mut self.inside_wanted);
+        cx.spawn(async move |this, cx| {
+            for (id, of) in wanted {
+                let (from, link) = (of.clone(), of.link);
+                let papers = cx.background_spawn(async move { glass_inside::look(&from.path, link, from.count, from.side) }).await;
+                let here = this.update(cx, |v, cx| {
+                    if let Some(g) = v.glass_inside.get_mut(&id).filter(|g| g.asked == of) {
+                        g.reading += 1;
+                        g.papers = papers.map(Arc::new);
+                        cx.notify();
+                    }
+                });
+                if here.is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(GLASS_PATIENCE).await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
     }
 
     /// Makes the glass folders this frame was the first to ask for, and lets go of the ones no item uses any more. Called before
@@ -1299,7 +1390,13 @@ impl DesktopView {
         if self.glass_wanted.is_empty() {
             return;
         }
-        let wanted = std::mem::take(&mut self.glass_wanted);
+        let wanted: Vec<_> = std::mem::take(&mut self.glass_wanted)
+            .into_iter()
+            .map(|(id, place)| {
+                let papers = self.glass_inside.get(&id).and_then(|g| g.papers.clone()).unwrap_or_default();
+                (id, place, papers)
+            })
+            .collect();
         let wall = self.wall.as_ref().and_then(|w| w.image.clone());
         let scale = self.map.window_scale;
         cx.spawn(async move |this, cx| {
@@ -1308,7 +1405,7 @@ impl DesktopView {
                     let picture = wall.as_ref().and_then(|w| Some((w.id, w.as_bytes(0)?, w.size(0))));
                     let mut shape: Option<(u32, glass_icon::Shape)> = None;
                     let mut made = Vec::with_capacity(wanted.len());
-                    for (id, place) in wanted {
+                    for (id, place, papers) in wanted {
                         // (all the icons of a desktop have one size)
                         if shape.as_ref().is_none_or(|(side, _)| *side != place.side) {
                             shape = Some((place.side, glass_icon::Shape::new(place.side, scale)));
@@ -1319,7 +1416,7 @@ impl DesktopView {
                             (None, Some(colour)) => Behind::Colour(colour),
                             (None, None) => Behind::Unseen,
                         };
-                        if let Some(image) = to_render_image(&glass_icon::draw(shape, behind)) {
+                        if let Some(image) = to_render_image(&glass_icon::draw(shape, behind, &papers)) {
                             made.push((id, place, image));
                         }
                     }
@@ -1864,6 +1961,7 @@ impl Render for DesktopView {
             }
             crate::shell::timing::frame_done(order.len());
             self.update_label_shadows(cx);
+            self.look_inside(cx);
             self.make_glass(cx);
             self.make_halos(cx);
             // where the grabbed icon would land, outlined, unless the pointer is over something that takes the files
