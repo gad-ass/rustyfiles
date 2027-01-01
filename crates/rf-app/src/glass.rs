@@ -44,9 +44,25 @@ pub fn note_failure(why: &str) {
     }
 }
 
+/// How often HyperGlass was chosen in this run. A window whose glass failed compares it: choosing HyperGlass while it is the choice
+/// already changes no setting, and the window stayed on Acrylic until another material was picked in between.
+static TIMES_CHOSEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub fn times_chosen() -> u32 {
+    TIMES_CHOSEN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The windows whose glass failed try it again, and what was said about the failure is old.
+fn try_again() {
+    TIMES_CHOSEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    set_failure(None);
+}
+
 /// HyperGlass was just chosen: when no graphics card of this PC can draw it, a dialog says so at once. Only the line under the
 /// setting told it, and someone took the Acrylic that stands in for the glass for a broken HyperGlass.
 pub fn chosen(cx: &mut App) {
+    try_again();
+    cx.refresh_windows();
     cx.spawn(async move |cx| {
         if cx.background_executor().spawn(async { rf_win::glass::card_available() }).await {
             return;
@@ -676,6 +692,12 @@ mod tests {
         assert_eq!(super::failure().as_deref(), Some("no duplication"));
         super::set_failure(None);
         assert_eq!(super::failure(), None);
+        // choosing the glass again forgets it too, and tells the windows
+        super::set_failure(Some("no duplication".into()));
+        let before = super::times_chosen();
+        super::try_again();
+        assert_eq!(super::failure(), None);
+        assert_ne!(super::times_chosen(), before);
     }
 
     #[test]
