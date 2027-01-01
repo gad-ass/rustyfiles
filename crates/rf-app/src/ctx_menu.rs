@@ -442,6 +442,13 @@ impl FolderView {
         if send_to {
             let st_weak = menu_weak.clone();
             let st_drives = drives.clone();
+            // in the Explorer look the drives wear Windows' own icons, as in the sidebar (issue 8822): asked for now, drawn if they are
+            // there when the submenu is filled (a share that is gone must not hold it; the next menu has them)
+            let prefs = cx.global::<crate::settings::Settings>();
+            let st_images = (prefs.windows_file_explorer_theme || prefs.menu_windows_icons).then(|| self.images.clone());
+            if let Some(images) = &st_images {
+                drive_icons(drives.clone(), Some(images), cx);
+            }
             let st_items = send_items.clone();
             let st_names = send_names.clone();
             cx.spawn(async move |_, cx| {
@@ -454,7 +461,7 @@ impl FolderView {
                 let targets = rx.await.unwrap_or_default();
                 let _ = cx.update(|cx| {
                     if let Some(m) = st_weak.upgrade() {
-                        let pending = send_to_items(targets, st_drives, st_items);
+                        let pending = send_to_items(targets, drive_icons(st_drives, st_images.as_ref(), cx), st_items);
                         m.update(cx, |m, cx| m.set_pending("sendto", pending, cx));
                     }
                 });
@@ -2533,7 +2540,7 @@ fn extract_menu(items: &[PathBuf]) -> Vec<Item> {
         t!("Her birini kendi klasörüne çıkar").to_string()
     } else {
         // the folder's own separator after its name: "archive/" on Linux and macOS, it said "archive\" there
-        format!("{} {}{}", t!("Klasöre çıkar:"), items.first().map(|i| crate::ops::archive_stem(i)).unwrap_or_default(), std::path::MAIN_SEPARATOR)
+        format!("{} {}{}", t!("Klasöre çıkar:"), items.first().map(|i| rf_archive::own_dir_name(i)).unwrap_or_default(), std::path::MAIN_SEPARATOR)
     };
     let pick = list.clone();
     vec![
@@ -3492,9 +3499,20 @@ fn send_to_fits(items: &[PathBuf], cx: &App) -> bool {
         && items.iter().all(|p| p.parent() == Some(parent) && !(crate::archive_view::split(p).is_some() && !p.exists()))
 }
 
+/// The drives of "Send to" with the icon each row draws: Windows' own from `images` (the Explorer look) when it is there, else ours.
+fn drive_icons(drives: Vec<(PathBuf, String, L)>, images: Option<&Entity<crate::image_cache::ImageCache>>, cx: &mut App) -> Vec<(PathBuf, String, MenuIcon)> {
+    drives
+        .into_iter()
+        .map(|(root, name, l)| {
+            let own = images.and_then(|im| im.update(cx, |c, cx| c.shell_icon_ui(&root.to_string_lossy(), 16, cx)));
+            (root, name, own.map_or_else(|| icon(l), MenuIcon::Image))
+        })
+        .collect()
+}
+
 /// The "Send to" submenu: the SendTo folder's entries, then the removable and network drives, as Explorer's menu has them. A click
 /// drops the items on the entry (a copy or a link, never a move), on the shell's worker thread.
-fn send_to_items(targets: Vec<SendTarget>, drives: Vec<(PathBuf, String, L)>, items: Vec<PathBuf>) -> Pending {
+fn send_to_items(targets: Vec<SendTarget>, drives: Vec<(PathBuf, String, MenuIcon)>, items: Vec<PathBuf>) -> Pending {
     let send = |target: PathBuf, items: Vec<PathBuf>| {
         move |_: &mut Window, _: &mut App| {
             let (target, items) = (target.clone(), items.clone());
@@ -3516,7 +3534,7 @@ fn send_to_items(targets: Vec<SendTarget>, drives: Vec<(PathBuf, String, L)>, it
         if !out.is_empty() {
             out.push(Item::Separator);
         }
-        out.extend(drives.into_iter().map(|(root, name, l)| Item::action(name, icon(l), send(root, items.clone()))));
+        out.extend(drives.into_iter().map(|(root, name, picture)| Item::action(name, picture, send(root, items.clone()))));
     }
     if out.is_empty() {
         out.push(Item::action(t!("Boş"), icon(L::Send), |_, _| {}).enabled(false));

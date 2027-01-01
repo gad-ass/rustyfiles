@@ -667,6 +667,14 @@ pub fn elevates(aumid: &str) -> bool {
     answer.unwrap_or(true)
 }
 
+/// Whether the packaged app `aumid` can be given files ([`iconpick::manifest_opens_files`]). Reads the package's manifest. `true` for
+/// anything that is not packaged or cannot be read.
+pub fn opens_files(aumid: &str) -> bool {
+    let Some((family, app_id)) = aumid.split_once('!') else { return true };
+    let xml = package_dir(family).and_then(|dir| std::fs::read_to_string(dir.join("AppxManifest.xml")).ok());
+    xml.and_then(|xml| iconpick::manifest_opens_files(&xml, app_id)).unwrap_or(true)
+}
+
 /// The logo files of the application `aumid` names (`Family!AppId`) for the theme Windows' taskbar has now ([`iconpick::logo_files`]):
 /// found through the installed package's manifest. `None` when the package, its manifest or its folder cannot be read.
 pub fn package_assets(aumid: &str) -> Option<PackageAssets> {
