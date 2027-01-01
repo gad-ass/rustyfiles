@@ -34,6 +34,13 @@ use crate::theme::{self, Palette};
 const SLIDER_ID: usize = 20;
 /// The fields' column: the slider (220 px) and the box beside it, and the space around them.
 const FIELDS_W: f32 = 340.;
+/// A window as wide as this has room for a word beside the sizes while they are worked out. A narrower one goes without it: they are
+/// dimmed then, and were broken by it.
+const WIDE_FROM_W: f32 = 920.;
+
+fn is_wide(window: &Window) -> bool {
+    f32::from(window.viewport_size().width) >= WIDE_FROM_W
+}
 
 /// How long a failed preview may still be followed by a good one: a helper that ends is asked again in a new one, and its error is not
 /// to flash up before that one answers.
@@ -461,13 +468,13 @@ impl ConvertWindow {
     }
 
     /// The sizes before and after.
-    fn sizes(&self, p: &Palette) -> AnyElement {
+    fn sizes(&self, wide: bool, p: &Palette) -> AnyElement {
         let side = |title: &'static str, bytes: Option<u64>, size: Option<(u32, u32)>, kind: String, color: Hsla| {
             let sides = size.map(|(w, h)| format!("{w} × {h}, ")).unwrap_or_default();
             v_flex()
                 .min_w_0()
                 .child(caption(title, p))
-                .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).text_color(color).child(bytes.map_or_else(|| "–".to_string(), rf_core::format::size)))
+                .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).whitespace_nowrap().text_color(color).child(bytes.map_or_else(|| "–".to_string(), rf_core::format::size)))
                 .child(div().text_xs().text_color(p.text_secondary).truncate().child(format!("{sides}{kind}")))
         };
         let kind = self.source.as_ref().map(|(path, _)| rf_convert::ext_of(path).to_uppercase()).unwrap_or_default();
@@ -486,7 +493,7 @@ impl ConvertWindow {
             .child(Icon::new(L::ArrowRight).size(icon::MD).text_color(p.text_tertiary))
             .child(side(t!("Sonrası"), result.map(|r| r.bytes), result.map(|r| square(r.size)), self.format.label().to_string(), after))
             .child(div().flex_1())
-            .when(self.waiting && self.result.is_some(), |d| d.child(caption(t!("Hesaplanıyor…"), p)));
+            .when(wide && self.waiting && self.result.is_some(), |d| d.child(caption(t!("Hesaplanıyor…"), p)));
         v_flex()
             .flex_shrink_0()
             .px_4()
@@ -769,7 +776,7 @@ impl Render for ConvertWindow {
             .gap_3()
             .child(self.picture(&p, cx))
             .child(h_flex().flex_shrink_0().child(look.w(px(220.))))
-            .child(self.sizes(&p));
+            .child(self.sizes(is_wide(window), &p));
         let right = v_flex()
             .id("convert-fields")
             .w(px(FIELDS_W))
