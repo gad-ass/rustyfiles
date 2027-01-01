@@ -316,9 +316,20 @@ impl ThemeFilter {
     }
 }
 
+/// A text as the store's search compares it: what every search box folds ([`rf_core::entry::fold_search`]), and also the
+/// curly apostrophes and "œ", so "d'ecran" and "oeil", as typed on a keyboard, find "d’écran" and "œil".
+fn store_fold(s: &str) -> String {
+    rf_core::entry::fold_search(s).replace(['‘', '’'], "'").replace('œ', "oe")
+}
+
+/// What the theme search looks in: the name and the author.
+fn theme_hay(t: &ThemeInfo) -> String {
+    store_fold(&format!("{} {}", t.name, t.author.as_deref().unwrap_or("")))
+}
+
 /// The indexes (into the list) of the themes that match the typed words (every word in the name or the author) and the filter.
 fn matching_themes(list: &[ThemeInfo], hay: &[String], query: &str, filter: ThemeFilter) -> Vec<usize> {
-    let words: Vec<String> = query.split_whitespace().map(rf_core::entry::fold_case).collect();
+    let words: Vec<String> = query.split_whitespace().map(store_fold).collect();
     (0..list.len())
         .filter(|&i| filter.admits(list[i].appearance.as_deref()) && hay.get(i).is_some_and(|h| words.iter().all(|w| h.contains(w.as_str()))))
         .collect()
@@ -351,13 +362,13 @@ fn start_theme_order(cx: &mut App) {
 /// about the add-on (`words_of`: its name, its maker, what it is and what it does, in the user's language and in the list's own).
 /// Nothing typed: all of them.
 fn matching_addons(list: &[AddonInfo], query: &str, words_of: impl Fn(&AddonInfo) -> String) -> Vec<usize> {
-    let words: Vec<String> = query.split_whitespace().map(rf_core::entry::fold_case).collect();
+    let words: Vec<String> = query.split_whitespace().map(store_fold).collect();
     if words.is_empty() {
         return (0..list.len()).collect();
     }
     (0..list.len())
         .filter(|&i| {
-            let hay = rf_core::entry::fold_case(&words_of(&list[i]));
+            let hay = store_fold(&words_of(&list[i]));
             words.iter().all(|w| hay.contains(w.as_str()))
         })
         .collect()
@@ -987,8 +998,7 @@ fn remove(id: String, cx: &mut App) {
         .as_ref()
         .and_then(|m| m.as_ref().ok())
         .and_then(|m| m.addons.iter().find(|a| a.id == id))
-        .and_then(|a| a.uninstall.clone())
-        .filter(|a| a.starts_with("--") && !a.contains(char::is_whitespace));
+        .and_then(|a| a.undo_argument(&addons::installed(&id)?.version));
     let task = cx.background_spawn({
         let id = id.clone();
         async move {
@@ -2187,7 +2197,7 @@ fn load_themes(cx: &mut App) {
             let st = cx.global_mut::<State>();
             st.themes_loading = false;
             st.theme_hay = match &got {
-                Ok(l) => l.themes.iter().map(|t| rf_core::entry::fold_case(&format!("{} {}", t.name, t.author.as_deref().unwrap_or("")))).collect(),
+                Ok(l) => l.themes.iter().map(theme_hay).collect(),
                 Err(_) => Vec::new(),
             };
             st.themes = Some(got);
@@ -2691,6 +2701,25 @@ mod tests {
         assert_eq!(matching_addons(&list.addons, "点击复制", words), vec![0]);
         assert_eq!(matching_addons(&list.addons, "arrows GIF", words), vec![0]);
         assert!(matching_addons(&list.addons, "不存在的词", words).is_empty());
+    }
+
+    #[test]
+    fn the_store_search_finds_words_typed_without_accents_or_with_a_straight_apostrophe() {
+        let list: crate::addons::Manifest = serde_json::from_str(
+            r#"{"addons":[{"id":"demo","name":"Demo","version":"1.0.0","license":"MIT","source":"",
+            "locales":{"fr-FR":{"summary":"Capture d’écran, contrôle d’un côté où l’œil se pose"}}}]}"#,
+        )
+        .unwrap();
+        let words = |a: &crate::addons::AddonInfo| super::addon_words_for(a, "fr-FR");
+        for typed in ["écran", "ÉCRAN", "ecran", "d’écran", "d'ecran", "controle", "cote ou", "oeil", "œil"] {
+            assert_eq!(matching_addons(&list.addons, typed, words), vec![0], "{typed:?} should find it");
+        }
+        assert!(matching_addons(&list.addons, "ecrin", words).is_empty());
+        let themes = [theme("Éclipse d’été", "Chloé", None)];
+        let hay: Vec<String> = themes.iter().map(super::theme_hay).collect();
+        for typed in ["eclipse d'ete", "chloe", "Éclipse"] {
+            assert_eq!(matching_themes(&themes, &hay, typed, ThemeFilter::All), vec![0], "{typed:?} should find the theme");
+        }
     }
 
     fn theme(name: &str, author: &str, appearance: Option<&str>) -> ThemeInfo {

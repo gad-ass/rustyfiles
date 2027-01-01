@@ -17,7 +17,16 @@ pub struct MarkdownViewer {
 }
 
 pub(crate) fn parse(source: &str) -> Markdown {
-    Markdown::parse(&html_blocks_as_text(&github_alerts(source)), open_link)
+    Markdown::parse(&html_blocks_as_text(&github_alerts(source)), open_link, raised)
+}
+
+/// The text of a `<sup>` or `<sub>` in a line of Markdown: `10<sup>2</sup>` is 10², not 102.
+pub(super) fn raised(tag: &str, text: &str) -> String {
+    let (mut out, mut open) = (String::new(), None);
+    rf_convert::level_tag(tag, false, &mut out, &mut open);
+    out.push_str(text);
+    rf_convert::level_tag(tag, true, &mut out, &mut open);
+    out
 }
 
 /// Opens a link clicked in a previewed document (Markdown, a notebook, a web page, a Word file, an email). A web or mail link
@@ -241,6 +250,7 @@ fn starts_html_block(t: &str, prev_blank: bool) -> bool {
 fn strip_tags(line: &str, in_comment: &mut bool) -> String {
     let mut out = String::new();
     let mut link: Option<(usize, String)> = None;
+    let mut raised = None;
     let mut s = line;
     loop {
         if *in_comment {
@@ -288,6 +298,8 @@ fn strip_tags(line: &str, in_comment: &mut bool) -> String {
             ("b" | "strong", _) => out.push_str("**"),
             ("i" | "em", _) => out.push('*'),
             ("img", _) => out.push_str(&attr(tag, "alt").unwrap_or_default()),
+            // (`10<sup>2</sup>` is 10², and no space stands before the 2)
+            ("sup" | "sub", _) => rf_convert::level_tag(&name, closing, &mut out, &mut raised),
             (h, false) if h.len() == 2 && h.starts_with('h') && h.as_bytes()[1].is_ascii_digit() && out.trim().is_empty() => {
                 out.clear();
                 // (a link opened before the heading began has lost its start: its text stays plain)
@@ -508,6 +520,16 @@ mod tests {
         // tags over several lines
         let long = "<div\n  class=\"a\"\r\n  id=\"b\"\n>One <a\n   class=\"c\"\n   href=\"https://e.com/b\">link</a> and 1 < 2</div>\n<img\n  src=\"x.png\"\n  alt=\"Cat\">";
         assert_eq!(super::html_page_as_text(long), "One [link](https://e.com/b) and 1 < 2\n\nCat\n");
+        // raised and lowered text
+        let signs = "<p>10<sup>-3</sup> mol of H<sub>2</sub>O on the 1<sup>st</sup>, see <b>m<sup>2</sup></b><sup><a href=\"#1\">[1]</a></sup></p>";
+        assert_eq!(super::html_page_as_text(signs), "10⁻³ mol of H₂O on the 1st, see **m²**[[1]](#1)\n\n");
+    }
+
+    #[test]
+    fn raised_and_lowered_text_in_a_line() {
+        assert_eq!(super::raised("sup", "-3"), "⁻³");
+        assert_eq!(super::raised("sub", "2"), "₂");
+        assert_eq!(super::raised("sup", "st"), "st");
     }
 
     /// Issue 955: a README's centred header (several HTML blocks) closed the app; it reaches the view as Markdown.

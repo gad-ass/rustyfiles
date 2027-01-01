@@ -555,15 +555,16 @@ pub(crate) fn strip(ops: &Entity<Ops>, p: &Palette, avail: f32, window: AnyWindo
 const CARD_W: f32 = 340.0;
 
 /// The cards at the bottom right corner of the content, `bottom` pixels above its lower edge
-/// (above the status bar). `None` when no card is due. `leaving` holds the last look at one that was closed.
-pub(crate) fn cards(ops: &Entity<Ops>, p: &Palette, bottom: f32, window: AnyWindowHandle, leaving: &mut Leaving<OpView>, cx: &App) -> Option<AnyElement> {
+/// (above the status bar). `None` when no card is due. `leaving` holds the last look at one that was closed,
+/// and whether its question was the dialog's: it does not bring the buttons back on its way out.
+pub(crate) fn cards(ops: &Entity<Ops>, p: &Palette, bottom: f32, window: AnyWindowHandle, leaving: &mut Leaving<(OpView, bool)>, cx: &App) -> Option<AnyElement> {
     let views = ops.read(cx).views_for(window, &crate::workspace::browser_windows(cx));
     let stages: Vec<(u64, Stage)> = views.iter().map(|v| (v.id, v.stage)).collect();
     let stack = xfer::stack(&stages);
     let animate = crate::settings::animations();
     let now = Instant::now();
     let mut views: Vec<_> = views.into_iter().map(Some).collect();
-    let shown = stack.shown.iter().filter_map(|id| views.iter_mut().find(|v| v.as_ref().is_some_and(|v| v.id == *id))?.take().map(|v| (*id, v))).collect();
+    let shown = stack.shown.iter().filter_map(|id| views.iter_mut().find(|v| v.as_ref().is_some_and(|v| v.id == *id))?.take().map(|v| (*id, (v, ops.read(cx).asked_in_dialog(*id, cx))))).collect();
     leaving.step(shown, now, animate);
     if stack.shown.is_empty() && !leaving.moves() {
         return None;
@@ -590,8 +591,8 @@ pub(crate) fn cards(ops: &Entity<Ops>, p: &Palette, bottom: f32, window: AnyWind
     }
     let mut cards: Vec<AnyElement> = leaving
         .here()
-        .map(|(id, v)| {
-            let card = card(ops, p, v, primary_answer(cx));
+        .map(|(id, (v, in_dialog))| {
+            let card = card(ops, p, v, primary_answer(cx), *in_dialog);
             if animate {
                 // slides up and fades in once (the id is the operation's, so a redraw does not restart it)
                 card.with_animation(("card-in", id as usize), crate::leaving::enter(), |el, t| el.opacity(t).mb(px(-10. * (1. - t)))).into_any_element()
@@ -600,14 +601,14 @@ pub(crate) fn cards(ops: &Entity<Ops>, p: &Palette, bottom: f32, window: AnyWind
             }
         })
         .collect();
-    for (at, v, seen) in leaving.going(now) {
-        cards.insert(at.min(cards.len()), crate::leaving::last_look(card(ops, p, v, primary_answer(cx)), seen).into_any_element());
+    for (at, (v, in_dialog), seen) in leaving.going(now) {
+        cards.insert(at.min(cards.len()), crate::leaving::last_look(card(ops, p, v, primary_answer(cx), *in_dialog), seen).into_any_element());
     }
     col = col.children(cards);
     Some(col.into_any_element())
 }
 
-fn card(ops: &Entity<Ops>, p: &Palette, v: &OpView, chosen: crate::settings::ConflictPrimary) -> Stateful<Div> {
+fn card(ops: &Entity<Ops>, p: &Palette, v: &OpView, chosen: crate::settings::ConflictPrimary, in_dialog: bool) -> Stateful<Div> {
     let id = v.id as usize;
     let shell = v_flex()
         .id(("card", id))
@@ -671,16 +672,18 @@ fn card(ops: &Entity<Ops>, p: &Palette, v: &OpView, chosen: crate::settings::Con
             // a button the operation brought itself (the folder organizer's "Geri al")
             let own = v.action.clone().map(|(label, run)| text_button(("card-act", id), p, label, false, move |_, cx| run(cx)));
             shell
-                .child(title(L::CircleCheck, green, v.title.clone()))
-                .child(div().text_xs().text_color(p.text_secondary).child(match v.took_ms {
-                    Some(ms) => crate::status_center::completed_in(ms),
-                    None => t!("Tamamlandı").to_string(),
-                }))
+                .child(if v.nothing_done { title(L::SkipForward, p.text_secondary, v.title.clone()) } else { title(L::CircleCheck, green, v.title.clone()) })
+                .child(div().text_xs().text_color(p.text_secondary).child(crate::status_center::done_text(v.took_ms, v.skipped, v.nothing_done)))
                 .child(h_flex().gap_2().items_center().children(open).children(undo).children(own).child(div().flex_1()).child(dismiss))
         }
         Stage::Result(Outcome::Cancelled) => shell
             .child(h_flex().gap_2().items_center().child(div().flex_1().min_w_0().child(title(L::CircleSlash, p.text_secondary, v.title.clone()))).child(dismiss))
             .child(div().text_xs().text_color(p.text_secondary).child(t!("İptal edildi"))),
+        // the dialog in the middle of the window asks: the card only says what the copy waits for, as the strip does. Its own
+        // buttons cannot be reached behind the dialog (issue 8969)
+        Stage::Asking if in_dialog => shell
+            .child(title(L::TriangleAlert, p.text_secondary, v.title.clone()))
+            .child(div().text_xs().text_color(p.text_secondary).child(waiting_text())),
         Stage::Asking => shell
             .border_color(asking_color().opacity(0.8))
             .child(h_flex().gap_2().items_center().child(div().flex_1().min_w_0().child(title(L::TriangleAlert, asking_color(), v.title.clone()))).child(cancel))
