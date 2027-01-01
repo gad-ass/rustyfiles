@@ -485,6 +485,9 @@ fn list_folder_rows(path: &Path, shown: &rf_core::entry::Filter, stopped: &dyn F
     Some(folder_rows(all, shown))
 }
 
+/// How long an archive that has just changed is left alone before it is listed again.
+const ARCHIVE_REST: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// The most rows of an archive's or a folder's list.
 const LISTED: usize = 200;
 
@@ -1875,7 +1878,7 @@ impl Preview {
                 .h(px(4.))
                 .rounded_full()
                 .bg(p.pressed)
-                .child(div().h_full().rounded_full().bg(p.accent).w(relative(frac)))
+                .child(crate::rtl::from_the_left(div()).h_full().rounded_full().bg(p.accent).w(relative(frac)))
                 .into_any_element(),
         };
         h_flex()
@@ -2230,6 +2233,8 @@ impl Preview {
                 });
             }));
         }
+        // the same file with another size or date: it is being written
+        let changed = matches!((&self.target, &target), (Some((old, _)), Some((path, _))) if old == path);
         self.target = target;
         self.changed_at = std::time::Instant::now();
         if let Some((_, e)) = &self.target {
@@ -2332,8 +2337,18 @@ impl Preview {
                     })
                 })
             } else if crate::archive_view::is_browsable(path) {
+                // Given up when the selection goes on, and an archive that is still being written is listed once it rests. Each size it
+                // grew to started another reading of it beside the ones before, which all went on to the end (issue 8945: a tar of
+                // 18 GB, every processor core busy, also after the tab was closed).
+                let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.contents_cancel = stop.clone();
+                let rest = changed.then(|| cx.background_executor().timer(ARCHIVE_REST));
                 Some(cx.background_spawn(async move {
-                    let all = crate::archive_view::list_inside(&p, Path::new("")).ok()?;
+                    if let Some(rest) = rest {
+                        rest.await;
+                    }
+                    let stopped = || stop.load(std::sync::atomic::Ordering::Relaxed);
+                    let all = crate::archive_view::list_inside_until(&p, Path::new(""), &stopped).ok()?;
                     let total = all.len();
                     let mut v: Vec<(String, bool, u64)> = all.into_iter().map(|e| (e.name.to_string(), e.is_dir(), e.size)).collect();
                     v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase())));
