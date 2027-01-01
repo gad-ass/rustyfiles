@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use futures::StreamExt;
 use gpui::*;
 use rf_win::dock::band_backdrop::{
-    self, Spec, Style, blur_under_weights, landing, merge_bar_frame, morph_rect, pill_wipe_effects, to_local_shape, unified_frame,
+    self, Spec, Style, blur_under_weights, landing, merge_bar_frame, pill_wipe_effects, to_local_shape, unified_frame,
 };
 use rf_win::dock::layout::{DockEdge, Rect};
 use rf_win::glass::{GlassEffects, Sweep};
@@ -363,30 +363,20 @@ fn resolve_style_change(current: Style, incoming: Style, active: bool, animation
     }
 }
 
-fn inset_start_rect(start_raw: Rect, win_rect: Rect, radius_px: f32, edge: DockEdge) -> Rect {
-    let inset = (radius_px * 0.5).round() as i32;
-    match edge {
-        DockEdge::Bottom | DockEdge::Top => {
-            let l = (start_raw.left + inset).min((start_raw.left + start_raw.right) / 2);
-            let r = (start_raw.right - inset).max(l + 1);
-            Rect::new(
-                l.clamp(win_rect.left, win_rect.right),
-                start_raw.top.clamp(win_rect.top, win_rect.bottom),
-                r.clamp(win_rect.left, win_rect.right),
-                start_raw.bottom.clamp(win_rect.top, win_rect.bottom),
-            )
-        }
-        DockEdge::Right | DockEdge::Left => {
-            let t = (start_raw.top + inset).min((start_raw.top + start_raw.bottom) / 2);
-            let b = (start_raw.bottom - inset).max(t + 1);
-            Rect::new(
-                start_raw.left.clamp(win_rect.left, win_rect.right),
-                t.clamp(win_rect.top, win_rect.bottom),
-                start_raw.right.clamp(win_rect.left, win_rect.right),
-                b.clamp(win_rect.top, win_rect.bottom),
-            )
-        }
+/// Where the blurred and the solid bar are on their way, in the motion of the merged glass: out of the middle island's whole glass and
+/// back into it, never lower than the icons. Kept to the bar's own strip, it lay low behind an island that had grown already.
+/// The bar, its corner radius and the room its window needs past the strip ([`Spec::reach`]).
+fn bar_on_the_way(inp: &MonInput, progress: f32) -> ([f32; 4], f32, i32) {
+    let (mut bar_ltrb, radius_px, _) = merge_bar_frame(inp.middle_glass.unwrap_or(inp.band), inp.band, inp.radius_px, inp.edge, progress);
+    // (its height from its own way: the island's in `middle_glass` is a frame old, and behind a growing island the bar was low by that much)
+    let out = inp.reach as f32 * (1.0 - progress.clamp(0.0, 1.0));
+    match inp.edge {
+        DockEdge::Bottom => bar_ltrb[1] = inp.band.top as f32 - out,
+        DockEdge::Top => bar_ltrb[3] = inp.band.bottom as f32 + out,
+        DockEdge::Right => bar_ltrb[0] = inp.band.left as f32 - out,
+        DockEdge::Left => bar_ltrb[2] = inp.band.right as f32 + out,
     }
+    (bar_ltrb, radius_px, inp.reach)
 }
 
 /// Full-screen windows hide the Dock islands immediately (0 ms), so the backdrop hides in lockstep instead of
@@ -818,9 +808,7 @@ pub(super) fn refresh(cx: &mut App) {
                 }
                 Style::Blur => {
                     let win_rect = inp.band;
-                    let start_raw = inp.middle_glass.unwrap_or(win_rect);
-                    let start_rect = inset_start_rect(start_raw, win_rect, inp.radius_px, inp.edge);
-                    let (bar_ltrb, radius_px) = morph_rect(start_rect, win_rect, inp.radius_px, 0.0, m.progress);
+                    let (bar_ltrb, radius_px, reach) = bar_on_the_way(&inp, m.progress);
                     let shape = to_local_shape(bar_ltrb, win_rect);
                     let alpha = smooth_alpha(m.progress, 0.28);
                     if inp.use_glass {
@@ -849,7 +837,7 @@ pub(super) fn refresh(cx: &mut App) {
                         turn: 0,
                         sweep: None,
                         rect: win_rect,
-                        reach: 0,
+                        reach,
                         edge: inp.edge,
                         style: m.style,
                         dark: inp.dark,
@@ -864,9 +852,7 @@ pub(super) fn refresh(cx: &mut App) {
                 }
                 Style::Solid => {
                     let win_rect = inp.band;
-                    let start_raw = inp.middle_glass.unwrap_or(win_rect);
-                    let start_rect = inset_start_rect(start_raw, win_rect, inp.radius_px, inp.edge);
-                    let (bar_ltrb, radius_px) = morph_rect(start_rect, win_rect, inp.radius_px, 0.0, m.progress);
+                    let (bar_ltrb, radius_px, reach) = bar_on_the_way(&inp, m.progress);
                     let shape = to_local_shape(bar_ltrb, win_rect);
                     let alpha = smooth_alpha(m.progress, 0.35);
                     specs.push(Spec {
@@ -874,7 +860,7 @@ pub(super) fn refresh(cx: &mut App) {
                         turn: 0,
                         sweep: None,
                         rect: win_rect,
-                        reach: 0,
+                        reach,
                         edge: inp.edge,
                         style: m.style,
                         dark: inp.dark,
@@ -1103,7 +1089,7 @@ mod tests {
     use rf_win::dock::layout::{DockEdge, Rect};
 
     use super::{
-        Change, DisarmState, DockBarChange, GlassEffects, LifecycleAction, MonAnim, MonInput, StopAction, Style, blur_island_tone_lock, change_the_look, hide_immediately, island_on_the_way,
+        band_backdrop, Change, DisarmState, DockBarChange, GlassEffects, LifecycleAction, MonAnim, MonInput, StopAction, Style, bar_on_the_way, blur_island_tone_lock, change_the_look, hide_immediately, island_on_the_way,
         lifecycle_action, reconcile_stop_state, resolve_style_change, should_hide_immediately, smooth_alpha,
         stand_whole_after_fullscreen,
     };
@@ -1137,6 +1123,36 @@ mod tests {
             middle_hwnd: 200,
             unified: false,
             pill: None,
+        }
+    }
+
+    /// The blurred and the solid bar are as tall as the island on them all the way, as the merged glass is, and end as the bar's strip.
+    #[test]
+    fn a_blurred_or_solid_bar_is_never_lower_than_the_island_on_it() {
+        // (the island is as tall as the bar leaves it room: 72 px on its own, 44 px on the whole bar)
+        let top_at = |t: f32| 1392 - (28.0 * band_backdrop::room_for_the_island(t)).round() as i32;
+        for style in [Style::Blur, Style::Solid] {
+            // how far the bar got since the height of the island was read: coming, standing, going
+            for late in [-0.2, 0.0, 0.2] {
+                let mut inp = MonInput { reach: 16, ..sample_input(style, true, false) };
+                let mut last = f32::MIN;
+                for i in 0..=100 {
+                    let t = i as f32 / 100.0;
+                    let top = top_at(t);
+                    inp.middle_glass = Some(Rect::new(900, top_at((t + late).clamp(0.0, 1.0)), 1660, 1436));
+                    let (bar, radius, reach) = bar_on_the_way(&inp, t);
+                    assert!(bar[1].round() <= top as f32 && bar[3] >= 1436.0, "{style:?} at {t}, {late} late: {bar:?} over {top}");
+                    assert!(bar[1] >= (inp.band.top - reach) as f32, "{style:?} at {t}: {bar:?} is cut by its window");
+                    assert!(bar[1] >= last && (i == 0 || bar[1] - last < 1.5), "{style:?} at {t}, {late} late: {last} then {}", bar[1]);
+                    last = bar[1];
+                    if i == 0 {
+                        assert_eq!((bar, radius), ([900.0, 1364.0, 1660.0, 1436.0], 14.0));
+                    }
+                    if i == 100 {
+                        assert_eq!((bar, radius), ([0.0, 1380.0, 2560.0, 1440.0], 0.0));
+                    }
+                }
+            }
         }
     }
 
