@@ -1067,6 +1067,8 @@ pub struct Workspace {
     glass_hwnd: isize,
     glass_dark: Option<bool>,
     glass_failed: bool,
+    /// [`crate::glass::times_chosen`] when this window last looked.
+    glass_chosen_seen: u32,
     /// The engine has drawn this window's glass and the window is see-through now. Until then it keeps its Mica: a transparent window
     /// with nothing behind it shows the desktop through the palette's translucent layers.
     glass_shown: bool,
@@ -3809,6 +3811,11 @@ impl Workspace {
                         this.rail_peek_closing = false;
                     }
                 }
+                if rail_stays_narrow(this.sidebar_rail, s.sidebar_rail_opens_on_hover) {
+                    this.rail_peek = [false; 2];
+                    this.rail_peek_open = false;
+                    this.rail_peek_closing = false;
+                }
                 this.sidebar_open = s.sidebar_open;
                 s.show_perf_info
             };
@@ -3944,6 +3951,7 @@ impl Workspace {
             glass_hwnd: 0,
             glass_dark: None,
             glass_failed: false,
+            glass_chosen_seen: crate::glass::times_chosen(),
             glass_shown: false,
             glass_cloaked: false,
             glass_capture: rf_win::glass::CaptureMode::Off,
@@ -8399,13 +8407,18 @@ impl Workspace {
                 .text_color(p.text_secondary)
                 .hover(|s| s.bg(p.hover))
                 .child(new_tab_icon)
+                // Keep TitleBar's WindowControlArea::Drag from making "+" HTCAPTION on Windows, which opens the system menu on right-click.
+                .occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, window, cx| this.open_new_tab(window, cx)))
                 // a right click lists every tab, to find one among many (discussion 1101): the tab search of Ctrl+Shift+A
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                 .on_mouse_up(
                     MouseButton::Right,
-                    cx.listener(|this, _, window, cx| this.toggle_palette(crate::command_palette::PaletteMode::Tabs, window, cx)),
+                    cx.listener(|this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.toggle_palette(crate::command_palette::PaletteMode::Tabs, window, cx);
+                    }),
                 )
         };
         // after the new tab has grown, the next "+" slides out from behind it
@@ -14416,7 +14429,7 @@ fn inactive_tab_paint(p: &Palette, style: InactiveTabStyle, black: bool, show_di
 impl Workspace {
     /// The rail stays a rail under the pointer (discussions 4126 and 5555): its icons then say their names themselves.
     fn rail_stays(&self, cx: &App) -> bool {
-        self.sidebar_rail && !cx.global::<crate::settings::Settings>().sidebar_rail_opens_on_hover
+        rail_stays_narrow(self.sidebar_rail, cx.global::<crate::settings::Settings>().sidebar_rail_opens_on_hover)
     }
 
     /// One look at the pointer on the rail (`pos`: window coordinates): the full sidebar opens once it has kept within
@@ -14450,6 +14463,14 @@ impl Workspace {
         self.rail_peek[0] = true;
         cx.notify();
     }
+}
+
+fn rail_stays_narrow(sidebar_rail: bool, opens_on_hover: bool) -> bool {
+    sidebar_rail && !opens_on_hover
+}
+
+fn rail_peek_wanted(show_sidebar: bool, sidebar_rail: bool, opens_on_hover: bool, rail_peek: [bool; 2]) -> bool {
+    show_sidebar && sidebar_rail && opens_on_hover && (rail_peek[0] || rail_peek[1])
 }
 
 /// The time of the floating sidebar's way out of the rail, or back in.
@@ -16093,6 +16114,10 @@ impl Render for Workspace {
             self.backdrop_pref_seen = Some(backdrop);
             self.glass_failed = false;
         }
+        // (HyperGlass chosen again while it was the choice: the setting is the same, the glass is tried once more)
+        if std::mem::replace(&mut self.glass_chosen_seen, crate::glass::times_chosen()) != crate::glass::times_chosen() {
+            self.glass_failed = false;
+        }
         let backdrop = if crate::glass::forced() { BackdropPref::Glass } else { backdrop };
         // (a window whose glass failed, or HyperGlass without the graphics card: Acrylic, the nearest material, see `rf_settings::glass_gpu`)
         let backdrop = if backdrop == BackdropPref::Glass && (self.glass_failed || !crate::settings::glass_gpu()) { BackdropPref::Acrylic } else { backdrop };
@@ -16312,7 +16337,12 @@ impl Render for Workspace {
         self.assign_settings_lens(plan.settings_owner, cx);
         // The full sidebar over the content, while the pointer is on the rail or on it. It comes out of the rail on a SPRING and goes
         // back in quickly: until then it was there, or not, from one frame to the next.
-        let peek_wanted = show_sidebar && self.sidebar_rail && (self.rail_peek[0] || self.rail_peek[1]);
+        let peek_wanted = rail_peek_wanted(
+            show_sidebar,
+            self.sidebar_rail,
+            cx.global::<crate::settings::Settings>().sidebar_rail_opens_on_hover,
+            self.rail_peek,
+        );
         if peek_wanted != self.rail_peek_open {
             self.rail_peek_open = peek_wanted;
             if peek_wanted {
@@ -18509,6 +18539,25 @@ mod sidebar_width_tests {
         // hidden, or a compact window, which has none
         assert!(!sidebar_rail_can_change(false, false, true, 1000., 0.));
         assert!(!sidebar_rail_can_change(true, true, true, 1000., 0.));
+    }
+
+    #[test]
+    fn narrow_sidebar_stays_collapsed_and_suppresses_peek_when_hover_is_disabled() {
+        use super::{rail_peek_wanted, rail_stays_narrow};
+        assert!(!rail_stays_narrow(false, true));
+        assert!(!rail_stays_narrow(false, false));
+        assert!(!rail_stays_narrow(true, true));
+        assert!(rail_stays_narrow(true, false));
+
+        // Turning hover expansion off must block peek even if a stale hover flag was left set.
+        assert!(!rail_peek_wanted(true, true, false, [true, false]));
+        assert!(!rail_peek_wanted(true, true, false, [false, true]));
+        // Hover expansion opens peek only while the sidebar is visible and collapsed to the rail.
+        assert!(rail_peek_wanted(true, true, true, [true, false]));
+        assert!(rail_peek_wanted(true, true, true, [false, true]));
+        assert!(!rail_peek_wanted(true, true, true, [false, false]));
+        assert!(!rail_peek_wanted(false, true, true, [true, false]));
+        assert!(!rail_peek_wanted(true, false, true, [true, false]));
     }
 
     #[test]

@@ -2073,6 +2073,13 @@ pub fn main() {
                 }
                 #[cfg(windows)]
                 rf_win::default_fm::heal_menu_entry(&me.display().to_string(), t!("rustyfiles'ta aç"), rf_win::default_fm::CLASSES);
+                #[cfg(windows)]
+                if !rf_win::package::is_packaged()
+                    && let Some(guard) = rf_win::shell_switch::guard_next_to(&me)
+                    && rf_win::shell_switch::heal(&guard)
+                {
+                    log::warn!("shell switch re-registered to {}", guard.display());
+                }
             }
         }
         // Open/Save dialogs: a registration of another build is pointed at this one's copy, one whose DLL is gone is removed
