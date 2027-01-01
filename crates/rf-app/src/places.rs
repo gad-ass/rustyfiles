@@ -1421,6 +1421,7 @@ impl Places {
             // (SHGetKnownFolderPath: a folder moved to another drive or into a sync folder is found where it is now)
             let user_folders: Vec<(KnownFolder, Pinned)> =
                 known.iter().map(|(k, path)| (*k, Pinned { title: k.title().to_string(), path: path.clone(), icon: known_icon(*k), shell_icon: None })).collect();
+            let home = KnownFolder::Profile.path();
             let pinned = match user_pins {
                 None => known
                     .into_iter()
@@ -1432,8 +1433,9 @@ impl Places {
                         Some((k, _)) => Pinned { title: k.title().to_string(), path, icon: known_icon(*k), shell_icon: None },
                         None => Pinned {
                             title: rf_core::history::pin_name(&path),
+                            // (the user's own folder, C:\Users\name: issue 8748)
+                            icon: if home.as_ref() == Some(&path) { L::User } else { L::Folder },
                             path,
-                            icon: L::Folder,
                             shell_icon: None,
                         },
                     })

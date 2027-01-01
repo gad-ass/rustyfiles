@@ -119,11 +119,20 @@ pub fn drag_out(owner: HWND, ui_thread: u32, items: &[PathBuf]) -> anyhow::Resul
 }
 
 /// [`drag_out`] with a picture of our own (straight BGRA) and the point of it the pointer holds. Without one, or when Windows does not
-/// take it, the drag has Windows' own picture (issue 6418).
-pub fn drag_out_with_picture(owner: HWND, ui_thread: u32, items: &[PathBuf], picture: Option<(crate::thumbs::Bgra, (i32, i32))>) -> anyhow::Result<DROPEFFECT> {
+/// take it, the drag has Windows' own picture (issue 6418). `copy_only`: the target may not move the files (see [`drag_out_copy_only`]).
+pub fn drag_out_with_picture(owner: HWND, ui_thread: u32, items: &[PathBuf], picture: Option<(crate::thumbs::Bgra, (i32, i32))>, copy_only: bool) -> anyhow::Result<DROPEFFECT> {
     let data = data_object(items)?;
     give_picture(&data, picture);
-    drag_data(owner, ui_thread, data, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK)
+    if !copy_only {
+        return drag_data(owner, ui_thread, data, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK);
+    }
+    // The allowed-effects mask binds the OLE targets of other programs, but our own windows take a drop as a plain list of paths and ask
+    // `default_transfer`, which moves on the same drive. So the paths are also remembered here, and `default_transfer` copies them.
+    mark_copy_only(items, DRAG_LIMIT);
+    let r = drag_data(owner, ui_thread, data, DROPEFFECT_COPY | DROPEFFECT_LINK);
+    // (the drop is handled a moment after the loop ends: the paths stay marked for that, then they are let go)
+    mark_copy_only(items, AFTER_DRAG);
+    r
 }
 
 /// Puts `picture` into the data of a drag that is about to begin. Not taken, the drag goes on with what Windows shows.
@@ -170,20 +179,7 @@ fn set_picture(data: &IDataObject, bgra: &crate::thumbs::Bgra, grab: (i32, i32))
 /// [`drag_out`] for files that must not be MOVED by the target: a copy or a link only (the Start panel's recommended files and the
 /// copies of its apps' shortcuts). The target still decides between the two by its own rules.
 pub fn drag_out_copy_only(owner: HWND, ui_thread: u32, items: &[PathBuf]) -> anyhow::Result<DROPEFFECT> {
-    drag_out_copy_only_with_picture(owner, ui_thread, items, None)
-}
-
-/// [`drag_out_copy_only`] with the picture [`drag_out_with_picture`] takes.
-pub fn drag_out_copy_only_with_picture(owner: HWND, ui_thread: u32, items: &[PathBuf], picture: Option<(crate::thumbs::Bgra, (i32, i32))>) -> anyhow::Result<DROPEFFECT> {
-    let data = data_object(items)?;
-    give_picture(&data, picture);
-    // The allowed-effects mask binds the OLE targets of other programs, but our own windows take a drop as a plain list of paths and ask
-    // `default_transfer`, which moves on the same drive. So the paths are also remembered here, and `default_transfer` copies them.
-    mark_copy_only(items, DRAG_LIMIT);
-    let r = drag_data(owner, ui_thread, data, DROPEFFECT_COPY | DROPEFFECT_LINK);
-    // (the drop is handled a moment after the loop ends: the paths stay marked for that, then they are let go)
-    mark_copy_only(items, AFTER_DRAG);
-    r
+    drag_out_with_picture(owner, ui_thread, items, None, true)
 }
 
 /// Capture the physical button so a later press on the other button cannot start a delayed drag.

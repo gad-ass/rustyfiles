@@ -175,8 +175,7 @@ impl ShelfView {
     }
 
     fn button(id: &'static str, label: &'static str, icon: L, p: &Palette, primary: bool) -> Stateful<Div> {
-        h_flex()
-            .id(id)
+        rf_ui::a11y::button(h_flex().id(id), label)
             .gap_1()
             .items_center()
             .px_2()
@@ -209,8 +208,7 @@ impl Render for ShelfView {
                     .when(!empty, |d| d.child(div().text_xs().text_color(p.text_tertiary).child(format!("{}", items.len())))),
             )
             .child(
-                div()
-                    .id("shelf-close")
+                rf_ui::a11y::button(div().id("shelf-close"), crate::t!("Kapat"))
                     .size(px(22.))
                     .flex()
                     .items_center()
@@ -262,8 +260,7 @@ impl Render for ShelfView {
                 let selected = self.shelf.is_selected(path);
                 let (left, right) = (path.clone(), path.clone());
                 list = list.child(
-                    h_flex()
-                        .id(("shelf-item", i))
+                    rf_ui::a11y::list_item(h_flex().id(("shelf-item", i)), name.clone(), selected)
                         .group("shelf-row")
                         .gap_2()
                         .items_center()
@@ -302,8 +299,7 @@ impl Render for ShelfView {
                                 ),
                         )
                         .child(
-                            div()
-                                .id(("shelf-rm", i))
+                            rf_ui::a11y::button(div().id(("shelf-rm", i)), crate::t!("Listeden kaldır"))
                                 .invisible()
                                 .group_hover("shelf-row", |s| s.visible())
                                 .size(px(20.))
