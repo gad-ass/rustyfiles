@@ -180,6 +180,7 @@ mod taskbar_preview;
 #[cfg(windows)]
 mod update_splash;
 mod shelf_view;
+mod start_crashes;
 mod status_center;
 mod stopped_drives;
 mod usb_hotkey;
@@ -344,6 +345,7 @@ pub(crate) fn install_panic_log() {
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         rf_win::handover::trace("panic (see crash.log)");
+        start_crashes::on_panic();
         if let Some(dir) = crate::settings::app_dir() {
             let _ = std::fs::create_dir_all(&dir);
             let bt = std::backtrace::Backtrace::force_capture();
@@ -906,6 +908,7 @@ fn open_main_window_handle(
     }
     #[cfg(target_os = "linux")]
     let again = ipc.is_none().then(|| (start.clone(), bounds));
+    let no_session = matches!(start, workspace::WindowStart::WithoutSession);
     // (the glass's graphics device is made while the window is: it is most of what a window with the glass waits for)
     if settings::glass_available() && cx.global::<settings::Settings>().backdrop_in_use() == settings::BackdropPref::Glass {
         rf_win::glass::warm();
@@ -948,7 +951,9 @@ fn open_main_window_handle(
     }) {
         Ok((handle, ws)) => {
             // (the first main window after an update opens the "What's new" tab; a window of a picker or a side process never comes here)
-            whats_new::offer(cx);
+            if !no_session {
+                whats_new::offer(cx);
+            }
             app_icon::on_window_opened(cx);
             Some((handle, ws))
         }
@@ -1136,12 +1141,19 @@ fn wait_for_the_old_one() {
     }
 }
 
+/// A path as an argument or a launch message carries it, without the spaces and quotes around it. Only plain spaces go: `str::trim`
+/// also takes the no-break space, and a folder named with nothing but that one (Alt+255, a folder "without a name" on the desktop)
+/// lost its whole name, so the folder above it opened. Windows allows no plain space at the end of a name.
+pub(crate) fn trim_arg(s: &str) -> &str {
+    s.trim_matches(|c: char| c.is_ascii_whitespace()).trim_matches('"')
+}
+
 /// What an argument list asks for when it is nothing but one folder written in full (`D:\Photos`, `\\nas\share`): the text a running
 /// instance is sent for it. Anything else (options, Explorer's `/select,`, shell names, several folders, a relative path) is
 /// `None`, and the whole start-up decides. Pure.
 fn plain_folder_launch(args: &[String]) -> Option<String> {
     let [arg] = args else { return None };
-    let path = arg.trim().trim_matches('"');
+    let path = trim_arg(arg);
     let b = path.as_bytes();
     let in_full = (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')) || path.starts_with(r"\\");
     // (`\\?\` and `\\.\` name devices and namespaces, not folders to open from here)
@@ -1266,6 +1278,8 @@ mod early_handover_tests {
         assert_eq!(plain_folder_launch(&one(r"D:\Photos")).as_deref(), Some(r"D:\Photos"));
         assert_eq!(plain_folder_launch(&one(r#""D:\My Photos\""#)).as_deref(), Some(r"D:\My Photos\"));
         assert_eq!(plain_folder_launch(&one("E:/")).as_deref(), Some("E:/"));
+        // (a name of one no-break space keeps it)
+        assert_eq!(plain_folder_launch(&one("\"D:\\Desktop\\\u{a0}\" ")).as_deref(), Some("D:\\Desktop\\\u{a0}"));
         assert_eq!(plain_folder_launch(&one(r"\\nas\share")).as_deref(), Some(r"\\nas\share"));
     }
 
@@ -1276,6 +1290,7 @@ mod early_handover_tests {
             "Photos",
             r"..\Photos",
             "--new-window",
+            "--no-session",
             "--background",
             "--pick",
             r"/select,D:\a.txt",
@@ -1387,7 +1402,7 @@ fn decode_file_uri_arg(s: &str) -> String {
 }
 
 fn select_arg(args: &[String]) -> Option<String> {
-    let clean = |s: &str| Some(decode_file_uri_arg(s.trim().trim_matches('"'))).filter(|s| !s.is_empty());
+    let clean = |s: &str| Some(decode_file_uri_arg(trim_arg(s))).filter(|s| !s.is_empty());
     let first = args.first()?;
     let lower = first.to_ascii_lowercase();
     if lower == "--select" {
@@ -1506,7 +1521,7 @@ pub(crate) fn is_dir_bounded(p: PathBuf, limit: std::time::Duration) -> Option<b
 
 /// A launcher can pass a file URI for every folder (issue 125). Decode the later ones just like the first, before checking the disk.
 fn folder_launch_arg(arg: &str) -> String {
-    full_launch_path(&decode_file_uri_arg(arg.trim().trim_matches('"')))
+    full_launch_path(&decode_file_uri_arg(trim_arg(arg)))
 }
 
 /// Paths checked for being folders side by side, against one deadline: shares that do not answer cost the limit once, not each.
@@ -1874,15 +1889,16 @@ pub fn main() {
     }
     let arg = std::env::args()
         .nth(1)
-        .map(|a| decode_file_uri_arg(a.trim().trim_matches('"')))
+        .map(|a| decode_file_uri_arg(trim_arg(&a)))
         .filter(|a| !a.is_empty());
     let arg = arg.filter(|_| !open_look_settings && pick.is_none() && !bar_preview && !quick_search && !dock && !no_window && !background_start && !snip_only);
     // jump list task "New window"
     let new_window = arg.as_deref() == Some(rf_win::jumplist::NEW_WINDOW_ARG);
+    let no_session = arg.as_deref() == Some(workspace::NO_SESSION_ARG);
     // `--downloads`: HyperDownload's window (a running rustyfiles opens it; a first start opens it beside its own window)
     let downloads_window = arg.as_deref() == Some(downloads_view::LAUNCH_ARG);
     // (`--hd-follow=` is not a folder either: it was handed to Explorer, which opened Documents, and the download was never shown)
-    let arg = arg.filter(|_| !new_window && !downloads_window && hd_follow.is_none());
+    let arg = arg.filter(|_| !new_window && !no_session && !downloads_window && hd_follow.is_none());
     let win_e = arg.as_deref() == Some(workspace::WIN_E_ARG);
     let explicit_this_pc = win_e || arg.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(workspace::WIN_E_PLACE));
     // Win+E starting a fresh process opens where File Explorer is set to open (This PC or Home).
@@ -2059,6 +2075,13 @@ pub fn main() {
                 }
                 #[cfg(windows)]
                 rf_win::default_fm::heal_menu_entry(&me.display().to_string(), t!("rustyfiles'ta aç"), rf_win::default_fm::CLASSES);
+                #[cfg(windows)]
+                if !rf_win::package::is_packaged()
+                    && let Some(guard) = rf_win::shell_switch::guard_next_to(&me)
+                    && rf_win::shell_switch::heal(&guard)
+                {
+                    log::warn!("shell switch re-registered to {}", guard.display());
+                }
             }
         }
         // Open/Save dialogs: a registration of another build is pointed at this one's copy, one whose DLL is gone is removed
@@ -2126,6 +2149,7 @@ pub fn main() {
         _ if open_look_settings => format!("{}{}", settings_view::OPEN_PAGE_PREFIX, settings_arg.as_deref().unwrap_or_default()),
         _ if pick.is_some() => format!("{}{}", picker::PICK_PREFIX, pick.as_deref().unwrap_or_default()),
         _ if new_window => rf_win::jumplist::NEW_WINDOW_ARG.to_string(),
+        _ if no_session => workspace::NO_SESSION_ARG.to_string(),
         _ if downloads_window => downloads_view::LAUNCH_ARG.to_string(),
         _ if quick_search => quick_search::LAUNCH_ARG.to_string(),
         _ if hd_follow.is_some() => format!("{}{}", hyperdownload::FOLLOW_PREFIX, hd_follow.as_deref().unwrap_or_default()),
@@ -2137,10 +2161,7 @@ pub fn main() {
         Some(Location::RecycleBin) => "shell:RecycleBinFolder".to_string(),
         Some(Location::Shell { parsing, .. }) => format!("{}{parsing}", workspace::SHELL_PREFIX),
         // a search link goes on to the running window as a search link
-        Some(Location::Search { root, query }) => {
-            let enc = |s: &str| s.replace('%', "%25").replace('&', "%26");
-            format!("search-ms:query={}&crumb=location:{}", enc(query), enc(&root.to_string_lossy()))
-        }
+        Some(Location::Search { root, query }) => Location::search_ms_link(root, query),
         _ => String::new(),
     };
     // RUSTYFILES_MULTI_INSTANCE=1 skips forwarding (automated tests run several copies).
@@ -2416,7 +2437,8 @@ pub fn main() {
                 fast_start::remember(cx);
             }
             None => {
-                installer::count_start(cx);
+                // counted once the window is open (below), not before it: the flag keeps its opening from counting it too
+                installer::start_will_be_counted();
                 donate::refresh();
                 start_mark("opening the window");
                 let start = if win_e {
@@ -2430,13 +2452,19 @@ pub fn main() {
                 // on the screen while the app went on, the sidebar and the list never drawn, until something else made the window paint)
                 let first = if open_look_settings { Some(Location::Settings) } else { start };
                 cx.spawn(async move |cx| {
+                    if first.is_none() && !no_session {
+                        workspace::know_startup_folder(cx).await;
+                    }
                     let _ = cx.update(|cx| {
-                        // after a restart rustyfiles made itself: the windows that were open (issue 5132), and the folder this start
-                        // was asked for, if any, in one more
-                        if restart_windows::reopen(cx) == 0 || first.is_some() {
+                        if no_session {
+                            // A window saved before an update can contain the same crashing tab (issue 8143).
+                            let _ = open_main_window_handle(workspace::WindowStart::WithoutSession, None, None, cx);
+                        } else if restart_windows::reopen(cx) == 0 || first.is_some() {
+                            // After a restart, open an explicitly requested folder alongside the restored windows (issue 5132).
                             open_main_window(first, None, None, cx);
                         }
                         start_mark("window opened");
+                        installer::count_start(cx);
                         // a new install: one question in this window, nothing taken over without it
                         installer::ask_first_start(cx);
                 fast_start::remember(cx);
