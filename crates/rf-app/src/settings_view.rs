@@ -667,7 +667,7 @@ fn no_results(p: &Palette, s: &Settings, all: &[Found], query: &str) -> Vec<AnyE
     }
     rows.push(link_row(p, "set-found-discord", L::Users, t!("Discord'da sorun"), None, |_, _| open_url(DISCORD_URL)));
     // (Windows' catalogue is read once in the background: until then there is nothing to show, and the next keystroke has it)
-    let windows: Vec<crate::quick_search::Item> = crate::settings_rows::find(&crate::quick_search::fold(query), &|_| 0).into_iter().take(3).collect();
+    let windows: Vec<crate::quick_search::Item> = crate::settings_rows::find(&crate::quick_search::ParsedQuery::new(crate::quick_search::fold(query)), &|_| 0).into_iter().take(3).collect();
     if windows.is_empty() {
         crate::settings_rows::warm();
     } else {
