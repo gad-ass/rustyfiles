@@ -930,7 +930,8 @@ fn update_existing(existing: Win, spec: Spec) {
                 || existing.spec.style != spec.style
                 || existing.spec.dark != spec.dark
                 || existing.spec.sweep != spec.sweep
-                || existing.spec.solid_theme != spec.solid_theme;
+                || existing.spec.solid_theme != spec.solid_theme
+                || (spec.solid_theme.is_some() && existing.spec.stands_out() != spec.stands_out());
             let alpha_changed = (existing.spec.alpha - spec.alpha).abs() > 0.002;
             let shape_changed = existing.spec.shape != spec.shape || (existing.spec.radius_px - spec.radius_px).abs() > 0.05;
             if content_changed {
@@ -1102,7 +1103,8 @@ fn update_layered_alpha(h: HWND, alpha: f32) {
     }
 }
 
-/// The plain bar's picture for its whole window: past the bar's own strip it goes on in the colour it has there, inside its line.
+/// The plain bar's picture for its whole window: past the bar's own strip it goes on in the colour it has there, inside its line. On its
+/// way the bar is taller than its strip, and a theme's line, which is the strip's edge, would run through the middle of it: it is left out.
 fn solid_pixels_with_reach(spec: Spec) -> Vec<u32> {
     let (bw, bh) = (spec.rect.width().max(1), spec.rect.height().max(1));
     let strip = render_solid_pixels_themed(bw as usize, bh as usize, spec.edge, spec.dark, spec.solid_theme);
@@ -1111,7 +1113,8 @@ fn solid_pixels_with_reach(spec: Spec) -> Vec<u32> {
     }
     let win = spec.window();
     let (ox, oy) = (spec.rect.left - win.left, spec.rect.top - win.top);
-    let inside = |v: i32, n: i32| if v < 0 { 1.min(n - 1) } else if v >= n { (n - 2).max(0) } else { v };
+    let line = (spec.solid_theme.is_some() && spec.stands_out()) as i32;
+    let inside = |v: i32, n: i32| if v < line { 1.min(n - 1) } else if v >= n - line { (n - 2).max(0) } else { v };
     (0..win.height())
         .flat_map(|y| (0..win.width()).map(move |x| (x, y)))
         .map(|(x, y)| strip[(inside(y - oy, bh) * bw + inside(x - ox, bw)) as usize])
@@ -1598,7 +1601,10 @@ mod tests {
         s.shape = [10.0, -6.0, 20.0, 42.0];
         assert!(s.stands_out());
         assert_eq!(s.shape_in_window()[1], 2.0);
+        // on its way the bar has no line in the middle of it
+        assert!(solid_pixels_with_reach(s).iter().all(|p| *p == render_solid_pixels_themed(50, 40, s.edge, s.dark, s.solid_theme)[50]));
         // the strip's own picture is the one it always had, and past it there is no second line
+        s.shape = [0.0, 0.0, 50.0, 40.0];
         let strip = render_solid_pixels_themed(50, 40, s.edge, s.dark, s.solid_theme);
         let all = solid_pixels_with_reach(s);
         assert_eq!(all[8 * 50..], strip[..]);

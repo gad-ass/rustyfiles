@@ -1944,6 +1944,7 @@ pub(super) fn backdrop_inputs(cx: &App) -> Option<Vec<super::band_backdrop::MonI
                 edge,
                 band,
                 reach,
+                low_island: super::thin::island_stays_low(cx),
                 left_glass,
                 middle_glass,
                 right_glass,
