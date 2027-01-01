@@ -1986,7 +1986,9 @@ impl Engine {
         }
         let want = self.wanted_monitors();
         let open: Vec<isize> = self.mons.keys().copied().collect();
-        let change = self.parked.update(&open, &want, Instant::now(), SESSION_GRACE);
+        // (not kept while a full-screen program is in front: see `cover::full_screen_in_front`)
+        let keep = if open.iter().any(|m| !want.contains(m)) && cover::full_screen_in_front() { Duration::ZERO } else { SESSION_GRACE };
+        let change = self.parked.update(&open, &want, Instant::now(), keep);
         for k in change.resumed {
             // back in use after a pause: it was not pumped meanwhile, so its mirror and the frames queued in it are old; a new picture
             // is asked for and nothing is drawn until it is in
@@ -3311,6 +3313,14 @@ mod tests {
 
     /// A monitor whose capture is parked is not drawn from until it is resumed: a window that came into view between two looks (it
     /// moved while it was covered) is active before `sync_monitors` has run for it.
+    #[test]
+    fn without_a_grace_time_an_unused_session_is_closed_at_once_and_a_used_one_stays() {
+        let mut p = Parking::default();
+        let c = p.update(&[1, 2], &BTreeSet::from([2]), Instant::now(), Duration::ZERO);
+        assert_eq!(c, ParkChange { resumed: vec![], expired: vec![1] });
+        assert!(!p.is_parked(1) && !p.is_parked(2));
+    }
+
     #[test]
     fn a_parked_capture_is_known_as_parked_until_it_is_wanted_again() {
         let t0 = Instant::now();

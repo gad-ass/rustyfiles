@@ -949,6 +949,23 @@ impl ImageCache {
         false
     }
 
+    /// Whether a local folder is drawn with the plain folder picture: no icon of its own, no theme or pack picture for folders. While
+    /// its `desktop.ini` is being read the answer is no, and the redraw after it asks again.
+    pub fn plain_folder(&mut self, path: &Path, modified_ms: i64, attrs: u32, cx: &mut Context<Self>) -> bool {
+        let pack = matches!(crate::settings::icon_theme(), crate::settings::IconThemePref::Freedesktop) && !crate::settings::icon_theme_pack().is_empty();
+        if pack || crate::themes::folder_icon_file(false).is_some() {
+            return false;
+        }
+        if !folder_has_own_icon(attrs) {
+            return true;
+        }
+        if self.folder_check_async(path.to_path_buf(), modified_ms, attrs, cx) {
+            return false;
+        }
+        let generation = FOLDER_ICON_GEN.load(std::sync::atomic::Ordering::Relaxed);
+        FOLDER_CHECK_DONE.get().is_some_and(|done| done.lock().unwrap().contains_key(&(path.to_path_buf(), modified_ms, attrs, generation)))
+    }
+
     /// Queue one pack lookup. Names and pack are moved to the worker; only a hashable key and an atomic
     /// appearance flag are built here.
     pub fn pack_picture_for_names(&mut self, pack: &str, names: &[&'static str], px: u32, cx: &mut Context<Self>) -> PackPicture {

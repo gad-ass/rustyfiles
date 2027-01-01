@@ -463,6 +463,12 @@ fn ready_to_play(path: &Path) -> Option<Ready> {
     Some(Ready { source: DecodedSource::Image, width, height, exif: Vec::new(), has_alpha, frame: Some(image), animation: Some(film), file_alpha: None, turned: 0 })
 }
 
+/// The sequence a file is a frame of. A file that moves by itself plays as the film it is, whatever number stands in its name.
+fn sequence_of(path: &Path) -> Option<Timeline> {
+    let moves = rf_win::look::decode::Animation::open(path).is_some_and(|a| a.expected() > 1);
+    if moves { None } else { reader::find(path) }
+}
+
 fn image_size(img: &RenderImage) -> (u32, u32) {
     let s = img.size(0);
     (s.width.0 as u32, s.height.0 as u32)
@@ -673,11 +679,7 @@ impl ImageView {
         }
         self.looks_for_sequence = true;
         let path = self.path.clone();
-        let look = cx.background_spawn(async move {
-            // (a file that moves by itself plays as the film it is, whatever number stands in its name)
-            let moves = rf_win::look::decode::Animation::open(&path).is_some_and(|a| a.expected() > 1);
-            if moves { None } else { reader::find(&path) }
-        });
+        let look = cx.background_spawn(async move { sequence_of(&path) });
         self._tasks.push(cx.spawn(async move |this, cx| {
             let line = look.await;
             let _ = this.update(cx, |v, cx| {
@@ -1504,6 +1506,32 @@ mod tests {
     #[test]
     fn two_turns_stand_the_picture_on_its_head() {
         assert_eq!(turned(2), (3, 2, vec![6, 5, 4, 3, 2, 1]));
+    }
+
+    #[test]
+    fn a_numbered_file_that_moves_by_itself_is_no_frame_of_a_sequence() {
+        let dir = std::env::temp_dir().join(format!("rf-look-moving-frames-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let save = |name: String, frames: u32| {
+            let mut png = png::Encoder::new(fs::File::create(dir.join(name)).unwrap(), 2, 2);
+            png.set_color(png::ColorType::Rgb);
+            if frames > 1 {
+                png.set_animated(frames, 0).unwrap();
+            }
+            let mut png = png.write_header().unwrap();
+            for n in 0..frames {
+                png.write_image_data(&[n as u8 * 200; 12]).unwrap();
+            }
+            png.finish().unwrap();
+        };
+        for n in 1..=3 {
+            save(format!("moving.{n:04}.png"), 2);
+            save(format!("still.{n:04}.png"), 1);
+        }
+        let (moving, still) = (dir.join("moving.0001.png"), dir.join("still.0001.png"));
+        let found = (super::reader::find(&moving).is_some(), super::sequence_of(&moving).is_some(), super::sequence_of(&still).is_some());
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(found, (true, false, true), "(by its name alone, by what is in it, one that does not move)");
     }
 
     #[test]
