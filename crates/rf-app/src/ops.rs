@@ -453,18 +453,6 @@ fn holder_rows(holders: &[rf_win::lockers::Locker]) -> Vec<(String, String)> {
         .collect()
 }
 
-/// "photos.tar.gz" → "photos" (pure string work; the unique folder is chosen at extract time).
-pub(crate) fn archive_stem(p: &std::path::Path) -> String {
-    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let lower = name.to_lowercase();
-    for suf in [".tar.gz", ".tar.zst", ".tar.xz", ".tar.bz2", ".tgz", ".tzst", ".txz", ".tbz2", ".tbz", ".zip", ".7z", ".rar", ".iso", ".tar", ".gz", ".xz", ".zst", ".bz2"] {
-        if lower.ends_with(suf) && name.len() > suf.len() && name.is_char_boundary(name.len() - suf.len()) {
-            return name[..name.len() - suf.len()].to_string();
-        }
-    }
-    name
-}
-
 /// What "Flatten folder" did, for undo / redo: every file's (old, new) path and the folders it
 /// removed.
 #[derive(Debug, Clone, Default)]
@@ -1285,6 +1273,7 @@ impl FolderView {
 
     /// Deletes the selection, asking first per Settings → "Confirm before deleting".
     pub fn delete_selected(&mut self, permanent: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.forget_slow_click();
         #[cfg(windows)]
         if self.location().cloud_address().is_some() {
             let Some(target) = self.cloud_target() else { return };
@@ -1663,6 +1652,14 @@ fn make_path(dir: &Path, name: &Path, folder: bool) -> (Option<PathBuf>, anyhow:
     (made, Ok(()))
 }
 
+/// `rename`, and once more when it found the item in use and `let_go` says the preview pane was showing it.
+fn again_without_preview(rename: impl Fn() -> anyhow::Result<bool>, let_go: impl FnOnce() -> bool) -> anyhow::Result<bool> {
+    match rename() {
+        Err(e) if e.is::<rf_win::fileops::InUse>() && let_go() => rename(),
+        r => r,
+    }
+}
+
 #[cfg(test)]
 mod make_path_tests {
     // (by name: `gpui::*` brings its own `test`)
@@ -1909,7 +1906,8 @@ impl FolderView {
         let mut quiet = true;
         if !new_name.is_empty() && new_name != old {
             if let Some(dir) = self.parent_of(ei).map(|d| d.to_path_buf()) {
-                let from = dir.join(&old);
+                // (`old` is another name than the listed one after a rename the listing has not taken yet)
+                let from = if old == *self.entry(ei).name { self.entry(ei).path_in(&dir) } else { dir.join(&old) };
                 let is_dir = self.entry(ei).is_dir();
                 let prev_renamed = self.renamed_overlay();
                 self.set_reselect_renamed(new_name.clone());
@@ -1951,7 +1949,15 @@ impl FolderView {
                         let (f3, n3) = (f2.clone(), n2.clone());
                         bg("rename", move || {
                             // (an FTP server's item: the server renames it, issue 223)
-                            let r = if ftp { rf_win::remote::rename(&f3.to_string_lossy(), &n3).map(|()| true).map_err(Into::into) } else { fileops::rename(&f3, &n3) };
+                            let r = if ftp {
+                                rf_win::remote::rename(&f3.to_string_lossy(), &n3).map(|()| true).map_err(Into::into)
+                            } else {
+                                // (the preview pane can be what holds it, as for a delete, issue 8239)
+                                again_without_preview(
+                                    || fileops::rename(&f3, &n3),
+                                    || rf_win::preview_host::release_paths(std::slice::from_ref(&f3), std::time::Duration::from_secs(2)),
+                                )
+                            };
                             let _ = tx.send(r);
                             Ok(true)
                         });
@@ -2015,15 +2021,16 @@ impl FolderView {
             None
         };
         let item = |id: u32, label: &str| ExtraItem { id, label: label.to_string(), enabled: true };
+        let keys = |label: &str, built_in: &str| crate::keymap_editor::native_label(label, built_in, cx);
         let shares = self.lists_shares();
         let extra: Vec<ExtraItem> = if background {
             vec![
                 // (Explorer's own Refresh row is its view's, not the folder's: the shell's menu for a folder's background comes
                 // without it, so with "Always the classic Windows menu" on there was no Refresh in any folder, issue 3696)
-                item(MENU_REFRESH, t!("Yenile\tCtrl+R")),
-                ExtraItem { enabled: !shares, ..item(MENU_NEW_FOLDER, t!("Yeni klasör\tCtrl+Shift+N")) },
+                item(MENU_REFRESH, &keys(t!("Yenile\tCtrl+R"), "Ctrl+R")),
+                ExtraItem { enabled: !shares, ..item(MENU_NEW_FOLDER, &keys(t!("Yeni klasör\tCtrl+Shift+N"), "Ctrl+Shift+N")) },
                 ExtraItem { enabled: !shares, ..item(MENU_NEW_TEXT, t!("Yeni metin belgesi")) },
-                ExtraItem { id: MENU_PASTE, label: t!("Yapıştır\tCtrl+V").into(), enabled: !shares && (cloud_clipboard() || crate::archive_view::can_paste()) },
+                ExtraItem { id: MENU_PASTE, label: keys(t!("Yapıştır\tCtrl+V"), "Ctrl+V"), enabled: !shares && (cloud_clipboard() || crate::archive_view::can_paste()) },
                 item(MENU_TERMINAL, crate::ctx_menu::terminal_labels().0),
                 item(MENU_TERMINAL_ADMIN, crate::ctx_menu::terminal_labels().1),
                 item(MENU_COPY_PATH, t!("Yolu kopyala")),
@@ -2040,19 +2047,19 @@ impl FolderView {
                 v.push(item(MENU_TERMINAL, crate::ctx_menu::terminal_labels().0));
                 v.push(item(MENU_TERMINAL_ADMIN, crate::ctx_menu::terminal_labels().1));
             }
-            v.push(item(MENU_COPY_PATH, t!("Yolu kopyala\tCtrl+Shift+C")));
+            v.push(item(MENU_COPY_PATH, &keys(t!("Yolu kopyala\tCtrl+Shift+C"), "Ctrl+Shift+C")));
             v.push(item(MENU_COPY_NAME, t!("Adı kopyala")));
             if !single_dir {
                 v.push(item(MENU_COPY_STEM, t!("Adı uzantısız kopyala")));
             }
             if !self.is_search() && crate::bulk_rename::can_bulk_rename(&items) {
-                v.push(item(MENU_BULK_RENAME, t!("Toplu yeniden adlandır…\tF2")));
+                v.push(item(MENU_BULK_RENAME, &keys(t!("Toplu yeniden adlandır…\tF2"), "F2")));
             }
             if !items.is_empty() && items.iter().all(|p| rf_archive::is_supported(p)) {
                 v.push(item(MENU_EXTRACT_HERE, t!("Buraya çıkar")));
                 v.push(item(MENU_EXTRACT_SMART, t!("Akıllı çıkar")));
                 if items.len() == 1 {
-                    v.push(item(MENU_EXTRACT_TO, &format!("{} {}{}", t!("Klasöre çıkar:"), archive_stem(&items[0]), std::path::MAIN_SEPARATOR)));
+                    v.push(item(MENU_EXTRACT_TO, &format!("{} {}{}", t!("Klasöre çıkar:"), rf_archive::own_dir_name(&items[0]), std::path::MAIN_SEPARATOR)));
                 } else {
                     v.push(item(MENU_EXTRACT_TO, t!("Her birini kendi klasörüne çıkar")));
                 }
@@ -2074,7 +2081,7 @@ impl FolderView {
             } else if cx.global::<crate::tags::Tags>().0.any_tagged(&items) {
                 v.push(item(MENU_CLEAR_TAGS, t!("Tüm etiketleri kaldır")));
             }
-            v.push(item(MENU_SHELF, t!("Rafa ekle\tCtrl+Shift+S")));
+            v.push(item(MENU_SHELF, &keys(t!("Rafa ekle\tCtrl+Shift+S"), "Ctrl+Shift+S")));
             // as in our own menu, where it is a submenu (issue 1074: "Send with Ferry" was missing with "Always the classic
             // Windows menu" on); here it opens a second menu with the devices, as "Tag…" does
             if crate::ferry::running(cx) && !items.iter().any(|p| crate::archive_view::split(p).is_some() && !p.exists()) {
@@ -2733,6 +2740,7 @@ impl FolderView {
                         failed = Some(format!("{e:#}"));
                         break;
                     }
+                    rf_win::openrules::note_opened(f);
                 }
                 let _ = tx.send(failed);
             });
@@ -2784,6 +2792,29 @@ pub(crate) fn delete_asks(tc_question: bool, device: bool, permanent: bool, pref
             DeletePref::PermanentOnly => permanent || bin_asks(),
             DeletePref::Never => false,
         }
+}
+
+#[cfg(test)]
+mod rename_preview_tests {
+    use super::again_without_preview;
+    use rf_win::fileops::InUse;
+
+    #[test]
+    fn a_rename_is_tried_again_only_when_the_preview_pane_was_holding_the_item() {
+        let tried = std::cell::Cell::new(0);
+        let held = |shown: bool| {
+            tried.set(0);
+            again_without_preview(
+                || {
+                    tried.set(tried.get() + 1);
+                    if tried.get() == 1 { Err(InUse.into()) } else { Ok(true) }
+                },
+                || shown,
+            )
+        };
+        assert!(held(true).is_ok() && tried.get() == 2);
+        assert!(held(false).is_err() && tried.get() == 1);
+    }
 }
 
 #[cfg(test)]
