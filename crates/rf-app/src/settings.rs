@@ -423,6 +423,15 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut Settings)) {
     cx.refresh_windows();
 }
 
+/// Bookkeeping only (`starts`, `first_start_ms`): what no window draws and no side effect reads. It goes into the global and to the
+/// file, and that is all: no copy of the old settings to compare with, no `apply_side_effects` over again, no window refreshed, and
+/// `changes` is not counted up, as with the suggestions' card. Through [`update`] counting a start before the first window cost two
+/// clones of all the settings, every side effect a second time and a refresh of no window yet.
+pub fn update_bookkeeping(cx: &mut App, f: impl FnOnce(&mut Settings)) {
+    cx.update_global::<Settings, _>(|s, _| f(s));
+    cx.global::<Settings>().clone().save_in_background(|_| {});
+}
+
 /// What a press on a switch does: turns the setting `set` writes the other way round. `on` is what the switch showed when it was
 /// drawn, and `drawn` the [`changes`] of that moment.
 pub(crate) fn flip(cx: &mut App, drawn: u64, on: bool, set: fn(&mut Settings, bool)) {

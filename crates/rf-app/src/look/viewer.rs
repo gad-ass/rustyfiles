@@ -48,16 +48,41 @@ impl Probe {
         Probe { path: path.to_path_buf(), ext, head, is_dir, exists: meta.is_some(), saved_picture }
     }
 
+    /// What the preview of `path` shows: the file itself, or for a shortcut to a document the document (issue 8864: a shortcut to a text
+    /// file had no preview).
+    pub fn shown(path: &Path) -> Probe {
+        if let Some(target) = shortcut_target(path) {
+            let probe = Probe::read(&target);
+            if probe.is_file() {
+                return probe;
+            }
+        }
+        Probe::read(path)
+    }
+
     /// Normal, var olan bir dosya (klasör ya da sanal öğe değil).
     pub fn is_file(&self) -> bool {
         self.exists && !self.is_dir
     }
 }
 
-/// Whether `path` is read off the UI thread, with "Opening…" in the window until then: a file in a slow place, or one that has to be
-/// looked into before its viewer is known (a damaged ZIP is searched to its beginning).
+/// The document a shortcut points at, as the shortcut says it: the target itself is not touched (it may be on a drive that sleeps).
+/// None for everything else, a shortcut to a program included, which shows itself.
+pub fn shortcut_target(path: &Path) -> Option<PathBuf> {
+    const PROGRAMS: [&str; 7] = ["exe", "com", "bat", "cmd", "msi", "ps1", "lnk"];
+    if Probe::ext_of(path) != "lnk" {
+        return None;
+    }
+    let target = rf_win::shortcut::resolve(path).ok()?.target;
+    let ext = Probe::ext_of(&target);
+    (!ext.is_empty() && !PROGRAMS.contains(&ext.as_str())).then_some(target)
+}
+
+/// Whether `path` is read off the UI thread, with "Opening…" in the window until then: it, or the document it is a shortcut to, is a
+/// file in a slow place, or one that has to be looked into before its viewer is known (a damaged ZIP is searched to its beginning).
 pub fn opens_in_background(path: &Path) -> bool {
-    rf_win::design::needs_a_look_inside(&Probe::ext_of(path)) || rf_win::drives::slow_to_read(path)
+    let takes_time = |p: &Path| rf_win::design::needs_a_look_inside(&Probe::ext_of(p)) || rf_win::drives::slow_to_read(p);
+    takes_time(path) || shortcut_target(path).is_some_and(|t| takes_time(&t))
 }
 
 /// Whether the first bytes look like text. With a UTF-16 BOM, two zero bytes count as a NUL
@@ -333,6 +358,14 @@ mod tests {
         assert_ne!(pick(&left_to_f3d(&with, true)).name(), "image", "F3D shows the model");
         assert!(!f3d_shows(&Default::default(), &with), "off by default");
         assert_eq!(pick(&make("without.3mf", "3D/Textures/wood.png")).name(), "hex");
+        // (a shortcut to it shows the same, and is looked into off the UI thread too)
+        #[cfg(windows)]
+        {
+            let link = dir.join("with.3mf link.lnk");
+            rf_win::shortcut::create(&link, &dir.join("with.3mf")).unwrap();
+            assert_eq!(pick(&Probe::shown(&link)).name(), "image");
+            assert!(opens_in_background(&link));
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -360,5 +393,30 @@ mod tests {
     #[test]
     fn folder_goes_to_info() {
         assert_eq!(pick(&Probe::read(&std::env::temp_dir())).name(), "info");
+    }
+
+    /// Issue 8864: the shortcut of a text file shows the text, the one of a program or of a folder shows itself.
+    #[cfg(windows)]
+    #[test]
+    fn a_shortcut_to_a_document_shows_the_document() {
+        let dir = std::env::temp_dir().join(format!("rf-look-lnk-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("folder")).unwrap();
+        for name in ["note.txt", "tool.exe", "gone.txt"] {
+            std::fs::write(dir.join(name), "hello").unwrap();
+        }
+        let link = |to: &str| {
+            let l = dir.join(format!("{to} link.lnk"));
+            rf_win::shortcut::create(&l, &dir.join(to)).unwrap();
+            l
+        };
+        let (note, tool, folder, gone) = (link("note.txt"), link("tool.exe"), link("folder"), link("gone.txt"));
+        std::fs::remove_file(dir.join("gone.txt")).unwrap();
+        let shown = Probe::shown(&note);
+        assert_eq!((shown.ext.as_str(), shown.head.as_slice()), ("txt", b"hello".as_slice()));
+        assert_eq!(pick(&shown).name(), pick(&Probe::read(&dir.join("note.txt"))).name());
+        for other in [&tool, &folder, &gone] {
+            assert_eq!(Probe::shown(other).path, *other);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

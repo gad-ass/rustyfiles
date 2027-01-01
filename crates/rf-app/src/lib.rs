@@ -180,6 +180,7 @@ mod taskbar_preview;
 #[cfg(windows)]
 mod update_splash;
 mod shelf_view;
+mod start_crashes;
 mod status_center;
 mod stopped_drives;
 mod usb_hotkey;
@@ -344,6 +345,7 @@ pub(crate) fn install_panic_log() {
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         rf_win::handover::trace("panic (see crash.log)");
+        start_crashes::on_panic();
         if let Some(dir) = crate::settings::app_dir() {
             let _ = std::fs::create_dir_all(&dir);
             let bt = std::backtrace::Backtrace::force_capture();
@@ -2073,6 +2075,13 @@ pub fn main() {
                 }
                 #[cfg(windows)]
                 rf_win::default_fm::heal_menu_entry(&me.display().to_string(), t!("rustyfiles'ta aç"), rf_win::default_fm::CLASSES);
+                #[cfg(windows)]
+                if !rf_win::package::is_packaged()
+                    && let Some(guard) = rf_win::shell_switch::guard_next_to(&me)
+                    && rf_win::shell_switch::heal(&guard)
+                {
+                    log::warn!("shell switch re-registered to {}", guard.display());
+                }
             }
         }
         // Open/Save dialogs: a registration of another build is pointed at this one's copy, one whose DLL is gone is removed
@@ -2428,7 +2437,8 @@ pub fn main() {
                 fast_start::remember(cx);
             }
             None => {
-                installer::count_start(cx);
+                // counted once the window is open (below), not before it: the flag keeps its opening from counting it too
+                installer::start_will_be_counted();
                 donate::refresh();
                 start_mark("opening the window");
                 let start = if win_e {
@@ -2442,6 +2452,9 @@ pub fn main() {
                 // on the screen while the app went on, the sidebar and the list never drawn, until something else made the window paint)
                 let first = if open_look_settings { Some(Location::Settings) } else { start };
                 cx.spawn(async move |cx| {
+                    if first.is_none() && !no_session {
+                        workspace::know_startup_folder(cx).await;
+                    }
                     let _ = cx.update(|cx| {
                         if no_session {
                             // A window saved before an update can contain the same crashing tab (issue 8143).
@@ -2451,6 +2464,7 @@ pub fn main() {
                             open_main_window(first, None, None, cx);
                         }
                         start_mark("window opened");
+                        installer::count_start(cx);
                         // a new install: one question in this window, nothing taken over without it
                         installer::ask_first_start(cx);
                 fast_start::remember(cx);
