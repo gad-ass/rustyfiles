@@ -66,7 +66,7 @@ and reserved device names (CON, NUL, COM1...) get a leading `_`.
    item `i` the receiver already holds from an earlier, broken transfer (0 for folders). A refusal is `accept: false` with a
    `reason`; the client then reports the transfer as failed.
 2. For each file item, the client opens a **unidirectional stream**: first a frame `{ "index": i, "offset": resume[i] }`, then the
-   file's bytes from `offset` to the end, then it finishes the stream. Several files go at once (the reference sends four).
+   file's bytes from `offset` to the offered `size` (what was added since the offer is not sent), then it finishes the stream. Several files go at once (the reference sends four).
 3. Client → server on the control stream: `Done` `{ "hashes": ["<blake3 hex of the whole file>", ...] }`, one per item, empty for
    folders.
 4. The receiver writes everything at a **staging** path: a top-level file as `<name>.ferrying`, everything inside a top-level

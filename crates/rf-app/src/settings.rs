@@ -342,6 +342,11 @@ fn icon_source_changed(old: &Settings, new: &Settings) -> bool {
     new.icon_theme != old.icon_theme || new.icon_theme_pack != old.icon_theme_pack || new.theme_folder != old.theme_folder
 }
 
+/// Whether the custom shortcut table changed, so active GPUI key bindings must be rebuilt.
+pub(crate) fn keybindings_changed(old: &Settings, new: &Settings) -> bool {
+    old.keybindings != new.keybindings
+}
+
 /// Cached value of `Settings::catch_explorer_windows` so Dock click actions can check it without reading settings on the worker thread.
 pub(crate) static CATCH_EXPLORER_WINDOWS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -388,6 +393,10 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut Settings)) {
         crate::hyperdrive::apply(s.hyperdrive_enabled, cx);
     }
     s.apply_side_effects();
+    // Rebuild active shortcuts whenever a reset, import or other settings update changes `[keybindings]`.
+    if keybindings_changed(&old, &s) && crate::actions::is_bound(cx) {
+        crate::actions::rebind(cx);
+    }
     // GPUI's own animations (the message windows) ask GPUI, not `animations()`, and it was told only when a tab was opened: until then
     // a change of Settings > Animations did nothing to them.
     if s.animations != old.animations {
@@ -421,6 +430,15 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut Settings)) {
     // (the material, HyperGlass' values and the language are in the add-ons' look too)
     crate::addon_look::refresh(cx);
     cx.refresh_windows();
+}
+
+/// Bookkeeping only (`starts`, `first_start_ms`): what no window draws and no side effect reads. It goes into the global and to the
+/// file, and that is all: no copy of the old settings to compare with, no `apply_side_effects` over again, no window refreshed, and
+/// `changes` is not counted up, as with the suggestions' card. Through [`update`] counting a start before the first window cost two
+/// clones of all the settings, every side effect a second time and a refresh of no window yet.
+pub fn update_bookkeeping(cx: &mut App, f: impl FnOnce(&mut Settings)) {
+    cx.update_global::<Settings, _>(|s, _| f(s));
+    cx.global::<Settings>().clone().save_in_background(|_| {});
 }
 
 /// What a press on a switch does: turns the setting `set` writes the other way round. `on` is what the switch showed when it was
@@ -2150,6 +2168,29 @@ mod hidden_recent_tests {
         assert!(bad != good, "the test file really has a theme line to spoil");
         let slow = Settings::parse_lenient(&bad).unwrap();
         assert!(slow.show_hidden && slow.dismissed_update.as_deref() == Some("9.9.9"));
+    }
+
+    #[test]
+    fn keybindings_changed_detects_resets_imports_and_ignores_other_settings() {
+        use super::{Settings, keybindings_changed};
+        let mut custom = Settings::default();
+        custom.keybindings.record("f8", "ToggleDualPane");
+
+        let mut page_reset = custom.clone();
+        crate::settings_reset::reset_fields(&mut page_reset, crate::settings_nav::Sub::Shortcuts);
+        assert!(keybindings_changed(&custom, &page_reset), "resetting the Shortcuts page clears custom bindings");
+
+        let mut all_reset = custom.clone();
+        crate::settings_reset::reset_all_fields(&mut all_reset);
+        assert!(keybindings_changed(&custom, &all_reset), "resetting all settings clears custom bindings");
+
+        let mut imported = Settings::default();
+        imported.keybindings.record("f9", "ToggleDualPane");
+        assert!(keybindings_changed(&custom, &imported), "importing different shortcuts replaces bindings");
+
+        let mut unrelated = custom.clone();
+        unrelated.show_hidden = !unrelated.show_hidden;
+        assert!(!keybindings_changed(&custom, &unrelated), "unrelated setting changes keep bindings as they are");
     }
 
     #[test]

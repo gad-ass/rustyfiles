@@ -848,6 +848,9 @@ fn run_job_inner(j: &Job, run: &Run) -> windows::core::Result<()> {
     match j.op {
         Op::Rename => {
             let r = move_into_place(&j.src, &j.dst, j.replace);
+            if r.is_ok() && j.src.parent() != j.dst.parent() {
+                encrypt_moved(&j.dst);
+            }
             run.add(j.size, Some(&j.src));
             r
         }
@@ -864,6 +867,46 @@ fn run_job_inner(j: &Job, run: &Run) -> windows::core::Result<()> {
         }
         Op::Copy => copy_or_resume(j, &j.dst, run),
     }
+}
+
+/// Does an item moved on one drive have to be encrypted now? `dir`, `item`: the attributes of the folder it is in now and its own.
+fn wants_encryption(dir: u32, item: u32) -> bool {
+    use crate::fileinfo::ENCRYPTED;
+    // (Windows refuses to encrypt system files, and a link is not the file it leads to)
+    dir != u32::MAX && item != u32::MAX && dir & ENCRYPTED != 0 && item & (ENCRYPTED | 0x4 | FILE_ATTRIBUTE_REPARSE_POINT.0) == 0
+}
+
+/// A file moved into an encrypted folder is encrypted, as File Explorer does it (issue 8796): a move on one drive only renames, and
+/// NTFS encrypts nothing but files made in the folder. A moved folder is encrypted with what is in it. The policy "Do not
+/// automatically encrypt files moved to encrypted folders" counts here too. One that can't be encrypted stays as it is, moved.
+fn encrypt_moved(dst: &Path) {
+    let attrs = |p: &Path| unsafe { GetFileAttributesW(PCWSTR(long_path(p).as_ptr())) };
+    let Some(dir) = dst.parent() else { return };
+    let dir = attrs(dir);
+    // (nearly every move ends here)
+    if !wants_encryption(dir, 0) || no_encrypt_on_move() {
+        return;
+    }
+    let mut left = vec![dst.to_path_buf()];
+    while let Some(p) = left.pop() {
+        let a = attrs(&p);
+        if !wants_encryption(dir, a) {
+            continue;
+        }
+        if let Err(e) = crate::fileinfo::set_encrypted(&p, true) {
+            // (no name in the log: people post it)
+            log::warn!("a moved item could not be encrypted: {e}");
+        }
+        if a & 0x10 != 0 {
+            left.extend(std::fs::read_dir(exact(&p)).into_iter().flatten().flatten().map(|e| p.join(e.file_name())));
+        }
+    }
+}
+
+fn no_encrypt_on_move() -> bool {
+    use rf_core::desktop::registry::{Hive, RegRead as _};
+    let reg = crate::desktop::registry::SystemRegistry;
+    [Hive::CurrentUser, Hive::LocalMachine].into_iter().any(|h| reg.dword(h, r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer", "NoEncryptOnMove") == Some(1))
 }
 
 /// A folder whose destination `mkdir` failed, handed to the shell in its existing parent.
@@ -2299,6 +2342,17 @@ mod leftover_tests {
 mod tests {
 
     /// Issue 938: Windows uses the faster plain copy when either end is on SMB.
+    #[test]
+    fn only_what_moves_into_an_encrypted_folder_is_encrypted() {
+        use super::wants_encryption;
+        let (folder, encrypted) = (0x10, 0x10 | crate::fileinfo::ENCRYPTED);
+        assert!(wants_encryption(encrypted, 0x20) && wants_encryption(encrypted, folder));
+        assert!(!wants_encryption(folder, 0x20), "an ordinary folder");
+        assert!(!wants_encryption(encrypted, encrypted), "it is already");
+        assert!(!wants_encryption(encrypted, 0x4) && !wants_encryption(encrypted, 0x400), "a system file, a link");
+        assert!(!wants_encryption(u32::MAX, 0x20) && !wants_encryption(encrypted, u32::MAX), "not there");
+    }
+
     #[test]
     fn only_big_journaled_copies_between_local_paths_are_restartable() {
         use std::path::Path;

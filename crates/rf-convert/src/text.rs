@@ -514,6 +514,22 @@ pub(crate) fn tag_end(s: &str) -> Option<usize> {
     s.find('>')
 }
 
+/// The number of items of the list whose content `html` begins with, those of the lists inside it left out.
+fn count_items(html: &str) -> u32 {
+    let (mut depth, mut items) = (0, 0);
+    for tag in html.split('<').skip(1) {
+        let name = tag.split(|c: char| !c.is_ascii_alphanumeric() && c != '/').next().unwrap_or("").to_ascii_lowercase();
+        match name.as_str() {
+            "ul" | "ol" => depth += 1,
+            "/ul" | "/ol" if depth == 0 => break,
+            "/ul" | "/ol" => depth -= 1,
+            "li" if depth == 0 => items += 1,
+            _ => {}
+        }
+    }
+    items
+}
+
 /// The elements that have a place in a page's `<head>`.
 pub(crate) const HEAD: &[&str] = &["title", "meta", "link", "base", "style", "script", "noscript", "noframes", "template"];
 
@@ -532,10 +548,13 @@ fn html_to_plain(html: &str) -> String {
     // where the table cell the reader is in began
     let mut cell: Option<usize> = None;
     let mut skip: Option<String> = None;
-    // the lists the reader is in, a numbered one with its next number, and where the last item's mark ended
-    let mut lists: Vec<Option<u32>> = Vec::new();
+    // the lists the reader is in, a numbered one with its next number and whether it counts down, and where the last item's mark ended
+    let mut lists: Vec<Option<(u32, bool)>> = Vec::new();
     let mut mark_end = 0usize;
     let mut level = None;
+    // where the open reading above a word (`<rt>`) began, and whether the page brings its brackets itself, in `<rp>`
+    let mut reading: Option<usize> = None;
+    let mut own_brackets = false;
     // (`depth` is the number of lists around the text: a line it begins stands under the words of its item, not under the dash)
     let push_text = |out: &mut String, text: &str, pre: bool, depth: usize| {
         let text = decode_entities(text);
@@ -620,6 +639,22 @@ fn html_to_plain(html: &str) -> String {
             push_text(&mut out, if closing { "\u{201d}" } else { "\u{201c}" }, pre > 0, lists.len());
             continue;
         }
+        // (the reading above a Japanese or Chinese word stands in brackets after it: issue #8634)
+        if matches!(name.as_str(), "ruby" | "rt" | "rp") {
+            // (its end tag may be left out: whatever comes next in the word ends it)
+            if let Some((start, words)) = reading.take().and_then(|start| Some((start, crate::doc_read::reading(out.get(start..)?)))) {
+                out.truncate(start);
+                out.push_str(&words);
+            }
+            if closing {
+                continue;
+            }
+            if name == "rt" && !own_brackets {
+                reading = Some(out.len());
+            }
+            own_brackets = name == "rp" || (name == "rt" && own_brackets);
+            continue;
+        }
         // (a picture is its description, as in the text of a Markdown file)
         if name == "img" {
             if let Some((_, alt)) = crate::doc_read::parse_attrs(&tag[name.len()..]).into_iter().find(|(key, _)| key == "alt") {
@@ -628,24 +663,36 @@ fn html_to_plain(html: &str) -> String {
             }
             continue;
         }
+        // (the to-do list of a page, written as in the text of a Markdown file; what follows a box still stands beside the dash)
+        if name == "input" {
+            if let Some(mark) = crate::doc_read::tick_box(&crate::doc_read::parse_attrs(&tag[name.len()..])) {
+                let at_start = mark_end > 0 && out.len() == mark_end;
+                push_text(&mut out, mark, pre > 0, lists.len());
+                if at_start {
+                    mark_end = out.len();
+                }
+            }
+            continue;
+        }
         level_tag(&name, closing, &mut out, &mut level);
         if name == "pre" {
             pre = if closing { pre.saturating_sub(1) } else { pre + 1 };
         }
         if name == "td" || name == "th" {
-            if !closing {
-                cell = Some(out.len());
-                continue;
-            }
+            // (a page may leave "</td>" out: the next cell ends the one before it, issue #8640)
+            let ended = cell.take();
             // (a cell of one paragraph is a cell of its row, as one of bare words; one of more lines keeps them)
-            if let Some(words) = cell.take().and_then(|start| out.get(start..)) {
-                let line = words.trim_end_matches('\n');
+            if let Some(words) = ended.and_then(|start| out.get(start..)) {
+                let line = if closing { words.trim_end_matches('\n') } else { words.trim_end() };
                 if !line.contains('\n') {
                     out.truncate(out.len() - (words.len() - line.len()));
                 }
             }
-            if !out.ends_with("\n\n") {
+            if (closing || ended.is_some()) && !out.ends_with("\n\n") {
                 out.push('\t');
+            }
+            if !closing {
+                cell = Some(out.len());
             }
             continue;
         }
@@ -661,9 +708,12 @@ fn html_to_plain(html: &str) -> String {
             // (a list inside an item is indented, as in the text of a Markdown file)
             out.push_str(&"  ".repeat(lists.len().saturating_sub(1).min(MAX_INDENT)));
             match lists.last_mut() {
-                Some(Some(n)) => {
+                Some(Some((n, back))) => {
+                    // (an item can have a number of its own: issue #8665)
+                    let own = crate::doc_read::parse_attrs(&tag[name.len()..]).into_iter().find(|(key, _)| key == "value");
+                    *n = own.and_then(|(_, v)| v.trim().parse().ok()).unwrap_or(*n);
                     out.push_str(&format!("{n}. "));
-                    *n = n.saturating_add(1);
+                    *n = if *back { n.saturating_sub(1) } else { n.saturating_add(1) };
                 }
                 _ => out.push_str("- "),
             }
@@ -676,7 +726,10 @@ fn html_to_plain(html: &str) -> String {
             } else {
                 let start = tag.split_once("start").and_then(|(_, v)| v.trim_start().strip_prefix('=')).map(|v| v.trim_start().trim_start_matches(['"', '\'']));
                 let start = start.and_then(|v| v.split(|c: char| !c.is_ascii_digit()).next()).and_then(|v| v.parse().ok());
-                lists.push((name == "ol").then_some(start.unwrap_or(1)));
+                let back = name == "ol" && crate::doc_read::parse_attrs(&tag[name.len()..]).iter().any(|(key, _)| key == "reversed");
+                // (lists inside lists are counted once a level: only so deep)
+                let first = if back && start.is_none() && lists.len() < MAX_INDENT { count_items(rest) } else { 1 };
+                lists.push((name == "ol").then_some((start.unwrap_or(first), back)));
             }
         }
         // (a list item's first paragraph stands beside its dash, not under it)
@@ -870,6 +923,14 @@ mod tests {
     }
 
     #[test]
+    fn the_reading_above_a_word_of_a_page_is_in_brackets_in_text() {
+        for ruby in ["漢字<rt>かんじ</rt>", "漢字<rt> かんじ", "漢字<rp>(</rp><rt>かんじ</rt><rp>)</rp>", "漢字<rp>(<rt>かんじ<rp>)"] {
+            assert_eq!(html_to_plain(&format!("<p>これは<ruby>{ruby}</ruby>です。</p>")), "これは漢字(かんじ)です。\n");
+        }
+        assert_eq!(html_to_plain("<ruby>東<rt>とう</rt>京<rt>きょう</rt></ruby>の<ruby>人<rt></rt></ruby>"), "東(とう)京(きょう)の人\n");
+    }
+
+    #[test]
     fn a_short_quote_has_its_marks_in_text() {
         assert_eq!(html_to_plain("<p>He said <q>come <b>in</b></q>.</p>"), "He said \u{201c}come in\u{201d}.\n");
     }
@@ -899,6 +960,15 @@ mod tests {
     }
 
     #[test]
+    fn a_pages_to_do_list_keeps_its_ticks_in_text() {
+        let md = "- [ ] milk\n- [x] bread\n  - [x] white\n";
+        let page = convert_text(md, TextFormat::Md, TextFormat::Html, "list").unwrap();
+        assert_eq!(html_to_plain(&page), md);
+        let boxes = "<ul><li><input type='checkbox' checked><p>One</p><li><p><input type=checkbox>two</p></ul><input type=text value=x>";
+        assert_eq!(html_to_plain(boxes), "- [x] One\n\n- [ ] two\n");
+    }
+
+    #[test]
     fn a_numbered_list_of_a_page_has_its_numbers_in_text() {
         assert_eq!(html_to_plain("<ol><li>a</li><li><p>b</p></li></ol>"), "1. a\n2. b\n");
         assert_eq!(html_to_plain("<ol class=x start=\"4\"><li>a<ul><li>dot</ul><li>b</ol><ul><li>c</ul>"), "4. a\n  - dot\n5. b\n\n- c\n");
@@ -918,6 +988,14 @@ mod tests {
         assert_eq!(html_to_plain("<ol><li>run<pre>if x:\n    <b>y</b>\nz</pre></li></ol>"), "1. run\n  if x:\n      y\n  z\n");
         assert_eq!(html_to_plain("<ul><li>a<ul><li>b</li></ul></li><li>c</li></ul>"), "- a\n  - b\n- c\n");
         assert_eq!(html_to_plain("<ul>\n <li>a</li>\n <li>b <i>c</i> d</li>\n</ul>\n<p>e</p>"), "- a\n- b c d\n\ne\n");
+    }
+
+    #[test]
+    fn a_page_that_numbers_its_list_items_itself_keeps_the_numbers_in_text() {
+        assert_eq!(html_to_plain("<ol><li>a<li value=\"5\">b<li>c</ol>"), "1. a\n5. b\n6. c\n");
+        assert_eq!(html_to_plain("<OL Reversed>\n<li>a<ol><li>x<li>y</ol><li>b</OL><ol><li>c</ol>"), "2. a\n  1. x\n  2. y\n1. b\n\n1. c\n");
+        assert_eq!(html_to_plain("<ol reversed start=10><li>a<li>b<li value=3>c<li>d</ol>"), "10. a\n9. b\n3. c\n2. d\n");
+        assert_eq!(html_to_plain("<ul reversed><li value=4>a</ul><ol><li value=x>b</ol>"), "- a\n\n1. b\n");
     }
 
     #[test]
@@ -1055,6 +1133,14 @@ mod tests {
         assert_eq!(html_to_plain("<p>I <3 it, 1<2</p>end"), "I <3 it, 1<2\n\nend\n");
         assert_eq!(html_to_plain("<a title=\"a > b\" href = 'x>y'>link</a>"), "link\n");
         assert_eq!(html_to_plain("<a href=it's>link</a>, <b title=\"open>bold</b>"), "link, bold\n");
+    }
+
+    #[test]
+    fn a_table_without_the_ends_of_its_cells_keeps_them_apart() {
+        let table = "<table>\n<tr><th>Name\n<th>Price\n<tr><td>Tea\n<td><p>3.50\n<td>\n<td>x\n</table>";
+        assert_eq!(html_to_plain(table), "Name\tPrice\nTea\t3.50\t\tx\n");
+        let closed = "<table><tr><th>Name</th><th>Price</th></tr><tr><td>Tea</td><td><p>3.50</p></td><td></td><td>x</td></tr></table>";
+        assert_eq!(html_to_plain(closed), html_to_plain(table));
     }
 
     #[test]

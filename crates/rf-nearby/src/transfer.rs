@@ -154,10 +154,10 @@ async fn send_inner(inner: &Arc<Inner>, tid: u64, addrs: &[SocketAddr], peer_id:
     for (index, (item, source)) in items.iter().zip(&sources).enumerate() {
         let Some(source) = source.clone() else { continue };
         let offset = answer.resume.get(index).copied().unwrap_or(0).min(item.size);
-        let (conn, sem, done) = (conn.clone(), sem.clone(), done.clone());
+        let (conn, sem, done, size) = (conn.clone(), sem.clone(), done.clone(), item.size);
         tasks.push(tokio::spawn(async move {
             let _permit = sem.acquire_owned().await?;
-            send_file(&conn, index as u32, &source, offset, &done).await
+            send_file(&conn, index as u32, &source, offset, size, &done).await
         }));
     }
     let mut hashes = vec![String::new(); items.len()];
@@ -185,7 +185,8 @@ async fn send_inner(inner: &Arc<Inner>, tid: u64, addrs: &[SocketAddr], peer_id:
 /// Sends one file from `offset` on a stream of its own; returns its BLAKE3 (of the whole file).
 /// Sends one file from `offset` on a stream of its own; returns its BLAKE3 (of the whole file). The file is read and hashed on a thread
 /// of its own in big blocks, a few ahead of the network: reading it through the runtime a megabyte at a time cost a fifth of the speed.
-async fn send_file(conn: &quinn::Connection, index: u32, path: &Path, offset: u64, done: &AtomicU64) -> anyhow::Result<String> {
+/// Only the first `size` bytes are sent, what the offer said: a log that grew since then ended the whole transfer.
+async fn send_file(conn: &quinn::Connection, index: u32, path: &Path, offset: u64, size: u64, done: &AtomicU64) -> anyhow::Result<String> {
     let mut stream = conn.open_uni().await?;
     proto::write_frame(&mut stream, &FileHeader { index, offset }).await?;
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
@@ -206,6 +207,7 @@ async fn send_file(conn: &quinn::Connection, index: u32, path: &Path, offset: u6
                 hasher.update(&buf[..n]);
             }
         }
+        let mut file = file.take(size - offset);
         loop {
             let mut buf = vec![0u8; BLOCK];
             let n = read_full(&mut file, &mut buf)?;
@@ -231,8 +233,7 @@ async fn send_file(conn: &quinn::Connection, index: u32, path: &Path, offset: u6
 }
 
 /// Reads until `buf` is full or the file ends.
-fn read_full(file: &mut std::fs::File, buf: &mut [u8]) -> std::io::Result<usize> {
-    use std::io::Read as _;
+fn read_full(file: &mut impl std::io::Read, buf: &mut [u8]) -> std::io::Result<usize> {
     let mut n = 0;
     while n < buf.len() {
         match file.read(&mut buf[n..])? {
