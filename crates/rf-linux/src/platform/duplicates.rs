@@ -149,13 +149,30 @@ pub fn size_groups(tree: &DiskTree, under: u32, min: u64, cancel: &AtomicBool) -
         .collect()
 }
 
-/// Items grouped by size, sizes that only one item has dropped.
+/// Items grouped by size, sizes that only one item has dropped. Sorted by size first, with the order the items came in
+/// breaking ties, so a group keeps that order: most sizes are one file's alone, and a map would make a `Vec` for every one
+/// of them only to drop it.
 fn group_sizes<T>(items: impl Iterator<Item = (T, u64)>) -> Vec<Vec<(T, u64)>> {
-    let mut by: HashMap<u64, Vec<(T, u64)>> = HashMap::new();
-    for (t, s) in items {
-        by.entry(s).or_default().push((t, s));
+    let mut items: Vec<(usize, T, u64)> = items.enumerate().map(|(i, (t, s))| (i, t, s)).collect();
+    items.sort_unstable_by(|a, b| a.2.cmp(&b.2).then(a.0.cmp(&b.0)));
+    let mut out = Vec::new();
+    let mut cur: Vec<(T, u64)> = Vec::new();
+    let mut cur_size: Option<u64> = None;
+    for (_, t, s) in items {
+        if cur_size != Some(s) {
+            if cur.len() > 1 {
+                out.push(std::mem::take(&mut cur));
+            } else {
+                cur.clear();
+            }
+            cur_size = Some(s);
+        }
+        cur.push((t, s));
     }
-    by.into_values().filter(|g| g.len() > 1).collect()
+    if cur.len() > 1 {
+        out.push(cur);
+    }
+    out
 }
 
 /// `group` split by `key`; keys that only one item has are dropped. The items keep their order within a key.
@@ -185,13 +202,29 @@ struct Read1 {
     head: [u8; 32],
 }
 
-/// Hard links of one file made one entry: the first name met stays, the others become its `links`.
+/// Hard links of one file made one entry: the first name met stays, the others become its `links`. A big group (many files
+/// with the same size and start) looks each id up in a map instead of scanning the entries so far for every file, which is
+/// quadratic in the group; the first name met and the order of the links are the same either way.
 fn merge_links(group: Vec<Read1>) -> Vec<(Read1, Vec<PathBuf>)> {
-    let mut out: Vec<(Read1, Vec<PathBuf>)> = Vec::new();
+    if group.len() <= 32 {
+        let mut out: Vec<(Read1, Vec<PathBuf>)> = Vec::new();
+        for r in group {
+            match out.iter_mut().find(|(o, _)| o.id == r.id) {
+                Some((_, links)) => links.push(r.path),
+                None => out.push((r, Vec::new())),
+            }
+        }
+        return out;
+    }
+    let mut at: HashMap<_, usize> = HashMap::with_capacity(group.len());
+    let mut out: Vec<(Read1, Vec<PathBuf>)> = Vec::with_capacity(group.len());
     for r in group {
-        match out.iter_mut().find(|(o, _)| o.id == r.id) {
-            Some((_, links)) => links.push(r.path),
-            None => out.push((r, Vec::new())),
+        match at.get(&r.id) {
+            Some(&i) => out[i].1.push(r.path),
+            None => {
+                at.insert(r.id, out.len());
+                out.push((r, Vec::new()));
+            }
         }
     }
     out
