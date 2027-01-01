@@ -1,6 +1,7 @@
 //! A folder of the sidebar, or of its folder tree, is renamed in its own row: the name becomes a box, as F2 makes it in the file list
-//! (`ops::begin_rename`). Enter, Tab and a press elsewhere take the name, Escape leaves it. The rail has no names, so there the
-//! question is still a dialog (`Workspace::rename_place`).
+//! (`ops::begin_rename`). Enter, Tab and a press elsewhere take the name, Escape leaves it. The rail has no names, and a
+//! folder on a server is not renamed by a press elsewhere (`asks_in_dialog`), so there the question is still a dialog
+//! (`Workspace::rename_place`).
 //!
 //! This is a child module of `workspace` (see the `#[path]` line there), as `sidebar_tree.rs` is, so the window file stays small.
 
@@ -175,11 +176,22 @@ pub(super) fn name_taken(path: &Path, name: &str) -> bool {
     !case_only && std::fs::symlink_metadata(rf_win::wide::exact(&path.with_file_name(name))).is_ok()
 }
 
+/// Whether the new name of `path` is asked in a dialog although it has a row: an FTP or SFTP folder, pinned or not, and a network
+/// location (`network`: their names and addresses) that is not `pinned`. WHY: the box in a row takes the name on a press elsewhere too,
+/// and what it renames here is a folder on a server, where Ctrl+Z may not bring the old name back; and a network location's row shows
+/// the name of the shortcut, not of the folder the new name is for. Pure.
+fn asks_in_dialog(path: &Path, pinned: bool, network: &[(String, PathBuf)]) -> bool {
+    rf_win::ftp::is_remote(path) || (!pinned && network.iter().any(|(_, target)| target == path))
+}
+
 impl Workspace {
-    /// Renames the folder `path` in the `row` it was asked for in; in a dialog where there is none (Home's cards, the address bar) and
-    /// on the rail, whose rows are icons and whose full sidebar goes in when the pointer leaves it.
+    /// Renames the folder `path` in the `row` it was asked for in; in a dialog where there is none (Home's cards, the address bar), for
+    /// what [`asks_in_dialog`] says, and on the rail, whose rows are icons and whose full sidebar goes in when the pointer leaves it.
+    /// Every Rename of the sidebar and its tree comes through here.
     pub(super) fn rename_in_row(&mut self, path: PathBuf, row: Option<RenameRow>, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(row) = row.filter(|_| !self.sidebar_rail) else { return self.rename_place(path, window, cx) };
+        let pinned = network_pin::pin_of(&self.current_pins(cx), &path).is_some();
+        let dialog = self.sidebar_rail || asks_in_dialog(&path, pinned, &self.places.read(cx).network);
+        let Some(row) = row.filter(|_| !dialog) else { return self.rename_place(path, window, cx) };
         // (a drive's root has no name to change)
         let Some(old) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else { return };
         // (a name given with Enter is still being looked up, on a slow share: a new box would drop it unsaid)
@@ -365,7 +377,7 @@ mod tests {
 
     use gpui::{EntityId, Task};
 
-    use super::{RenameRow, RowEdit, RowName, Stage, Typed, name_taken, typed_name};
+    use super::{RenameRow, RowEdit, RowName, Stage, Typed, asks_in_dialog, name_taken, typed_name};
 
     fn edit(row: RenameRow, stage: Stage) -> RowEdit {
         RowEdit { row, path: PathBuf::from("top").join("Reports"), stage, drawn: Cell::new(true) }
@@ -417,6 +429,20 @@ mod tests {
         std::fs::remove_dir(rf_win::wide::exact(&with)).unwrap();
         std::fs::remove_dir_all(&top).unwrap();
         assert_eq!(got, (false, true, true, false));
+    }
+
+    #[test]
+    fn a_folder_on_a_server_is_renamed_in_a_dialog() {
+        let (site, share) = ("ftp://host/pub", r"\\nas\media\Films");
+        let network = [("My site".to_string(), PathBuf::from(site)), ("Films".to_string(), PathBuf::from(share))];
+        let asks = |path: &str, pinned: bool| asks_in_dialog(Path::new(path), pinned, &network);
+        for pinned in [false, true] {
+            assert!(!asks(r"C:\Demo\Reports", pinned), "a folder of this PC");
+            assert!(!asks(r"\\nas\media\Music", pinned) && !asks(r"Z:\Music", pinned), "a share that is no network location");
+            assert!(asks(site, pinned) && asks("ftp://host/pub/inside", pinned) && asks("sftp://host/home/inside", pinned));
+        }
+        assert!(asks(share, false), "a network location: its row has the shortcut's name");
+        assert!(!asks(share, true), "its pin has the folder's");
     }
 
     #[test]
