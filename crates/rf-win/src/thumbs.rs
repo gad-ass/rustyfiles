@@ -668,7 +668,7 @@ fn shell_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<SourcedImag
         let _ = DeleteObject(HGDIOBJ(hbmp.0));
     }
     if matches!(kind, Kind::Icon) {
-        return r.map(|b| (fit_to(b, size), None));
+        return r.map(|b| (fit_to(without_empty_border(b, size), size), None));
     }
     // A folder's preview is the folder drawn with its first pictures in it, on a transparent ground. For some folders (a hidden one,
     // some with programs' pictures in them) the shell hands it over with no alpha at all, and it came out as a black square with the
@@ -829,6 +829,47 @@ fn is_folder_preview(b: &Bgra) -> bool {
         return false;
     }
     (x1 - x0 + 1).max(y1 - y0 + 1) * 2 >= w.max(h)
+}
+
+/// A program whose icon has only small pictures in it (32 or 48 px, some games) is answered with that small picture alone in the
+/// middle of a big empty one, and it was drawn as a dot among full sized icons (a Discord report with Squad's in the search). The
+/// empty border is cut off, but never so far that the picture is stretched to more than twice its own pixels at `size`: it would only
+/// be a blur then. A picture that fills half of its square or more is handed back as it is, and so is a small one (its border is
+/// drawn on purpose). Pure.
+fn without_empty_border(b: Bgra, size: u32) -> Bgra {
+    let (w, h) = (b.width as usize, b.height as usize);
+    if w != h || w < 96 || b.data.len() != w * h * 4 {
+        return b;
+    }
+    let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0usize, 0usize);
+    for (i, p) in b.data.chunks_exact(4).enumerate() {
+        if p[3] > 16 {
+            let (x, y) = (i % w, i / w);
+            x0 = x0.min(x);
+            y0 = y0.min(y);
+            x1 = x1.max(x);
+            y1 = y1.max(y);
+        }
+    }
+    if x1 < x0 || y1 < y0 {
+        return b;
+    }
+    let drawn = (x1 - x0 + 1).max(y1 - y0 + 1);
+    // (the sizes a program's small icon comes in; a bigger one is not what this is about)
+    let Some(frame) = [16, 24, 32, 48, 64].into_iter().find(|&f| f >= drawn) else { return b };
+    let side = frame.max(size as usize / 2);
+    if side * 2 > w {
+        return b;
+    }
+    // the cut square lies around the middle of what is drawn, and inside the picture
+    let from = |lo: usize, hi: usize| ((lo + hi + 1) / 2).saturating_sub(side / 2).min(w - side);
+    let (left, top) = (from(x0, x1), from(y0, y1));
+    let mut data = Vec::with_capacity(side * side * 4);
+    for y in top..top + side {
+        let row = (y * w + left) * 4;
+        data.extend_from_slice(&b.data[row..row + side * 4]);
+    }
+    Bgra { width: side as u32, height: side as u32, data }
 }
 
 /// A cloud placeholder's picture without reading the file (issue 1745). Blocking, so only from a worker (see [`get_image`]).
@@ -1485,13 +1526,15 @@ pub struct Request {
     /// If `path` turns out to be a folder, its icon is wanted and not the pictures in it (issue 4899). Asked of the worker: whoever
     /// draws a bookmark or a pin has only its path, and looking on the disk what it is could hold up the window.
     pub plain_folder: bool,
+    /// The Recycle Bin's state when the picture was requested. None asks for the shell's current picture.
+    pub recycle_full: Option<bool>,
     /// When it was handed to the pool (for `Response::waited`).
     queued: std::time::Instant,
 }
 
 impl Request {
     pub fn new(key: u64, path: PathBuf, size: u32, kind: Kind) -> Self {
-        Self { key, path, size, kind, urgent: false, pane_bounds: None, fit: None, keep_icon: false, plain_folder: false, queued: std::time::Instant::now() }
+        Self { key, path, size, kind, urgent: false, pane_bounds: None, fit: None, keep_icon: false, plain_folder: false, recycle_full: None, queued: std::time::Instant::now() }
     }
 }
 
@@ -1771,6 +1814,17 @@ fn make_or_read_with_cache(
         return get_image(&req.path, req.size, Kind::Icon).ok().map(|b| Arc::new(fit_to(b, kept_px(req.size, req.fit))));
     }
     let make = || get_image(&req.path, req.size, req.kind).ok().map(|b| Arc::new(fit_to(b, kept_px(req.size, req.fit))));
+    if let Some(full) = req.recycle_full {
+        // The shell can still show the previous state (issue 887). Like the Dock, ask for the user's
+        // full or empty picture directly, or that old picture stays cached under the new state.
+        if let Some(crate::dock::IconSource::Resource { file, index }) = crate::dock::model::recycle_bin_icon(full)
+            && !crate::folder_custom::icon_on_another_computer(&file, None)
+            && let Some(b) = crate::dock::icons::extract_resource(&file, index, req.size)
+        {
+            return Some(Arc::new(fit_to(b, kept_px(req.size, req.fit))));
+        }
+        return make();
+    }
     // A cloud placeholder's picture is not kept in our files: Windows keeps the provider's picture itself, and the type's icon it
     // falls back to would stay there under the same key once the file is downloaded (a download changes neither its size nor its
     // time).
@@ -2539,6 +2593,35 @@ mod tests {
         // exactly half of the longer side still counts (a narrow folder shape); a pixel less does not
         assert!(is_folder_preview(&picture(256, 64..192, 0)));
         assert!(!is_folder_preview(&picture(256, 64..191, 0)));
+    }
+
+    /// A program with only small pictures in its icon: the shell answers with the small one in the middle of a big empty picture.
+    #[test]
+    fn a_small_icon_alone_in_a_big_picture_loses_its_empty_border() {
+        // `drawn` = the square that is painted, in a picture `side` px big
+        let picture = |side: u32, drawn: std::ops::Range<u32>| {
+            let mut data = vec![0u8; (side * side * 4) as usize];
+            for y in drawn.clone() {
+                for x in drawn.clone() {
+                    data[((y * side + x) * 4) as usize..][..4].copy_from_slice(&[10, 20, 30, 255]);
+                }
+            }
+            Bgra { width: side, height: side, data }
+        };
+        let painted = |b: &Bgra| b.data.chunks_exact(4).filter(|p| p[3] == 255).count();
+        // 48 px in 256: cut to its own 48, or to half of what was asked when that is more
+        let b = without_empty_border(picture(256, 104..152), 96);
+        assert_eq!((b.width, b.height, painted(&b)), (48, 48, 48 * 48), "the whole icon is kept");
+        let b = without_empty_border(picture(256, 104..152), 256);
+        assert_eq!((b.width, painted(&b)), (128, 48 * 48), "no more than twice its own pixels");
+        // in the corner, the way some answers have it: the cut stays inside the picture
+        let b = without_empty_border(picture(256, 0..32), 64);
+        assert_eq!((b.width, painted(&b)), (32, 32 * 32));
+        // an ordinary icon, an empty picture and a small one stay as they are
+        assert_eq!(without_empty_border(picture(256, 16..240), 96).width, 256);
+        assert_eq!(without_empty_border(picture(256, 60..190), 96).width, 256);
+        assert_eq!(without_empty_border(picture(256, 0..0), 96).width, 256);
+        assert_eq!(without_empty_border(picture(48, 16..32), 48).width, 48);
     }
 
     #[test]
