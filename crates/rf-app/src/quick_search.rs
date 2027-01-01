@@ -785,19 +785,6 @@ fn best_key(weights: &HashMap<String, f64>) -> Option<&String> {
     weights.iter().filter(|(_, w)| **w >= BEST_MIN).max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal).then_with(|| b.0.cmp(a.0))).map(|(k, _)| k)
 }
 
-/// What the picks say for a query as typed (read from the store).
-fn weights_for(query: &str) -> HashMap<String, f64> {
-    let q = pick_query(query);
-    with_store(|u| pick_weights(&u.picks, &q, now_secs()))
-}
-
-/// Whether the item the picks speak for most, for this query, is a file or a folder: the dock's search gets its files a moment after
-/// the rest, and Enter in that moment must wait for them (the first row is about to change).
-#[cfg(windows)]
-pub(crate) fn best_is_a_file(query: &str) -> bool {
-    best_key(&weights_for(query)).is_some_and(|k| k.starts_with("path:"))
-}
-
 /// Keeps the choice of `target` for the typed `query` (not a web search, not without a query). The use count is another matter
 /// ([`remember`]).
 pub(crate) fn remember_pick(query: &str, target: &Target) {
@@ -866,6 +853,74 @@ pub fn fold(s: &str) -> String {
     rf_core::entry::fold_search(s)
 }
 
+/// A folded query, read once for all the names it is compared with. One keystroke compares the query
+/// with every app, every settings entry and every file name the index gives back, and what only
+/// depends on the query — its letters without the spaces, its words, how long it is — was worked out
+/// again for each of those names. `want` and `tokens` are only made for a query with spaces in it,
+/// the only kind that reads them, so a one-word query makes neither.
+pub(crate) struct ParsedQuery {
+    folded: String,
+    /// The query's letters with the spaces taken out ("one note" → `onenote`), for finding a name
+    /// written as one word.
+    want: Vec<char>,
+    /// Where each word of the query sits in `folded`, as `split_whitespace` gives them.
+    tokens: Vec<(usize, usize)>,
+    char_len: usize,
+    has_space: bool,
+}
+
+impl ParsedQuery {
+    pub(crate) fn new(folded: String) -> Self {
+        let mut char_len = 0;
+        let mut has_space = false;
+        for c in folded.chars() {
+            char_len += 1;
+            has_space |= c.is_whitespace();
+        }
+        let (want, tokens) = if has_space {
+            let want = folded.chars().filter(|c| !c.is_whitespace()).collect();
+            let mut tokens = Vec::new();
+            let mut start = None;
+            for (i, c) in folded.char_indices() {
+                if c.is_whitespace() {
+                    if let Some(s) = start.take() {
+                        tokens.push((s, i));
+                    }
+                } else if start.is_none() {
+                    start = Some(i);
+                }
+            }
+            if let Some(s) = start {
+                tokens.push((s, folded.len()));
+            }
+            (want, tokens)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        Self { folded, want, tokens, char_len, has_space }
+    }
+
+    pub(crate) fn folded(&self) -> &str {
+        &self.folded
+    }
+
+    pub(crate) fn char_len(&self) -> usize {
+        self.char_len
+    }
+
+    pub(crate) fn has_space(&self) -> bool {
+        self.has_space
+    }
+
+    pub(crate) fn tokens(&self) -> impl Iterator<Item = &str> {
+        self.tokens.iter().map(|&(a, b)| &self.folded[a..b])
+    }
+
+    pub(crate) fn token_count(&self) -> usize {
+        self.tokens.len()
+    }
+}
+
 /// How well `name` matches the folded query `q`: whole name, start, start of a word, anywhere.
 /// `None`: no match.
 pub fn score(name: &str, q: &str) -> Option<i32> {
@@ -875,11 +930,17 @@ pub fn score(name: &str, q: &str) -> Option<i32> {
 /// `score`, and for app names also the initials of their words ("vsc" → Visual Studio Code;
 /// for page titles and file names that matched too much by chance).
 pub(crate) fn score_with(name: &str, q: &str, initials: bool) -> Option<i32> {
+    score_parsed(name, &ParsedQuery::new(q.to_string()), initials)
+}
+
+/// [`score_with`] for a query that is read already ([`ParsedQuery`]).
+fn score_parsed(name: &str, q: &ParsedQuery, initials: bool) -> Option<i32> {
     score_folded(&fold(name), q, initials)
 }
 
 /// [`score_with`] for a name that is folded already (a list of many names folds them once and compares at every keystroke).
-pub(crate) fn score_folded(n: &str, q: &str, initials: bool) -> Option<i32> {
+pub(crate) fn score_folded(n: &str, parsed: &ParsedQuery, initials: bool) -> Option<i32> {
+    let q = parsed.folded();
     if q.is_empty() {
         return Some(0);
     }
@@ -890,41 +951,48 @@ pub(crate) fn score_folded(n: &str, q: &str, initials: bool) -> Option<i32> {
     if n.starts_with(q) {
         return Some(800 + short);
     }
-    let is_start = |i: usize| i == 0 || !n[..i].chars().last().is_some_and(char::is_alphanumeric);
-    if let Some(i) = n.match_indices(q).map(|(i, _)| i).find(|&i| is_start(i)) {
-        let _ = i;
-        return Some(600 + short);
+    let is_start = |i: usize| i == 0 || !n[..i].chars().next_back().is_some_and(char::is_alphanumeric);
+    // one walk over where the query sits in the name: a word's start anywhere wins over the first
+    // place it sits, so the first place is only kept until the walk is done
+    let mut first = None;
+    for (i, _) in n.match_indices(q) {
+        if is_start(i) {
+            return Some(600 + short);
+        }
+        first.get_or_insert(i);
     }
-    if let Some(i) = n.find(q) {
+    if let Some(i) = first {
         return Some(400 - (i as i32).min(100) + short / 2);
     }
-    if initials {
-        // initials: each query letter starts a word, in order
-        let starts: Vec<char> = n.char_indices().filter(|(i, _)| is_start(*i)).map(|(_, c)| c).collect();
-        let mut it = starts.iter();
-        if q.chars().all(|qc| it.any(|&c| c == qc)) && q.chars().count() >= 2 {
+    if initials && parsed.char_len() >= 2 {
+        // initials: each query letter starts a word, in order, read off the name as they are needed
+        let mut want = q.chars();
+        let mut next = want.next();
+        let mut after_letter = false;
+        for c in n.chars() {
+            let starts = !after_letter;
+            after_letter = c.is_alphanumeric();
+            if starts && next == Some(c) {
+                next = want.next();
+                if next.is_none() {
+                    break;
+                }
+            }
+        }
+        if next.is_none() {
             return Some(300 + short / 2);
         }
     }
     // A query typed with spaces still finds a name written as one word. Issue 2395.
     // The spaces go out of the query and the name loses its separators. The match
     // must start where a word of the name starts so it stays below every older match.
-    if q.chars().any(char::is_whitespace) {
-        let want: Vec<char> = q.chars().filter(|c| !c.is_whitespace()).collect();
-        if want.len() >= 2 {
-            let mut flat: Vec<char> = Vec::new();
-            let mut word_start: Vec<bool> = Vec::new();
-            let mut after_separator = true;
-            for c in n.chars() {
-                if c.is_alphanumeric() {
-                    flat.push(c);
-                    word_start.push(after_separator);
-                    after_separator = false;
-                } else {
-                    after_separator = true;
-                }
-            }
-            if flat.windows(want.len()).enumerate().any(|(i, w)| word_start[i] && w == want.as_slice()) {
+    if parsed.has_space() && parsed.want.len() >= 2 {
+        let want = &parsed.want;
+        let mut after_letter = false;
+        for (i, c) in n.char_indices() {
+            let starts = !after_letter;
+            after_letter = c.is_alphanumeric();
+            if starts && after_letter && c == want[0] && n[i..].chars().filter(|c| c.is_alphanumeric()).take(want.len()).eq(want.iter().copied()) {
                 return Some(200 + short / 2);
             }
         }
@@ -935,11 +1003,10 @@ pub(crate) fn score_folded(n: &str, q: &str, initials: bool) -> Option<i32> {
 /// [`score`] for a file's name: a query of several words that is nowhere in the name as it was typed also finds the names that hold
 /// every one of its words, in any order. "26h2 .iso" found nothing beside "Windows11 26H2.iso", as the space was looked for too.
 /// Such a name stays below every other match.
-pub(crate) fn file_score(name: &str, q: &str) -> Option<i32> {
-    score(name, q).or_else(|| {
-        let n = fold(name);
-        let mut words = q.split_whitespace();
-        (q.contains(char::is_whitespace) && words.all(|w| n.contains(w))).then(|| 100 + (40 - n.chars().count() as i32).max(0) / 2)
+pub(crate) fn file_score(name: &str, q: &ParsedQuery) -> Option<i32> {
+    let n = fold(name);
+    score_folded(&n, q, false).or_else(|| {
+        (q.has_space() && q.tokens().all(|w| n.contains(w))).then(|| 100 + (40 - n.chars().count() as i32).max(0) / 2)
     })
 }
 
@@ -1212,7 +1279,8 @@ fn search(query: &str, engine: WebSearch, with_bookmarks: bool, index_on: bool, 
     }
     let near = near_paths(query);
     if !near.is_empty() {
-        let items = near.into_iter().chain(search_local(query, engine, false)).collect();
+        let ranking = Ranking::for_query(query);
+        let items = near.into_iter().chain(search_local_with(query, engine, false, &[], &ranking)).collect();
         return Found { items, index_building: false, index_off: false };
     }
     if fold(query.trim()).is_empty() {
@@ -1223,18 +1291,20 @@ fn search(query: &str, engine: WebSearch, with_bookmarks: bool, index_on: bool, 
     if commands.alone {
         return Found { items: commands.rows, index_building: false, index_off: false };
     }
-    let mut local = search_local(query, engine, with_bookmarks);
-    let mut files = search_files(query, index_on);
+    // one ranking for the whole query: the local rows, the files, the near apps and the merge all lift by the same snapshot
+    let ranking = Ranking::for_query(query);
+    let mut local = search_local_with(query, engine, with_bookmarks, &[], &ranking);
+    let mut files = search_files_ranked(query, index_on, &ranking);
     let answer = crate::calc::answer(query);
     // the apps stand above the files: one that is only nearly what was typed comes when nothing at all is exactly it
     if !files.exact && answer.is_none() && local.iter().all(|i| i.section == Section::Web) {
-        local.splice(0..0, near_apps(query, files.near));
+        local.splice(0..0, near_apps(query, files.near, &ranking));
     }
     // the "*" of a multiplication is not a wildcard: what the index matched with it is noise
     if answer.is_some() && query.contains('*') {
         files.items.clear();
     }
-    let mut items = commands::with(commands, merge(query, local, files.items));
+    let mut items = commands::with(commands, merge_with(ranking.weights(), local, files.items));
     if let Some(result) = answer {
         items.insert(0, calc_item(result));
     }
@@ -1242,7 +1312,8 @@ fn search(query: &str, engine: WebSearch, with_bookmarks: bool, index_on: bool, 
 }
 
 /// What typing in a folder looks for: files and folders only, its own first ([`corner_look`]).
-fn search_from_folder(query: &str, index_on: bool, here: &Here) -> Found {
+/// `commands`: the same folder, when its commands are on (`Settings::quick_search_commands`).
+fn search_from_folder(query: &str, index_on: bool, here: &Here, commands: Option<&commands::Here>) -> Found {
     if fold(query.trim()).is_empty() {
         return Found { items: Vec::new(), index_building: false, index_off: false };
     }
@@ -1253,6 +1324,10 @@ fn search_from_folder(query: &str, index_on: bool, here: &Here) -> Found {
     if !near.is_empty() {
         return Found { items: near, index_building: false, index_off: false };
     }
+    let commands = commands.map(|folder| commands::found(query, Some(folder))).unwrap_or_default();
+    if commands.alone {
+        return Found { items: commands.rows, index_building: false, index_off: false };
+    }
     // (what the open folder has is listed there, and not once more among the files of every drive)
     let mut items = search_here(query, here);
     let mut files = search_files(query, index_on);
@@ -1261,7 +1336,7 @@ fn search_from_folder(query: &str, index_on: bool, here: &Here) -> Found {
     items.extend(files.items);
     let at = if files.exact { items.len() } else { 0 };
     items.splice(at..at, near);
-    Found { items, index_building: files.index_building, index_off: files.index_off }
+    Found { items: commands::with(commands, items), index_building: files.index_building, index_off: files.index_off }
 }
 
 /// The folder QuickSearch was opened in by typing, as it was listed at the last letter.
@@ -1298,6 +1373,10 @@ impl Here {
         Some(Here { view: view.downgrade(), folder: v.location().path()?.to_path_buf(), entries, visible: Arc::new(visible), loading: v.loading, before: Arc::new(v.keep_selection()) })
     }
 
+    fn for_commands(&self) -> commands::Here {
+        commands::Here { view: self.view.clone(), folder: self.folder.clone(), entries: self.entries.clone(), visible: self.visible.clone(), outside: false }
+    }
+
     /// Whether `item` is a row of the folder itself, not of a folder in it: only such a one can be selected there.
     fn shows(&self, item: &Item) -> bool {
         item.section == Section::Here && matches!(&item.target, Target::Path { path, .. } if path.parent() == Some(self.folder.as_path()))
@@ -1320,34 +1399,36 @@ fn search_here(query: &str, here: &Here) -> Vec<Item> {
 
 /// The rows the whole list will begin with, known from the open folder's listing alone. None when something else goes above them: an
 /// address, a path, the answer to a calculation.
-fn here_alone(query: &str, here: &Here) -> Vec<Item> {
+fn here_alone(query: &str, here: &Here, commands: Option<&commands::Here>) -> Vec<Item> {
     if fold(query.trim()).is_empty() || direct_web_url(query).is_some() || direct_file_path(query).is_some() || crate::calc::answer(query).is_some() {
         return Vec::new();
     }
-    find_here(query, here, false)
+    let commands = commands.map(|folder| commands::found(query, Some(folder))).unwrap_or_default();
+    let rows = if commands.alone { Vec::new() } else { find_here(query, here, false) };
+    commands::with(commands, rows)
 }
 
 /// `rows` of the open folder with what stood below the last ones until its own rows come: the list would shrink and grow at every
 /// letter. Not the web search: that row holds the text it is for.
 fn with_old_below(mut rows: Vec<Item>, old: &[Item]) -> Vec<Item> {
-    let below = old.iter().filter(|i| !matches!(i.section, Section::Here | Section::Calc | Section::Recent | Section::Web));
+    let below = old.iter().filter(|i| !matches!(i.section, Section::Here | Section::Command | Section::Calc | Section::Recent | Section::Web));
     let below: Vec<Item> = below.filter(|i| !rows.iter().any(|r| r.target.key() == i.target.key())).cloned().collect();
     rows.extend(below);
     rows
 }
 
 fn find_here(query: &str, here: &Here, deep: bool) -> Vec<Item> {
-    let q = fold(query.trim());
+    let q = ParsedQuery::new(fold(query.trim()));
     let glob = query.contains(['*', '?']).then(|| rf_win::search::name_matcher(query));
     let rank = |name: &str| match &glob {
         Some(matches) => matches(name).then_some(500),
         None => file_score(name, &q),
     };
-    let (_, lift) = lifts(query);
+    let ranking = Ranking::for_query(query);
     let row = |score: i32, path: PathBuf, dir: bool, detail: String| {
         let title = file_name(&path);
         let target = Target::Path { path, dir };
-        Item { score: score + lift(&target), title, detail, section: Section::Here, target }
+        Item { score: score + ranking.lift(&target), title, detail, section: Section::Here, target }
     };
     let mut own: Vec<(i32, &rf_core::Entry)> = here.shown().filter_map(|e| Some((rank(&e.name).or_else(|| rank(e.shown()))?, e))).collect();
     own.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
@@ -1450,24 +1531,24 @@ fn list_within(limit: Duration, read: impl FnOnce() -> Vec<Item> + Send + 'stati
 /// The Recycle Bin as a search result when the query matches its name: the interface language's
 /// name, and the English and Turkish names beside it, so "recycle" finds it in any language.
 /// `q` is folded, as in [`search_local`].
-fn recycle_bin_item(q: &str, lift: &impl Fn(&Target) -> i32) -> Option<Item> {
+fn recycle_bin_item(q: &ParsedQuery, lift: &impl Fn(&Target) -> i32) -> Option<Item> {
     let title = t!("Geri dönüşüm kutusu");
-    let s = [title, "Recycle Bin", "Geri dönüşüm kutusu"].iter().filter_map(|name| score_with(name, q, true)).max()?;
+    let s = [title, "Recycle Bin", "Geri dönüşüm kutusu"].iter().filter_map(|name| score_parsed(name, q, true)).max()?;
     let target = Target::RecycleBin;
     Some(Item { score: s + lift(&target), title: title.to_string(), detail: t!("Klasör").to_string(), section: Section::Apps, target })
 }
 
 /// How well an app matches the folded query: by its display name, or a little lower by the file name of its program or a short
 /// name it is known by (`run_names.rs`).
-fn app_score(id: &str, name: &str, q: &str) -> Option<i32> {
-    let by_file = crate::run_names::app_file_stem(id).and_then(|stem| score(&stem, q));
-    let by_known = crate::run_names::known_names(id).iter().filter_map(|known| score(known, q)).max();
-    score_with(name, q, true).max(by_file.max(by_known).map(|s| s - FILE_NAME_MATCH))
+fn app_score(id: &str, name: &str, q: &ParsedQuery) -> Option<i32> {
+    let by_file = crate::run_names::app_file_stem(id).and_then(|stem| score_parsed(&stem, q, false));
+    let by_known = crate::run_names::known_names(id).iter().filter_map(|known| score_parsed(known, q, false)).max();
+    score_parsed(name, q, true).max(by_file.max(by_known).map(|s| s - FILE_NAME_MATCH))
 }
 
 /// The apps that match, `listed` before the shortcuts pinned to Start (`pinned`, issue 4730), so that with equal points the app comes
 /// first. A shortcut named as an app is left out: the app stands for it, as it does for a Start menu shortcut.
-fn app_items(listed: &[rf_win::apps::App], pinned: &[rf_win::apps::App], q: &str, lift: &impl Fn(&Target) -> i32) -> Vec<Item> {
+fn app_items(listed: &[rf_win::apps::App], pinned: &[rf_win::apps::App], q: &ParsedQuery, lift: &impl Fn(&Target) -> i32) -> Vec<Item> {
     let found = |app: &rf_win::apps::App| {
         let t = Target::App { id: app.id.clone(), name: app.name.clone() };
         let s = app_score(&app.id, &app.name, q)?;
@@ -1482,23 +1563,23 @@ fn app_items(listed: &[rf_win::apps::App], pinned: &[rf_win::apps::App], q: &str
 /// The sources that need no file index and answer at once: installed apps, bookmarks (when asked for) and the web search, in that
 /// order. The dock's search shows these on every keystroke and the files when they arrive. `query` must not be blank.
 pub(crate) fn search_local(query: &str, engine: WebSearch, with_bookmarks: bool) -> Vec<Item> {
-    search_local_with(query, engine, with_bookmarks, &[])
+    search_local_with(query, engine, with_bookmarks, &[], &Ranking::for_query(query))
 }
 
 /// What Start's search shows before the files come: the place a typed path names (`C:\Tools`, `%appdata%`), as HyperSearch has it, or
 /// [`search_local_with`]. WHY: the path was looked up by HyperSearch alone, and Start offered to search the web for `%appdata%`
 /// (Discord, 2026-12-30).
-pub(crate) fn search_start(query: &str, engine: WebSearch, with_bookmarks: bool, pinned: &[rf_win::apps::App]) -> Vec<Item> {
+pub(crate) fn search_start(query: &str, engine: WebSearch, with_bookmarks: bool, pinned: &[rf_win::apps::App], ranking: &Ranking) -> Vec<Item> {
     if let Some(item) = direct_file_path(query) {
         return vec![item];
     }
-    near_paths(query).into_iter().chain(search_local_with(query, engine, with_bookmarks, pinned)).collect()
+    near_paths(query).into_iter().chain(search_local_with(query, engine, with_bookmarks, pinned, ranking)).collect()
 }
 
 /// [`search_local`] with the shortcuts pinned to Start among the apps.
-pub(crate) fn search_local_with(query: &str, engine: WebSearch, with_bookmarks: bool, pinned: &[rf_win::apps::App]) -> Vec<Item> {
-    let q = fold(query.trim());
-    let (_, lift) = lifts(query);
+pub(crate) fn search_local_with(query: &str, engine: WebSearch, with_bookmarks: bool, pinned: &[rf_win::apps::App], ranking: &Ranking) -> Vec<Item> {
+    let q = ParsedQuery::new(fold(query.trim()));
+    let lift = |t: &Target| ranking.lift(t);
     let mut items = Vec::new();
     // apps: by their display name, and by the file name of their program (`cmd` finds "Komut İstemi"; see `run_names.rs`). A match on
     // the program's name ranks a little below the same kind of match on the display name.
@@ -1530,7 +1611,7 @@ pub(crate) fn search_local_with(query: &str, engine: WebSearch, with_bookmarks: 
             .iter()
             .filter_map(|bm| {
                 let host = bm.url.split("://").nth(1).unwrap_or("").split('/').next().unwrap_or("").trim_start_matches("www.");
-                let s = score(&bm.name, &q).or_else(|| score(host, &q).map(|s| s - 100))?;
+                let s = score_parsed(&bm.name, &q, false).or_else(|| score_parsed(host, &q, false).map(|s| s - 100))?;
                 let t = Target::Url { url: bm.url.clone() };
                 Some(Item { score: s + lift(&t), title: bm.name.clone(), detail: host.to_string(), section: Section::Bookmarks, target: t })
             })
@@ -1591,9 +1672,14 @@ pub(crate) fn set_file_search_options(include_hidden: bool, result_limit: usize,
 }
 
 pub(crate) fn search_files(query: &str, index_on: bool) -> FilesFound {
+    search_files_ranked(query, index_on, &Ranking::for_query(query))
+}
+
+/// [`search_files`] lifting by a ranking the caller already made for this query.
+fn search_files_ranked(query: &str, index_on: bool, ranking: &Ranking) -> FilesFound {
     let limit = FILE_RESULT_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
-    let q = fold(query.trim());
-    let (used, lift) = lifts(query);
+    let q = ParsedQuery::new(fold(query.trim()));
+    let lift = |t: &Target| ranking.lift(t);
     let mut index_building = false;
     let status = rf_win::indexer::status();
     // on in Settings but not started yet (it starts a few seconds after rustyfiles): coming
@@ -1635,7 +1721,7 @@ pub(crate) fn search_files(query: &str, index_on: bool) -> FilesFound {
             }
         }
     }
-    for path in matching_history(&used, query) {
+    for path in matching_history(&ranking.used, query, &q) {
         if path.exists() {
             add(path.clone(), &mut hits);
         }
@@ -1686,9 +1772,9 @@ fn app_comes(app: i32, file: Option<i32>) -> bool {
 }
 
 /// The apps whose names are nearly `query`, best first; `file`: how near the nearest file is.
-fn near_apps(query: &str, file: Option<i32>) -> Vec<Item> {
+fn near_apps(query: &str, file: Option<i32>, ranking: &Ranking) -> Vec<Item> {
     let Some(near) = near_query(query, typos_wanted()) else { return Vec::new() };
-    let (_, lift) = lifts(query);
+    let lift = |t: &Target| ranking.lift(t);
     let mut a: Vec<Item> = apps()
         .iter()
         .filter_map(|app| {
@@ -1711,38 +1797,57 @@ fn near_query(query: &str, wanted: bool) -> Option<rf_core::loose::Loose> {
 }
 
 /// History can include a file beyond the index's result cap. Only probe matching paths on disk.
-fn matching_history<'a>(used: &'a HashMap<String, Use>, query: &str) -> impl Iterator<Item = &'a PathBuf> {
-    let q = fold(query.trim());
+fn matching_history<'a>(used: &'a HashMap<String, Use>, query: &str, q: &'a ParsedQuery) -> impl Iterator<Item = &'a PathBuf> {
     // Index hits already matched the wildcard, but a history entry has not.
     let glob = query.contains(['*', '?']).then(|| rf_win::search::name_matcher(query));
     used.values().filter_map(move |u| match &u.target {
         Target::Path { path, .. } => {
             let name = file_name(path);
-            glob.as_ref().map_or_else(|| file_score(&name, &q).is_some(), |matches| matches(&name)).then_some(path)
+            glob.as_ref().map_or_else(|| file_score(&name, q).is_some(), |matches| matches(&name)).then_some(path)
         }
         _ => None,
     })
 }
 
-/// What was opened before (for the candidates it adds) and what use lifts an item by for this query: how often it is opened
-/// ([`boost`]) and whether it was chosen for these letters ([`pick_points`]).
-fn lifts(query: &str) -> (HashMap<String, Use>, impl Fn(&Target) -> i32) {
-    let q = pick_query(query);
-    let (used, weights) = with_store(|u| (u.map.clone(), pick_weights(&u.picks, &q, now_secs())));
-    let counts = used.clone();
-    (used, move |t: &Target| {
-        let key = t.key();
-        counts.get(&key).map_or(0, boost) + weights.get(&key).map_or(0, |w| pick_points(*w))
-    })
+/// What lifts an item for one query, made once and shared by every source that answers it: what was opened before (for the
+/// candidates it adds), how often it is opened ([`boost`]) and whether it was chosen for these letters ([`pick_points`], the
+/// weights [`merge_with`] puts the best match first by). Made fresh for every query, never kept for the next one: making it is
+/// what reads the store again when the other rustyfiles process has written it since ([`with_store`]), so a choice made in the
+/// dock's Start counts in the main app's search at the next keystroke. The maps sit behind an `Arc` so the dock can hand the one
+/// ranking it made for a keystroke to its worker thread and to every rebuild of the rows without copying them again.
+#[derive(Clone, Default)]
+pub(crate) struct Ranking {
+    used: Arc<HashMap<String, Use>>,
+    weights: Arc<HashMap<String, f64>>,
 }
 
-/// Puts the sources' answers in the order shown: the best match for the typed `query` first if the picks know one, then by section
-/// (apps, settings, files, bookmarks, web), each section keeping its own ranking.
-pub(crate) fn merge(query: &str, local: Vec<Item>, files: Vec<Item>) -> Vec<Item> {
-    merge_with(&weights_for(query), local, files)
+impl Ranking {
+    /// The ranking for a query as typed, from the store as it stands now.
+    pub(crate) fn for_query(query: &str) -> Ranking {
+        let q = pick_query(query);
+        with_store(|u| Ranking { used: Arc::new(u.map.clone()), weights: Arc::new(pick_weights(&u.picks, &q, now_secs())) })
+    }
+
+    /// What use and the picks lift `target` by for this query.
+    fn lift(&self, target: &Target) -> i32 {
+        let key = target.key();
+        self.used.get(&key).map_or(0, boost) + self.weights.get(&key).map_or(0, |w| pick_points(*w))
+    }
+
+    /// What the picks say for this query ([`pick_weights`]), for [`merge_with`].
+    pub(crate) fn weights(&self) -> &HashMap<String, f64> {
+        &self.weights
+    }
+
+    /// Whether the item the picks speak for most, for this query, is a file or a folder: the dock's search gets its files a moment
+    /// after the rest, and Enter in that moment must wait for them (the first row is about to change).
+    #[cfg(windows)]
+    pub(crate) fn best_is_a_file(&self) -> bool {
+        best_key(&self.weights).is_some_and(|k| k.starts_with("path:"))
+    }
 }
 
-/// [`merge`] for weights that are known ([`pick_weights`]). The item the picks speak for most (from [`BEST_MIN`] on; never the web
+/// Puts the sources' answers in the order shown, by the weights of the query's [`Ranking`]. The item the picks speak for most (from [`BEST_MIN`] on; never the web
 /// search) leaves its section and becomes the first row, under "En iyi eşleşme".
 pub(crate) fn merge_with(weights: &HashMap<String, f64>, local: Vec<Item>, files: Vec<Item>) -> Vec<Item> {
     let mut all = local;
@@ -1852,7 +1957,7 @@ fn toggle_as(typed: Option<(Entity<crate::folder_view::FolderView>, AnyWindowHan
     rf_win::indexer::wake();
     let (folder, from) = typed.unzip();
     let here = folder.and_then(|f| Here::of(f, cx));
-    // (typed in a folder, the search is for files: the commands are the large window's)
+    // (of a folder it is typed in, `run_search` gives it to the commands)
     let command_folder = if here.is_none() { commands::Here::of(cx) } else { None };
     let outside = if here.is_none() && command_folder.is_none() { commands::Here::window_outside(cx) } else { None };
     let corner = from.filter(|_| here.is_some()).and_then(|from| {
@@ -2247,6 +2352,8 @@ impl QuickSearch {
         self.searched = Some(query.clone());
         if let Some(here) = &mut self.here {
             here.refresh(cx);
+            // (typed in a folder, the commands are for that one: in a split tab, the pane it was typed in)
+            self.command_folder = cx.global::<Settings>().quick_search_commands.then(|| here.for_commands());
         }
         let s = cx.global::<Settings>();
         let (engine, with_bookmarks, index_on, show_recent) = (s.web_search, s.quick_search_bookmarks, s.name_index, s.quick_search_recent);
@@ -2254,8 +2361,8 @@ impl QuickSearch {
         let (commands_on, command_folder) = (s.quick_search_commands, self.command_folder.clone());
         // the open folder's own rows do not wait for the search of every drive: they change with each letter
         self._search_here = here.clone().map(|here| {
-            let query = query.clone();
-            let rows = cx.background_spawn(async move { here_alone(&query, &here) });
+            let (query, command_folder) = (query.clone(), command_folder.clone());
+            let rows = cx.background_spawn(async move { here_alone(&query, &here, command_folder.as_ref()) });
             cx.spawn(async move |this, cx| {
                 let rows = rows.await;
                 let _ = this.update(cx, |this, cx| {
@@ -2269,7 +2376,7 @@ impl QuickSearch {
         });
         let work = cx.background_spawn(async move {
             match &here {
-                Some(here) if corner => search_from_folder(&query, index_on, here),
+                Some(here) if corner => search_from_folder(&query, index_on, here, command_folder.as_ref()),
                 _ => search(&query, engine, with_bookmarks, index_on, show_recent, commands_on.then_some(command_folder.as_ref())),
             }
         });
@@ -2464,12 +2571,13 @@ impl QuickSearch {
                 crate::look::ipc::send(crate::look::ipc::Msg::Show(path.clone(), crate::look::ShowOpts::default()), true);
             }
             (Target::Path { path, dir: true }, How::Open) if item.section == Section::Here || self.corner => {
-                // (in the tab it was looked for in, as Enter in the folder itself)
+                // (in the tab it was looked for in, as Enter in the folder itself. ".." and "~" always there, as the button that goes up)
+                let command = item.section == Section::Command;
                 let (view, to) = (self.here.as_ref().map(|h| h.view.clone()), rf_core::Location::Path(path.clone()));
                 cx.defer(move |cx| {
                     if let Some(view) = view.and_then(|v| v.upgrade()) {
                         // (the tour's folder stays in its tab: that is where its next step is)
-                        let new_tab = cx.global::<Settings>().open_folders_in_new_tab && !crate::quick_tour::practising(to.path(), cx);
+                        let new_tab = !command && cx.global::<Settings>().open_folders_in_new_tab && !crate::quick_tour::practising(to.path(), cx);
                         view.update(cx, |v, cx| if new_tab { cx.emit(crate::folder_view::FolderEvent::OpenInNewTab(to)) } else { v.navigate(to, cx) });
                     }
                 });
@@ -2491,7 +2599,7 @@ impl QuickSearch {
             (Target::Path { path, dir: false }, How::Open) => {
                 let p = path.clone();
                 launch(move || {
-                    if let Err(e) = rf_win::openrules::open(&p) {
+                    if let Err(e) = rf_win::openrules::open_and_note(&p) {
                         log::warn!("quick search: open {}: {e:#}", p.display());
                     }
                 });
@@ -3494,7 +3602,7 @@ mod tests {
     }
 
     // (not `super::*`: gpui's own `test` attribute would come with it)
-    use super::{Bookmark, Section, Target, WebSearch, app_score, direct_web_url, drag_path, file_score, fold, index_query, parse_bookmarks, recycle_bin_item, score, score_with, search, web_url};
+    use super::{Bookmark, ParsedQuery, Section, Target, WebSearch, app_score, direct_web_url, drag_path, file_score, fold, index_query, parse_bookmarks, recycle_bin_item, score, score_with, search, web_url};
 
     #[test]
     fn the_saved_list_of_apps_comes_back_as_it_was_and_a_broken_or_empty_one_is_no_list() {
@@ -3512,14 +3620,14 @@ mod tests {
 
     #[test]
     fn punctuation_in_a_web_query_does_not_bring_back_unrelated_files() {
-        use super::{Use, matching_history};
+        use super::{ParsedQuery, Use, matching_history};
         let target = Target::Path { path: "Report7.PDF".into(), dir: false };
         let used = [(target.key(), Use { count: 50, last: 1, title: String::new(), detail: String::new(), target })].into();
         for query in ["what is rust?", "why * here", "*.txt", "report??.pdf", "report* ext:txt"] {
-            assert_eq!(matching_history(&used, query).count(), 0, "{query}");
+            assert_eq!(matching_history(&used, query, &ParsedQuery::new(fold(query.trim()))).count(), 0, "{query}");
         }
         for query in ["report", "*.pdf", "REPORT?.pdf", "report* ext:pdf", "*"] {
-            assert_eq!(matching_history(&used, query).count(), 1, "{query}");
+            assert_eq!(matching_history(&used, query, &ParsedQuery::new(fold(query.trim()))).count(), 1, "{query}");
         }
         assert_eq!(web_url(WebSearch::Google, "why? *"), "https://www.google.com/search?q=why%3F+%2A");
     }
@@ -3567,12 +3675,12 @@ mod tests {
         assert_eq!(score("PhoneNotes", "one note"), None);
         // a file is found by its words too, wherever they are in the name, below what holds the text as it was typed
         assert_eq!(score("Windows11 26H2.iso", "26h2 .iso"), None);
-        let words = file_score("Windows11 26H2.iso", "26h2 .iso").unwrap();
-        assert!(file_score("Windows11 26H2.iso", "iso windows").is_some());
-        assert!(file_score("Şarkı listesi 2026.txt", &fold("2026 şarkı")).is_some());
-        assert_eq!(file_score("Windows11 26H2.iso", "26h2 .zip"), None);
-        assert_eq!(file_score("Windows11 26H2.iso", "zip"), None);
-        assert!(words < file_score("one note.txt", "one note").unwrap());
+        let words = file_score("Windows11 26H2.iso", &ParsedQuery::new("26h2 .iso".into())).unwrap();
+        assert!(file_score("Windows11 26H2.iso", &ParsedQuery::new("iso windows".into())).is_some());
+        assert!(file_score("Şarkı listesi 2026.txt", &ParsedQuery::new(fold("2026 şarkı"))).is_some());
+        assert_eq!(file_score("Windows11 26H2.iso", &ParsedQuery::new("26h2 .zip".into())), None);
+        assert_eq!(file_score("Windows11 26H2.iso", &ParsedQuery::new("zip".into())), None);
+        assert!(words < file_score("one note.txt", &ParsedQuery::new("one note".into())).unwrap());
         assert!(words < score("OneNote", "one note").unwrap());
         // the index is asked for the longest word; one word, a pattern and `ext:` go to it as they were typed
         assert_eq!(index_query(" 26h2 .iso "), "26h2");
@@ -3601,7 +3709,7 @@ mod tests {
         let own = |file: &str| format!(r"C:\cfg\start-pins\{file}.lnk");
         let pinned = [app("Phone tablet", &own("Phone tablet")), app("firefox ", &own("firefox")), app("Phone", &own("Phone")), app("Phone", &own("Phone (2)"))];
         let ids = |pinned: &[rf_win::apps::App], q: &str| -> Vec<String> {
-            super::app_items(&listed, pinned, q, &|_: &super::Target| 0).into_iter().map(|i| if let super::Target::App { id, .. } = i.target { id } else { String::new() }).collect()
+            super::app_items(&listed, pinned, &super::ParsedQuery::new(q.into()), &|_: &super::Target| 0).into_iter().map(|i| if let super::Target::App { id, .. } = i.target { id } else { String::new() }).collect()
         };
         assert_eq!(ids(&pinned, "phone"), ["phone!App".to_string(), own("Phone tablet"), own("Phone"), own("Phone (2)")]);
         assert_eq!(ids(&pinned, "firefox"), ["ff"]);
@@ -3656,9 +3764,27 @@ mod tests {
         // on one of those, or on no row at all, the folder gets back what was selected before
         assert_eq!((here.name_of(rows.first()).as_deref(), here.name_of(Some(&deeper)), here.name_of(None)), (Some("Reports"), None, None));
         // shown before the whole list is there: the same rows, and none when something else will stand above them
-        let alone = |q: &str| super::here_alone(q, &here).into_iter().map(|i| i.title).collect::<Vec<_>>();
+        let alone = |q: &str| super::here_alone(q, &here, None).into_iter().map(|i| i.title).collect::<Vec<_>>();
         assert_eq!(alone("report"), found("report"));
         assert!(alone(" ").is_empty() && alone("2+3").is_empty() && alone("https://example.com/report").is_empty());
+        // the commands, when they are on: the row is there at once, stands under a file that begins so, and leaves the files' rows alone
+        let commands = here.for_commands();
+        let alone = |q: &str| super::here_alone(q, &here, Some(&commands)).into_iter().map(|i| i.section).collect::<Vec<_>>();
+        let whole = |q: &str, on: bool| super::search_from_folder(q, false, &here, on.then_some(&commands)).items;
+        assert_eq!((alone("mkdir Photos"), alone("report"), alone("photo")), (vec![Section::Command], vec![Section::Here; 3], vec![Section::Here]));
+        let row = whole("mkdir Photos", true);
+        assert_eq!((row.len(), &row[0].target), (1, &Target::Command { does: super::commands::Does::NewFolder("Photos".into()) }));
+        assert_eq!(row[0].detail, folder.display().to_string(), "the place is said before Enter");
+        assert!(whole("mkdir Photos", false).iter().all(|i| i.section != Section::Command), "off, it is only looked for");
+        let tab = Here { entries: Arc::new(vec![entry("tab.png", EntryKind::File)]), visible: Arc::new(vec![0]), ..here.clone() };
+        let both = super::here_alone("tab", &tab, Some(&tab.for_commands()));
+        assert_eq!(both.iter().map(|i| i.section).collect::<Vec<_>>(), [Section::Here, Section::Command]);
+        // and it stays where that first list had it: what is found in the folders below and on every drive comes under it
+        let deep = Item { detail: "2026".into(), ..deeper.clone() };
+        let late = vec![both[0].clone(), deep, Item { section: Section::Files, ..deeper.clone() }];
+        let whole_list = super::commands::with(super::commands::found("tab", Some(&tab.for_commands())), late);
+        assert_eq!(whole_list[..2], both[..]);
+        assert_eq!(whole_list[2..].iter().map(|i| i.section).collect::<Vec<_>>(), [Section::Here, Section::Files]);
         // what the index finds under the folder: not the folder itself, and not once more what it shows
         let below = |p: &str| super::place_below(std::path::Path::new(r"c:\work\reports"), std::path::Path::new(p));
         assert_eq!(below(r"C:\Work\Reports"), None);
@@ -3680,12 +3806,12 @@ mod tests {
         let id = "Microsoft.Windows.RemoteDesktop";
         for name in ["Remote Desktop Connection", "Uzak Masaüstü Bağlantısı"] {
             for q in ["rdp", "mstsc", "mst"] {
-                assert!(app_score(id, name, q).is_some(), "{name}: {q}");
+                assert!(app_score(id, name, &ParsedQuery::new(q.into())).is_some(), "{name}: {q}");
             }
         }
-        assert_eq!(app_score("Microsoft.Windows.Explorer", "File Explorer", "rdp"), None);
+        assert_eq!(app_score("Microsoft.Windows.Explorer", "File Explorer", &ParsedQuery::new("rdp".into())), None);
         // the display name still ranks above the program's name
-        assert!(app_score(r"{GUID}\cmd.exe", "cmd", "cmd") > app_score(r"{GUID}\cmd.exe", "Command Prompt", "cmd"));
+        assert!(app_score(r"{GUID}\cmd.exe", "cmd", &ParsedQuery::new("cmd".into())) > app_score(r"{GUID}\cmd.exe", "Command Prompt", &ParsedQuery::new("cmd".into())));
     }
 
     #[test]
@@ -3748,7 +3874,7 @@ mod tests {
     /// Start had only the web search for a path (Discord, 2026-12-30).
     #[test]
     fn start_opens_a_typed_path_too() {
-        let start = |q: &str| super::search_start(q, crate::settings::WebSearch::Google, false, &[]);
+        let start = |q: &str| super::search_start(q, crate::settings::WebSearch::Google, false, &[], &super::Ranking::for_query(q));
         let root = std::path::PathBuf::from(std::env::var("SystemRoot").unwrap());
         let found = start("%systemroot%");
         assert_eq!(found.len(), 1);
@@ -3834,11 +3960,11 @@ mod tests {
     fn the_recycle_bin_is_found_by_its_name_in_any_language() {
         // issue 3208: Start search offered no Recycle Bin, because no source stands for it
         for q in ["recycle", "recycle bin", "geri", "geri donusum"] {
-            let item = recycle_bin_item(&fold(q), &|_| 0).unwrap_or_else(|| panic!("{q} finds the Recycle Bin"));
+            let item = recycle_bin_item(&ParsedQuery::new(fold(q)), &|_| 0).unwrap_or_else(|| panic!("{q} finds the Recycle Bin"));
             assert_eq!(item.target, Target::RecycleBin);
             assert_eq!(item.target.key(), "recycle-bin");
         }
-        assert!(recycle_bin_item(&fold("notepad"), &|_| 0).is_none());
+        assert!(recycle_bin_item(&ParsedQuery::new(fold("notepad")), &|_| 0).is_none());
         assert_eq!(drag_path(&Target::RecycleBin), None);
     }
 
