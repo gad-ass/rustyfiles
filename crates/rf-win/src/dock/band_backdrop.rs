@@ -41,7 +41,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-use crate::glass::{GlassEffects, GlassOptions, GlassState, Sweep};
+use crate::glass::{GlassEffects, GlassOptions, GlassState};
 
 use super::island;
 use super::layout::{DockEdge, Rect};
@@ -83,8 +83,6 @@ pub struct Spec {
     pub mon: u32,
     /// Which of the monitor's bars this is. There are two only while one look takes the other's place, the later one on top.
     pub turn: u32,
-    /// The soft front this bar comes in with (window-local device px).
-    pub sweep: Option<Sweep>,
     pub rect: Rect,
     pub edge: DockEdge,
     pub style: Style,
@@ -720,7 +718,6 @@ fn glass_effects_for(spec: Spec) -> GlassEffects {
         rim_edges: spec.rim_edges,
         clip_rect: None,
         opacity: spec.alpha,
-        sweep: spec.sweep,
         acrylic: if spec.style == Style::Blur { 1.0 } else { 0.0 },
         ..GlassEffects::default()
     }
@@ -862,8 +859,9 @@ fn update_existing(existing: Win, spec: Spec) {
                 || existing.spec.shape != spec.shape
                 || (existing.spec.radius_px - spec.radius_px).abs() > 0.05;
             let rim_changed = existing.spec.rim_edges.iter().zip(spec.rim_edges).any(|(a, b)| (a - b).abs() > 0.004);
-            let alpha_changed = (existing.spec.alpha - spec.alpha).abs() > 0.004;
-            if rim_changed || alpha_changed || existing.spec.style != spec.style || existing.spec.sweep != spec.sweep {
+            // (exact: the steps of a slow fade are smaller than any limit here, and its end was never drawn)
+            let alpha_changed = existing.spec.alpha != spec.alpha;
+            if rim_changed || alpha_changed || existing.spec.style != spec.style {
                 crate::glass::set_effects(existing.hwnd, glass_effects_for(spec));
             }
             if opts_changed || rect_changed {
@@ -875,9 +873,8 @@ fn update_existing(existing: Win, spec: Spec) {
                 || existing.spec.edge != spec.edge
                 || existing.spec.style != spec.style
                 || existing.spec.dark != spec.dark
-                || existing.spec.sweep != spec.sweep
                 || existing.spec.solid_theme != spec.solid_theme;
-            let alpha_changed = (existing.spec.alpha - spec.alpha).abs() > 0.002;
+            let alpha_changed = alpha_byte(existing.spec.alpha) != alpha_byte(spec.alpha);
             let shape_changed = existing.spec.shape != spec.shape || (existing.spec.radius_px - spec.radius_px).abs() > 0.05;
             if content_changed {
                 paint_layered_full(h, spec);
@@ -1047,10 +1044,7 @@ fn update_layered_alpha(h: HWND, alpha: f32) {
 fn paint_layered_full(h: HWND, spec: Spec) {
     let w = spec.rect.width().max(1) as usize;
     let ht = spec.rect.height().max(1) as usize;
-    let mut pixels = render_solid_pixels_themed(w, ht, spec.edge, spec.dark, spec.solid_theme);
-    if let Some(s) = spec.sweep {
-        fade_along(&mut pixels, w, s);
-    }
+    let pixels = render_solid_pixels_themed(w, ht, spec.edge, spec.dark, spec.solid_theme);
     if pixels.is_empty() {
         return;
     }
@@ -1091,19 +1085,6 @@ fn paint_layered_full(h: HWND, spec: Spec) {
             let _ = DeleteObject(HGDIOBJ(hbmp.0));
         }
         let _ = DeleteDC(mem_dc);
-    }
-}
-
-/// Lays the soft front `s` over a picture of the bar (premultiplied, `w` px wide).
-fn fade_along(pixels: &mut [u32], w: usize, s: Sweep) {
-    let scaled = |p: u32, k: u32| [0, 8, 16, 24].iter().fold(0, |out, sh| out | ((((p >> sh) & 0xFF) * k + 127) / 255) << sh);
-    let share = |at: usize| (s.at(at as f32 + 0.5) * 255.0).round() as u32;
-    let columns: Vec<u32> = if s.vertical { Vec::new() } else { (0..w).map(share).collect() };
-    for (y, row) in pixels.chunks_mut(w).enumerate() {
-        let line = if s.vertical { share(y) } else { 0 };
-        for (x, p) in row.iter_mut().enumerate() {
-            *p = scaled(*p, if s.vertical { line } else { columns[x] });
-        }
     }
 }
 
@@ -1196,7 +1177,6 @@ mod tests {
         let spec = Spec {
             mon: 4_000_001,
             turn: 0,
-            sweep: None,
             rect,
             edge: DockEdge::Bottom,
             style: Style::Solid,
@@ -1232,7 +1212,6 @@ mod tests {
         let spec = Spec {
             mon: 4_000_002,
             turn: 0,
-            sweep: None,
             rect,
             edge: DockEdge::Bottom,
             style: Style::Solid,
@@ -1357,27 +1336,6 @@ mod tests {
         assert!(px[..24].iter().all(|&p| p == premul_bgra(0x20, 0x20, 0x20, 255)), "top: the rest is the fill");
         let px = render_solid_pixels_themed(8, 4, DockEdge::Left, true, Some((fill, border)));
         assert!((0..4).all(|y| px[y * 8 + 7] == premul_bgra(0x40, 0x40, 0x40, 255) && px[y * 8 + 6] == premul_bgra(0x20, 0x20, 0x20, 255)), "left: the last column is the border");
-    }
-
-    /// The front of a new look over the plain bar: whole behind it, nothing before it, no step between, along either axis.
-    #[test]
-    fn a_plain_bar_comes_in_with_a_soft_front() {
-        let bar = |w: usize, h: usize, s: Sweep| {
-            let mut px = render_solid_pixels(w, h, DockEdge::Bottom, true);
-            fade_along(&mut px, w, s);
-            px.iter().map(|p| (p >> 24) as i32).collect::<Vec<_>>()
-        };
-        let s = Sweep { from: 0.0, clear: 150.0, full: 50.0, vertical: false };
-        let a = bar(200, 2, s);
-        assert!(a[..50].iter().all(|&v| v == 255) && a[150..200].iter().all(|&v| v == 0));
-        assert!(a[..200].windows(2).all(|p| p[1] <= p[0] && p[0] - p[1] <= 5), "no step");
-        assert_eq!(a[..200], a[200..], "every row the same");
-        let a = bar(2, 200, Sweep { vertical: true, ..s });
-        assert!(a[..100].iter().all(|&v| v == 255) && a[300..].iter().all(|&v| v == 0));
-        // the colour goes with the opacity: a premultiplied pixel is never brighter than it is opaque
-        let mut px = render_solid_pixels(200, 1, DockEdge::Bottom, false);
-        fade_along(&mut px, 200, s);
-        assert!(px.iter().all(|p| (0..3).all(|c| (p >> (8 * c)) & 0xFF <= p >> 24)));
     }
 
     #[test]
