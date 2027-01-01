@@ -1411,7 +1411,7 @@ pub(crate) const LABELS: &[(&str, &str, Shown)] = &[
     ("new_tab_opens", "Yeni sekme şunu açar", Shown::Name),
     ("startup", "rustyfiles açılınca", Shown::Name),
     ("startup_pages", "Belirli sayfalar", Shown::Name),
-    ("pages_in_new_tab", "Ayarlar ve Geri Dönüşüm Kutusu yeni sekmede açılsın", Shown::Switch),
+    ("pages_in_new_tab", "Ayarlar, Geri Dönüşüm Kutusu ve hyperdownload yeni sekmede açılsın", Shown::Switch),
     ("reuse_existing_tab", "Klasör zaten bir sekmede açıksa yenisini açmak yerine o sekmeye geç", Shown::Switch),
     ("sessions_in_this_window", "Kayıtlı oturumlar bu pencerede açılsın", Shown::Switch),
     ("tab_close_buttons", "Sekmelerde kapatma düğmesi", Shown::Switch),

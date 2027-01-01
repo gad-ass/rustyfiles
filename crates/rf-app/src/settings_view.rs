@@ -667,7 +667,7 @@ fn no_results(p: &Palette, s: &Settings, all: &[Found], query: &str) -> Vec<AnyE
     }
     rows.push(link_row(p, "set-found-discord", L::Users, t!("Discord'da sorun"), None, |_, _| open_url(DISCORD_URL)));
     // (Windows' catalogue is read once in the background: until then there is nothing to show, and the next keystroke has it)
-    let windows: Vec<crate::quick_search::Item> = crate::settings_rows::find(&crate::quick_search::fold(query), &|_| 0).into_iter().take(3).collect();
+    let windows: Vec<crate::quick_search::Item> = crate::settings_rows::find(&crate::quick_search::ParsedQuery::new(crate::quick_search::fold(query)), &|_| 0).into_iter().take(3).collect();
     if windows.is_empty() {
         crate::settings_rows::warm();
     } else {
@@ -3356,8 +3356,8 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     v.push(card(
         p,
         L::Settings,
-        t!("Ayarlar ve Geri Dönüşüm Kutusu yeni sekmede açılsın"),
-        Some(t!("Açık klasör yerinde kalır. Giriş sayfasından ya da bu iki sayfadan birinden açılınca aynı sekmede açılırlar.")),
+        t!("Ayarlar, Geri Dönüşüm Kutusu ve hyperdownload yeni sekmede açılsın"),
+        Some(t!("Açık klasör yerinde kalır. Giriş sayfasından ya da bu sayfalardan birinden açılınca aynı sekmede açılırlar.")),
         sw("pages-new-tab", p, s.pages_in_new_tab, |s, v| s.pages_in_new_tab = v),
     ));
     v.push(key_card(
@@ -4460,6 +4460,7 @@ fn backdrop_card(p: &Palette, s: &Settings) -> AnyElement {
     let control = dropdown_then("backdrop", p, shown, choices, |s, v| s.backdrop = v, |v, cx| {
         if v == BackdropPref::Glass {
             crate::settings::set_glass_no_device(false);
+            crate::settings::set_glass_card_slow(false);
             crate::glass::chosen(cx);
         }
     });
@@ -4468,6 +4469,7 @@ fn backdrop_card(p: &Palette, s: &Settings) -> AnyElement {
         match crate::settings::glass_gpu_block() {
             Some(true) => notes.push(t!("HyperGlass yalnızca ekran kartıyla çizilir. Arayüz işlemciyle çizilirken (Sistem › Performans › Çizim) yerine Akrilik kullanılır.").to_string()),
             Some(false) => notes.push(t!("Bu bilgisayarın ekran kartı HyperGlass'ı çizemiyor (Direct3D 11 gerekir); yerine Akrilik kullanılıyor. HyperGlass'ı yeniden seçmek bir kez daha dener.").to_string()),
+            None if crate::settings::glass_card_slow() => notes.push(t!("Ekran kartı HyperGlass'a şu an yetişemiyor; bir süre yerine Akrilik kullanılıyor, sonra cam yeniden denenir. Çizim yöntemi olarak ekran kartını seçerseniz (Sistem › Performans › Çizim) cam hep açık kalır.").to_string()),
             // (the theme keeps every window black, issue 45: someone looked for the glass in three places. Discord, 1.3.4)
             None if s.theme == ThemePref::Black => notes.push(t!("“Siyah (OLED)” temasında pencereler bilerek siyah kalır, HyperGlass çizilmez. Camı görmek için başka bir tema seçin.").to_string()),
             None => {}
@@ -4569,6 +4571,7 @@ fn choose_glass(preset: crate::glass_preset::Preset, cx: &mut App) {
     // (as the material list does when HyperGlass is picked: try the graphics card once more, `rf_settings::glass_gpu`)
     if preset == crate::glass_preset::Preset::Everywhere {
         crate::settings::set_glass_no_device(false);
+        crate::settings::set_glass_card_slow(false);
     }
     settings::update(cx, |s| crate::glass_preset::apply(s, preset));
     // (the Dock's glass needs the graphics card too)

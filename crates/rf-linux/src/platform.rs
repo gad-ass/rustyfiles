@@ -1670,6 +1670,40 @@ pub mod fastcopy {
     }
     impl std::error::Error for ItemsGone {}
 
+    /// A drive that went away while a job ran, as on Windows (never made here yet).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Side {
+        Source,
+        Destination,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct Disconnected {
+        pub side: Side,
+        pub at: PathBuf,
+        pub done: usize,
+        pub left: usize,
+        pub job: Option<Interrupted>,
+    }
+    impl std::fmt::Display for Disconnected {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{} was disconnected; {} files done, {} left", self.at.display(), self.done, self.left)
+        }
+    }
+    impl std::error::Error for Disconnected {}
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct OtherDrive {
+        pub side: Side,
+        pub at: PathBuf,
+    }
+    impl std::fmt::Display for OtherDrive {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{} is not what the job started with; the job is kept", self.at.display())
+        }
+    }
+    impl std::error::Error for OtherDrive {}
+
     pub fn on_wsl(_p: &Path) -> bool { false }
     pub fn set_journal_dir(_dir: PathBuf) {}
     pub fn interrupted() -> Vec<Interrupted> { Vec::new() }
@@ -2102,6 +2136,8 @@ pub mod fileinfo {
             accessed_ms: ms(meta.accessed()),
             // (Properties reads the program from here, as on Windows; a folder has none)
             opens_with: if is_dir { None } else { opens_with(path) },
+            // (the boxes of Properties' Attributes: Read-only from the permissions, Hidden from a dot in the name)
+            attrs: crate::fileattrs::of(path, &meta),
             ..Default::default()
         })
     }
@@ -2126,8 +2162,9 @@ pub mod fileinfo {
     pub fn mark_downloaded(_path: &Path, _from: &str) -> std::io::Result<()> { Ok(()) }
     pub fn unblock(_path: &Path) -> std::io::Result<()> { Ok(()) }
     pub fn set_flags(_path: &Path, _readonly: Option<bool>, _hidden: Option<bool>) -> std::io::Result<()> { Ok(()) }
-    pub fn set_attrs(_path: &Path, _set: u32, _clear: u32) -> std::io::Result<()> { Ok(()) }
-    pub fn set_attrs_tree(_dir: &Path, _set: u32, _clear: u32, _cancel: &dyn Fn() -> bool) -> std::io::Result<usize> { Ok(0) }
+    /// Read-only is the write permission of a file; Hidden, System and Archive cannot be kept here (see `fileattrs`).
+    pub fn set_attrs(path: &Path, set: u32, clear: u32) -> std::io::Result<()> { crate::fileattrs::set(path, set, clear) }
+    pub fn set_attrs_tree(dir: &Path, set: u32, clear: u32, cancel: &dyn Fn() -> bool) -> std::io::Result<usize> { crate::fileattrs::set_tree(dir, set, clear, cancel) }
     pub fn set_compressed(_path: &Path, _on: bool) -> std::io::Result<()> { Ok(()) }
     pub fn set_encrypted(_path: &Path, _on: bool) -> std::io::Result<()> { Ok(()) }
     pub fn volume_caps(_path: &Path) -> (bool, bool) { (false, false) }
@@ -3097,6 +3134,10 @@ pub mod git {
             .current_dir(root)
             .env("GIT_OPTIONAL_LOCKS", "0")
             .env("GIT_TERMINAL_PROMPT", "0")
+            // Keep Git's messages in English (branch counts, checkout conflicts, unmerged branch checks, progress lines) without changing character encoding.
+            .env("LC_MESSAGES", "C")
+            .env_remove("LC_ALL")
+            .env_remove("LANGUAGE")
             .env_remove("GIT_CONFIG")
             .stdin(Stdio::null());
         Ok(c)
@@ -3317,6 +3358,47 @@ pub mod git {
             if let Some(&s @ (FileState::Untracked | FileState::Ignored)) = status.files.get(a) {
                 return Some(s);
             }
+        }
+        status.dirs.get(&child).copied()
+    }
+
+    /// What every child of one listed folder shares, worked out once for the folder instead of
+    /// once per row: the folder's repo-relative path, and the untracked / ignored state its
+    /// children inherit when the folder is, or lies inside, a collapsed untracked / ignored
+    /// folder. A row then costs one join and at most two map lookups (its own entry, then the
+    /// folder aggregate), where asking [`state_for_child`] per row also re-derived the relative
+    /// path and hashed the child and every ancestor of it again, every frame.
+    pub struct ChildStates {
+        rel: Option<PathBuf>,
+        inherited: Option<FileState>,
+    }
+
+    /// The shared half of [`state_for_child`] for the children of `dir`; pair with
+    /// [`state_for_child_in`] for each entry name in it.
+    pub fn child_states(status: &GitStatus, dir: &Path) -> ChildStates {
+        let rel = rel_to(&status.root, dir);
+        // Inside a collapsed untracked / ignored folder? The nearest such ancestor of the
+        // folder itself (the folder included) is what every child inherits.
+        let inherited = rel.as_deref().and_then(|rel| {
+            rel.ancestors()
+                .take_while(|a| !a.as_os_str().is_empty())
+                .find_map(|a| match status.files.get(a) {
+                    Some(&s @ (FileState::Untracked | FileState::Ignored)) => Some(s),
+                    _ => None,
+                })
+        });
+        ChildStates { rel, inherited }
+    }
+
+    /// [`state_for_child`] for an entry `name` (a single entry name, as listed) in the folder
+    /// `children` was made for.
+    pub fn state_for_child_in(status: &GitStatus, children: &ChildStates, name: &str) -> Option<FileState> {
+        let child = children.rel.as_deref()?.join(name);
+        if let Some(&s) = status.files.get(&child) {
+            return Some(s);
+        }
+        if let Some(s) = children.inherited {
+            return Some(s);
         }
         status.dirs.get(&child).copied()
     }
@@ -3980,6 +4062,24 @@ u UU N... 100644 100644 100644 100644 a b c conflict.txt\0";
             std::fs::remove_dir_all(&d).unwrap();
             std::fs::remove_dir_all(&bare).unwrap();
             std::fs::remove_dir_all(&parent).unwrap();
+        }
+
+        #[test]
+        fn git_commands_ask_git_for_english_messages() {
+            let cmd = git_base(Path::new(".")).unwrap();
+            let envs: Vec<(&std::ffi::OsStr, Option<&std::ffi::OsStr>)> = cmd.get_envs().collect();
+            assert!(
+                envs.contains(&(std::ffi::OsStr::new("LC_MESSAGES"), Some(std::ffi::OsStr::new("C")))),
+                "LC_MESSAGES is C so git prints English",
+            );
+            assert!(
+                envs.contains(&(std::ffi::OsStr::new("LC_ALL"), None)),
+                "LC_ALL is removed so it cannot override LC_MESSAGES",
+            );
+            assert!(
+                envs.contains(&(std::ffi::OsStr::new("LANGUAGE"), None)),
+                "LANGUAGE is removed so GNU gettext cannot override LC_MESSAGES",
+            );
         }
     }
 }
@@ -5306,6 +5406,17 @@ pub mod openrules {
     pub fn open_in_order(path: &Path, _key: rf_core::sort::SortKey, _ascending: bool) -> anyhow::Result<Opened> {
         open(path)
     }
+    /// [`open`], for a file opened outside a folder's list (quick search, DirectLook): it goes to the recent items, a program does not.
+    pub fn open_and_note(path: &Path) -> anyhow::Result<Opened> {
+        let opened = open(path)?;
+        let program = starts_directly(path) || rf_core::openrules::ext_of(path).is_some_and(|ext| rf_core::openrules::runs_by_itself(&ext));
+        if !program && !path.starts_with(std::env::temp_dir()) {
+            crate::recent::note(path);
+        }
+        Ok(opened)
+    }
+    /// Nothing to do here: "Open with" already records the file on Linux ([`open_in`], `openwith::invoke`).
+    pub fn note_opened(_path: &Path) {}
     /// Starts `program` with the file as its argument, in the file's folder (what "Open with" does for a program the user chose).
     /// The file goes over as one argument of its own, not through a quoted command line: a name may hold a quote.
     pub fn open_in(program: &str, file: &Path) -> anyhow::Result<()> {
