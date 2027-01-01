@@ -237,16 +237,6 @@ pub struct Sweep {
 }
 
 impl Sweep {
-    /// The same front seen from a window whose corner is `by` px further along the axis.
-    pub fn moved(self, by: f32) -> Self {
-        Self { from: self.from - by, ..self }
-    }
-
-    /// The same front with the two sides exchanged: what comes with the one goes with the other.
-    pub fn turned(self) -> Self {
-        Self { clear: self.full, full: self.clear, ..self }
-    }
-
     /// How much of the glass is there at `at`, as the shader has it.
     pub fn at(self, at: f32) -> f32 {
         let t = (((at - self.from).abs() - self.clear) / (self.full - self.clear)).clamp(0.0, 1.0);

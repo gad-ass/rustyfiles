@@ -673,7 +673,7 @@
     {
       "id": "brimsy",
       "name": "Brimsy",
-      "version": "0.11.2",
+      "version": "0.11.3",
       "license": "MIT",
       "by": "community",
       "author": "LucasDelcloo",
@@ -681,18 +681,18 @@
       "source": "https://github.com/LucasDelcloo/brimsy",
       "files": {
         "x64": {
-          "url": "https://github.com/LucasDelcloo/brimsy/releases/download/v0.11.2/brimsy-0.11.2-x64.zip",
-          "sha256": "cd71ef24582eeaf380687aabfbf18eaa5ae580055a1ab4985eefb2448e322842",
-          "size": 3204423
+          "url": "https://github.com/LucasDelcloo/brimsy/releases/download/v0.11.3/brimsy-0.11.3-x64.zip",
+          "sha256": "d46f5ced97f2142b9a4ef0778da8cf8fb1cb1aca1d27f9bf27488dd8ef8d400c",
+          "size": 3270259
         },
         "arm64": {
-          "url": "https://github.com/LucasDelcloo/brimsy/releases/download/v0.11.2/brimsy-0.11.2-arm64.zip",
-          "sha256": "54686e321567f11dd75cce768ac89939272cf2e67e6c33323884a9ce0fb246e8",
-          "size": 2984895
+          "url": "https://github.com/LucasDelcloo/brimsy/releases/download/v0.11.3/brimsy-0.11.3-arm64.zip",
+          "sha256": "8e92cec29b40a501d1fac342bd13602b353779a164f176466ef785814da06dcb",
+          "size": 3044796
         }
       },
       "uninstall": "--uninstall",
-      "icon": "https://github.com/LucasDelcloo/brimsy/releases/download/v0.11.2/brimsy-256.png",
+      "icon": "https://github.com/LucasDelcloo/brimsy/releases/download/v0.11.3/brimsy-256.png",
       "summary": "A living notch with mascots: music and lyrics, clipboard, timers, to-dos, a file shelf, system HUDs and what your AI helpers are doing",
       "description": "A notch at the top edge of the screen that opens when you hover it. Music shows the cover, controls, volume and synced lyrics, looked up on LRCLIB only when you open them. A video, also one in the browser, shows its thumbnail, 10 seconds back and forward and a button that brings its window to the front. The clipboard history keeps the text and the images you copy, with pins; copies that password managers mark as private are never recorded, and it is gone when Brimsy closes unless you choose to keep it. There is a Pomodoro timer, a water reminder, to-dos with a month planner, a shelf where you drop files to carry them and where new downloads land until you switch that off, the battery of your wireless devices, and HUDs for volume, brightness, Caps Lock and keyboard language. Ten mascots can live on the closed notch, in the colors and with the names you give them. Connect Claude Code, Codex, Cursor, GitHub Copilot or another AI helper in its Settings, and a mascot shows what each one is doing and tells you when it is done or needs you. An Agents page, off until you turn it on, shows how full their conversations are, the limits of your plan and the tokens used. If you switch it on, the top row of the open notch is a taskbar with Start, a search field, the system icons, a clock and the notifications, and the network, sound, battery and calendar open right in the notch. App notifications can appear there too: that keeps the Do not disturb of Windows on until you switch it off, close Brimsy or remove it. It hides while a program is full screen. It follows the theme, colors, font, text size, backdrop and language of rustyfiles at once; with HyperGlass, its Settings window is drawn with it. Nothing leaves the PC but the lyrics lookups and, if you switch them on, fetching the calendars whose address you add and Claude Code asking for its own limits. Brimsy runs without administrator rights; only turning the 80 % charge limit of some Acer laptops on or off asks for them, each time. In English, Spanish, Dutch, German, French and Simplified Chinese.",
       "usage": "Install it, then Open it. The first time it asks, on the notch, whether to start with Windows; nothing is set until you answer. Hover the top edge of the screen; the wheel, a two-finger swipe or the dots change pages. Open again (or run brimsy.exe --settings) for Settings; brimsy.exe --quit closes it. Pressing Open after an update replaces the running version. It never updates itself: rustyfiles does. Remove also takes away its start with Windows and its links to AI helpers. Settings and data stay in %APPDATA%\\Brimsy.",
@@ -1692,7 +1692,7 @@
     {
       "id": "rustymeter",
       "name": "RustyMeter",
-      "version": "0.2.3",
+      "version": "0.2.4",
       "license": "MIT",
       "by": "community",
       "author": "ELJoOker2004",
@@ -1700,19 +1700,20 @@
       "experimental": true,
       "files": {
         "x64": {
-          "url": "https://github.com/ELJoOker2004/rustymeter/releases/download/v0.2.3/rustymeter-0.2.3-x64.zip",
-          "sha256": "042e2647b39c9f13df95fbb7b45b6247603a8a3d90aa70515393112aaf1ba863",
-          "size": 4246809
+          "url": "https://github.com/ELJoOker2004/rustymeter/releases/download/v0.2.4/rustymeter-0.2.4-x64.zip",
+          "sha256": "d936cf0b90bff4595d26c160aa717e5a8cbd192e69e4e02578f316a23f2605d8",
+          "size": 4275286
         }
       },
       "uninstall": "--uninstall",
       "summary": "Arrange clocks, weather, media controls and system graphs on your desktop.",
       "description": "Choose from ten widgets, including the four Mond widgets. Customize each one in the live editor or import supported Rainmeter skins as editable copies. Rainmeter is optional. The screenshots use fonts from a local Mond installation. Without them the same clock uses Windows fonts.\n\nWeather sends your city search and the selected location's coordinates to Open-Meteo. The imported illustro search opens Google when you press Enter. The Welcome links open Rainmeter sites in your browser. Starting at sign-in is off by default.",
-      "usage": "Press Open, then Arrange to move and resize widgets. Use Settings & layouts to manage sign-in or restore Rainmeter. Remove stops RustyMeter and clears its startup entry. It restores a saved Rainmeter shortcut if the destination is free and keeps layouts in %APPDATA%\\RustyMeter.",
-      "icon": "https://github.com/ELJoOker2004/rustymeter/releases/download/v0.2.3/moon.ico",
+      "usage": "Press Open, then Arrange to move and resize widgets. In Position, use Show on to mirror a widget on all displays or just the ones you choose. Use Settings & layouts to manage sign-in or restore Rainmeter. Remove stops RustyMeter and clears its startup entry. It restores a saved Rainmeter shortcut if the destination is free and keeps layouts in %APPDATA%\\RustyMeter.",
+      "icon": "https://github.com/ELJoOker2004/rustymeter/releases/download/v0.2.4/moon.ico",
       "screenshots": [
-        "https://raw.githubusercontent.com/ELJoOker2004/rustymeter/v0.2.3/docs/editor-dark.png",
-        "https://raw.githubusercontent.com/ELJoOker2004/rustymeter/v0.2.3/docs/editor-light.png"
+        "https://raw.githubusercontent.com/ELJoOker2004/rustymeter/v0.2.4/docs/editor-dark.png",
+        "https://raw.githubusercontent.com/ELJoOker2004/rustymeter/v0.2.4/docs/editor-light.png",
+        "https://raw.githubusercontent.com/ELJoOker2004/rustymeter/v0.2.4/docs/displays.png"
       ]
     },
     {

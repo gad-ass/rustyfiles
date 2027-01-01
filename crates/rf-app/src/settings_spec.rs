@@ -431,7 +431,6 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("dock_backdrop_always", Some(DockLook), Top),
     p("dock_unified", Some(DockLook), Top),
     p("dock_maximized_backdrop", Some(DockLook), Top),
-    p("dock_bar_change", Some(DockLook), Child),
     p("dock_bar_app_theme", Some(DockLook), Child),
     p("dock_bar_no_islands", Some(DockLook), Child),
     p("dock_window_titles", Some(DockLook), Child),

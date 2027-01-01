@@ -1185,8 +1185,6 @@ fn glass_effects_sanitized_clamps_and_canonicalizes_blur_under() {
 fn a_sweep_shows_the_glass_up_to_its_front() {
     let s = Sweep { from: 0.0, clear: 200.0, full: 100.0, vertical: false };
     assert_eq!([0.0, 100.0, 150.0, 200.0, 300.0].map(|x| s.at(x)), [1.0, 1.0, 0.5, 0.0, 0.0]);
-    assert_eq!([0.0, 150.0, 300.0].map(|x| s.turned().at(x)), [0.0, 0.5, 1.0], "what comes with the one goes with the other");
-    assert_eq!(s.moved(50.0).at(100.0), s.at(150.0), "seen from a window 50 px further along");
     let unusable = [Sweep { full: 200.0, ..s }, Sweep { from: f32::NAN, ..s }, Sweep { clear: f32::INFINITY, ..s }];
     assert!(unusable.into_iter().all(|s| GlassEffects { sweep: Some(s), ..Default::default() }.sanitized() == GlassEffects::default()));
 
