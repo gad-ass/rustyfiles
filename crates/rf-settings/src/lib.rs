@@ -1848,6 +1848,8 @@ pub struct Settings {
     pub icon_theme: IconThemePref,
     /// Folder name of a freedesktop pack under `%APPDATA%\rustyfiles\icon-themes` (empty = none).
     pub icon_theme_pack: String,
+    /// HyperGlass icons: the folders on rustyfiles' own desktop are drawn as glass over the wallpaper.
+    pub hyperglass_icons: bool,
     /// The icons of the interface itself: buttons, menus, Settings.
     pub interface_icons: InterfaceIcons,
     pub animations: AnimPref,
@@ -3390,6 +3392,7 @@ impl Default for Settings {
             icon_theme: IconThemePref::Windows,
             interface_icons: InterfaceIcons::Lucide,
             icon_theme_pack: String::new(),
+            hyperglass_icons: false,
             animations: AnimPref::System,
             selection_fade_ms: default_selection_fade_ms(),
             folder_animations: FolderAnimPref::Off,
