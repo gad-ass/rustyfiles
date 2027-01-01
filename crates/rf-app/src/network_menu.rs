@@ -22,6 +22,12 @@ pub fn ftp_address(target: &Path) -> Option<PathBuf> {
     (!rest.is_empty()).then(|| PathBuf::from(format!("{scheme}://{rest}")))
 }
 
+/// Whether `p` is a whole FTP or SFTP server (`ftp://host:2221/`), with nothing in it named. Deleting that deletes everything the server
+/// lets the user delete (issue 8853). `Path::parent` does not tell it: it takes `ftp:` for the folder above. Pure.
+pub fn is_server_root(p: &Path) -> bool {
+    ftp_address(p).is_some_and(|url| url.to_string_lossy().split_once("://").is_some_and(|(_, rest)| !rest.trim_end_matches('/').contains('/')))
+}
+
 /// The FTP connections the user has: the network locations that point at an FTP site, then the FTP folders pinned in the sidebar,
 /// each once. (name to show, address to open). The name never carries a password. Pure.
 pub fn ftp_connections(shortcuts: &[(String, PathBuf)], pins: &[PathBuf]) -> Vec<(String, PathBuf)> {
@@ -59,6 +65,16 @@ mod tests {
         assert_eq!(ftp_address(Path::new(r"C:\ftp")), None);
         assert_eq!(ftp_address(Path::new("https://host/x")), None);
         assert_eq!(ftp_address(Path::new("ftp://")), None);
+    }
+
+    #[test]
+    fn a_whole_server_is_told_from_a_folder_on_it() {
+        for root in ["ftp://192.0.2.1:2221/", "ftp://host", r"ftp:\\host\", "sftp://u@host:22/", "FTPS://host//"] {
+            assert!(is_server_root(Path::new(root)), "{root}");
+        }
+        for inside in ["ftp://host/pub", "ftp://host/pub/", "sftp://u@host:22/home", r"\\server\share", r"C:\ftp"] {
+            assert!(!is_server_root(Path::new(inside)), "{inside}");
+        }
     }
 
     #[test]

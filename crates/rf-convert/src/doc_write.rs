@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::{Cursor, Read as _, Write as _};
 
-use crate::doc::{Block, Document, Image, Span};
+use crate::doc::{Block, Document, Image, Level, Span};
 use crate::doc_read::base64_encode;
 use crate::text::{escape_html, page};
 
@@ -24,7 +24,7 @@ fn plain_spans(spans: &[Span]) -> String {
     // (a link with a bold word in it is several spans: its address stands once, after the last of them)
     let mut words = String::new();
     for (i, s) in spans.iter().enumerate() {
-        out.push_str(&s.text);
+        out.push_str(&s.level.signs(&s.text));
         let Some(url) = &s.link else { continue };
         words.push_str(&s.text);
         if spans.get(i + 1).is_some_and(|next| next.link == s.link) {
@@ -96,14 +96,7 @@ fn txt_lines(blocks: &[Block], pictures: &mut usize, tight: bool) -> Vec<String>
 // ---------------------------------------------------------------------------------------------------------------------------
 
 fn md_escape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 8);
-    for c in text.chars() {
-        if matches!(c, '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '|' | '~' | '&') {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-    out
+    crate::text::escape_markdown(text)
 }
 
 /// A line's start that would make it a heading, a list item, a rule or a quote, escaped.
@@ -120,6 +113,15 @@ fn md_escape_start(line: &str) -> String {
     };
     let pad = if lead >= 4 { pad.replace(' ', "&#32;") } else { pad.to_string() };
     format!("{pad}{rest}")
+}
+
+/// Text above or below the line in HTML's tags, which Markdown takes too.
+fn level_tag(level: Level, text: String) -> String {
+    match level {
+        Level::Line => text,
+        Level::Above => format!("<sup>{text}</sup>"),
+        Level::Below => format!("<sub>{text}</sub>"),
+    }
 }
 
 /// One span as Markdown; `before` and `after` are the characters it stands between.
@@ -149,6 +151,8 @@ fn md_span(s: &Span, before: Option<char>, after: Option<char>) -> String {
     let sign = |c: Option<char>| c.is_some_and(|c| !c.is_alphanumeric() && !c.is_whitespace());
     let letter = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
     let (first, last) = if s.code { (Some('`'), Some('`')) } else { (core.chars().next(), core.chars().last()) };
+    // (`<sup>` and `<sub>` stand around the marks: they are between two signs)
+    let (before, after) = if s.level == Level::Line { (before, after) } else { (Some('>'), Some('<')) };
     let beside = s.link.is_none() && ((lead.is_empty() && (before == Some('*') || sign(first) && letter(before))) || (trail.is_empty() && sign(last) && letter(after)));
     if beside && (s.bold || s.italic) {
         if s.italic {
@@ -171,6 +175,7 @@ fn md_span(s: &Span, before: Option<char>, after: Option<char>) -> String {
         let beside = s.link.is_none() && ((lead.is_empty() && (before == Some('~') || first && letter(before))) || (trail.is_empty() && last && letter(after)));
         body = if beside { format!("<del>{body}</del>") } else { format!("~~{body}~~") };
     }
+    body = level_tag(s.level, body);
     if let Some(url) = &s.link {
         let url = if url.contains([' ', '(', ')']) { format!("<{}>", url.replace('>', "%3E")) } else { url.clone() };
         body = format!("[{body}]({url})");
@@ -182,7 +187,11 @@ fn md_spans(spans: &[Span]) -> String {
     let mut out = String::new();
     for (i, s) in spans.iter().enumerate() {
         let after = spans.get(i + 1).and_then(|next| next.text.chars().next());
-        let piece = md_span(s, out.chars().last(), after);
+        let mut piece = md_span(s, out.chars().last(), after);
+        // (an address would take the backslash of the line break in)
+        if s.text == "\n" && crate::text::ends_in_address(&out) {
+            piece = "  \n".to_string();
+        }
         out.push_str(&piece);
     }
     out
@@ -312,6 +321,7 @@ fn html_spans(spans: &[Span]) -> String {
         if s.strike {
             t = format!("<del>{t}</del>");
         }
+        t = level_tag(s.level, t);
         if let Some(url) = s.link.as_ref().filter(|u| safe_href(u)) {
             t = format!("<a href=\"{}\">{t}</a>", escape_html(url));
         }
@@ -474,6 +484,11 @@ impl DocxOut {
         }
         if s.code {
             props.push_str("<w:sz w:val=\"20\"/>");
+        }
+        match s.level {
+            Level::Line => {}
+            Level::Above => props.push_str("<w:vertAlign w:val=\"superscript\"/>"),
+            Level::Below => props.push_str("<w:vertAlign w:val=\"subscript\"/>"),
         }
         let rpr = if props.is_empty() { String::new() } else { format!("<w:rPr>{props}</w:rPr>") };
         let mut run = String::new();
@@ -1030,6 +1045,34 @@ mod tests {
         }
         assert_eq!(first(&doc_read::markdown("~~old~~ <del>**older**</del> new\n", None)), look(&[span("old", false, true), span("older", true, true), span("new", false, false)]));
         assert_eq!(first(&doc_read::html("<p><s>a</s><strike>b</strike><del>c</del><ins>d</ins></p>", None)), look(&[span("abc", false, true), span("d", false, false)]));
+    }
+
+    #[test]
+    fn raised_and_lowered_text_keeps_its_level() {
+        let span = |t: &str, level: Level| Span { text: t.into(), level, ..Span::default() };
+        let (line, above, below) = (Level::Line, Level::Above, Level::Below);
+        let bold = |t: &str, level: Level| Span { bold: true, ..span(t, level) };
+        let spans_of = |d: &Document| match &d.blocks[0] {
+            Block::Para(s) => s.clone(),
+            other => panic!("{other:?}"),
+        };
+        for (spans, plain) in [
+            (vec![span("10", line), span("2", above), span(" m", line)], "10² m"),
+            (vec![span("H", line), span("2", below), span("O", line)], "H₂O"),
+            (vec![span("10", line), span("-3", above)], "10⁻³"),
+            (vec![span("the 1", line), span("st", above), span(" time", line)], "the 1st time"),
+            (vec![span("text", line), span("1,2", above), span(" and", line)], "text¹,² and"),
+            (vec![bold("x", line), bold("(2)", above), span("y", line)], "x⁽²⁾y"),
+            (vec![span("a", line), Span { strike: true, italic: true, ..span("2", above) }, span("b", line)], "a²b"),
+            (vec![span("a", line), Span { link: Some("https://a.com/".into()), ..span("1", above) }], "a¹ (https://a.com/)"),
+        ] {
+            let (d, notes) = (Document { blocks: vec![Block::Para(spans.clone())], ..Document::default() }, &mut Vec::new());
+            assert_eq!(txt(&d, notes), format!("{plain}\n"));
+            let md = markdown(&d, notes);
+            assert_eq!(spans_of(&doc_read::markdown(&md, None)), spans, "{md}");
+            assert_eq!(spans_of(&doc_read::html(&html(&d), None)), spans);
+            assert_eq!(spans_of(&doc_read::docx(&docx(&d, notes).unwrap()).unwrap()), spans);
+        }
     }
 
     #[test]
