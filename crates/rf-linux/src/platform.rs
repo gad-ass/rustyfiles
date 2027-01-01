@@ -2102,6 +2102,8 @@ pub mod fileinfo {
             accessed_ms: ms(meta.accessed()),
             // (Properties reads the program from here, as on Windows; a folder has none)
             opens_with: if is_dir { None } else { opens_with(path) },
+            // (the boxes of Properties' Attributes: Read-only from the permissions, Hidden from a dot in the name)
+            attrs: crate::fileattrs::of(path, &meta),
             ..Default::default()
         })
     }
@@ -2126,8 +2128,9 @@ pub mod fileinfo {
     pub fn mark_downloaded(_path: &Path, _from: &str) -> std::io::Result<()> { Ok(()) }
     pub fn unblock(_path: &Path) -> std::io::Result<()> { Ok(()) }
     pub fn set_flags(_path: &Path, _readonly: Option<bool>, _hidden: Option<bool>) -> std::io::Result<()> { Ok(()) }
-    pub fn set_attrs(_path: &Path, _set: u32, _clear: u32) -> std::io::Result<()> { Ok(()) }
-    pub fn set_attrs_tree(_dir: &Path, _set: u32, _clear: u32, _cancel: &dyn Fn() -> bool) -> std::io::Result<usize> { Ok(0) }
+    /// Read-only is the write permission of a file; Hidden, System and Archive cannot be kept here (see `fileattrs`).
+    pub fn set_attrs(path: &Path, set: u32, clear: u32) -> std::io::Result<()> { crate::fileattrs::set(path, set, clear) }
+    pub fn set_attrs_tree(dir: &Path, set: u32, clear: u32, cancel: &dyn Fn() -> bool) -> std::io::Result<usize> { crate::fileattrs::set_tree(dir, set, clear, cancel) }
     pub fn set_compressed(_path: &Path, _on: bool) -> std::io::Result<()> { Ok(()) }
     pub fn set_encrypted(_path: &Path, _on: bool) -> std::io::Result<()> { Ok(()) }
     pub fn volume_caps(_path: &Path) -> (bool, bool) { (false, false) }
@@ -5306,6 +5309,17 @@ pub mod openrules {
     pub fn open_in_order(path: &Path, _key: rf_core::sort::SortKey, _ascending: bool) -> anyhow::Result<Opened> {
         open(path)
     }
+    /// [`open`], for a file opened outside a folder's list (quick search, DirectLook): it goes to the recent items, a program does not.
+    pub fn open_and_note(path: &Path) -> anyhow::Result<Opened> {
+        let opened = open(path)?;
+        let program = starts_directly(path) || rf_core::openrules::ext_of(path).is_some_and(|ext| rf_core::openrules::runs_by_itself(&ext));
+        if !program && !path.starts_with(std::env::temp_dir()) {
+            crate::recent::note(path);
+        }
+        Ok(opened)
+    }
+    /// Nothing to do here: "Open with" already records the file on Linux ([`open_in`], `openwith::invoke`).
+    pub fn note_opened(_path: &Path) {}
     /// Starts `program` with the file as its argument, in the file's folder (what "Open with" does for a program the user chose).
     /// The file goes over as one argument of its own, not through a quoted command line: a name may hold a quote.
     pub fn open_in(program: &str, file: &Path) -> anyhow::Result<()> {

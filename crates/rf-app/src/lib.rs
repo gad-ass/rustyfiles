@@ -180,6 +180,7 @@ mod taskbar_preview;
 #[cfg(windows)]
 mod update_splash;
 mod shelf_view;
+mod start_crashes;
 mod status_center;
 mod stopped_drives;
 mod usb_hotkey;
@@ -344,6 +345,7 @@ pub(crate) fn install_panic_log() {
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         rf_win::handover::trace("panic (see crash.log)");
+        start_crashes::on_panic();
         if let Some(dir) = crate::settings::app_dir() {
             let _ = std::fs::create_dir_all(&dir);
             let bt = std::backtrace::Backtrace::force_capture();
@@ -2073,6 +2075,13 @@ pub fn main() {
                 }
                 #[cfg(windows)]
                 rf_win::default_fm::heal_menu_entry(&me.display().to_string(), t!("rustyfiles'ta aç"), rf_win::default_fm::CLASSES);
+                #[cfg(windows)]
+                if !rf_win::package::is_packaged()
+                    && let Some(guard) = rf_win::shell_switch::guard_next_to(&me)
+                    && rf_win::shell_switch::heal(&guard)
+                {
+                    log::warn!("shell switch re-registered to {}", guard.display());
+                }
             }
         }
         // Open/Save dialogs: a registration of another build is pointed at this one's copy, one whose DLL is gone is removed

@@ -759,7 +759,12 @@ impl DesktopView {
                 }
                 // read-only: no; into the Public Desktop: no; the Public Desktop's own files are copied, never moved out
                 match verdict {
-                    Ok(kind) => crate::workspace::transfer_dropped(cx, kind, sources, dest, |_, _| {}),
+                    Ok(_) => {
+                        let default = crate::ops::drop_transfer(&sources, &dest, ctrl, shift);
+                        for (kind, files) in policy::parts_of_drop(default, sources, self.public_dir().as_deref()) {
+                            crate::workspace::transfer_dropped(cx, kind, files, dest.clone(), |_, _| {});
+                        }
+                    }
                     Err(why) => self.refuse(why, cx),
                 }
             }
@@ -964,8 +969,13 @@ fn give_to_program(program: PathBuf, files: Vec<PathBuf>, rules: FolderRules, cx
             }
             let default = crate::ops::drop_transfer(&files_for_folder, &dest, rules.ctrl, rules.shift);
             match policy::into_folder(rules.read_only, rules.sources_public, dest_public, default) {
-                Ok(kind) => {
-                    cx.update(|cx| crate::status_center::transfer(cx, kind, files_for_folder, dest));
+                Ok(_) => {
+                    let parts = policy::parts_of_drop(default, files_for_folder, rules.public_dir.as_deref());
+                    cx.update(|cx| {
+                        for (kind, files) in parts {
+                            crate::status_center::transfer(cx, kind, files, dest.clone());
+                        }
+                    });
                 }
                 Err(why) => {
                     let _ = this.update(cx, |v, cx| v.refuse(why, cx));
