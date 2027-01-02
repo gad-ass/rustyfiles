@@ -156,11 +156,9 @@ impl SettingsExt for Settings {
             gpui_platform_windows::hybrid::set_mode(renderer_mode(self.renderer, crate::background::DOCK_PROCESS.load(Ordering::Relaxed)));
         }
         // HyperGlass is the graphics card's: with the CPU renderer chosen the Glass backdrop shows as Acrylic (`rf_settings::glass_gpu`)
-        let cpu = match env_renderer_pref() {
-            Some(p) => p == RendererPref::Cpu,
-            None => self.renderer == RendererPref::Cpu,
-        };
-        set_glass_cpu_renderer(cpu);
+        let renderer = env_renderer_pref().unwrap_or(self.renderer);
+        set_glass_cpu_renderer(renderer == RendererPref::Cpu);
+        set_glass_card_chosen(renderer == RendererPref::Gpu);
     }
 
     fn apply_text_size(&self) {
@@ -338,7 +336,7 @@ pub(crate) fn window_theme_changed(old: &Settings, new: &Settings) -> bool {
 
 /// Whether the files' icons come from somewhere else now, so that every picture made is a wrong one. Another light or dark theme is not
 /// that: Windows' icons and the thumbnails are the same in both, and an icon pack's pictures are kept per appearance.
-fn icon_source_changed(old: &Settings, new: &Settings) -> bool {
+pub(crate) fn icon_source_changed(old: &Settings, new: &Settings) -> bool {
     new.icon_theme != old.icon_theme || new.icon_theme_pack != old.icon_theme_pack || new.theme_folder != old.theme_folder
 }
 
@@ -417,19 +415,27 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut Settings)) {
     });
     // (Ferry follows its settings: started, stopped, started anew, or shown to others differently)
     crate::ferry::apply(cx);
-    if icon_pack_changed || theme_changed {
+    follow_icon_source(icon_pack_changed, theme_changed, cx);
+    // (the material, HyperGlass' values and the language are in the add-ons' look too)
+    crate::addon_look::refresh(cx);
+    cx.refresh_windows();
+}
+
+/// The files' icons come from somewhere else (`source`), or the app went light or dark (`theme`): what was made before is forgotten.
+///
+/// The Dock's process, which draws our desktop, calls this too when it reads the settings again. It did not, and kept its pictures:
+/// a desktop icon stayed the old one at the size it had been drawn at, while every other size showed the new icon theme.
+pub(crate) fn follow_icon_source(source: bool, theme: bool, cx: &mut App) {
+    if source || theme {
         // A newly installed pack must be visible without a restart, and a system-theme switch must pick the other variant.
         crate::icon_theme::clear_caches();
     }
-    if icon_pack_changed {
+    if source {
         // (not for another theme alone: every row drew our placeholder icon until its own was made again)
         crate::image_cache::clear_for_pack_change(cx);
         crate::icon_theme::refresh_packs();
         prewarm_icon_pack(cx);
     }
-    // (the material, HyperGlass' values and the language are in the add-ons' look too)
-    crate::addon_look::refresh(cx);
-    cx.refresh_windows();
 }
 
 /// Bookkeeping only (`starts`, `first_start_ms`): what no window draws and no side effect reads. It goes into the global and to the
@@ -464,11 +470,12 @@ fn flip_in(s: &mut Settings, stale: bool, on: bool, set: fn(&mut Settings, bool)
 /// written once the changes have settled (the pane resize does the same), so a drag is not hundreds of writes.
 pub fn update_live(cx: &mut App, f: impl FnOnce(&mut Settings)) {
     static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let old = cx.global::<Settings>().clone();
+    // Only the theme is compared below, so keep that one small value instead of cloning all settings on every step of a drag.
+    let old_theme = cx.global::<Settings>().theme;
     cx.update_global::<Settings, _>(|s, _| f(s));
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     cx.global::<Settings>().apply_side_effects();
-    let look_changed = old.theme != cx.global::<Settings>().theme;
+    let look_changed = old_theme != cx.global::<Settings>().theme;
     if look_changed {
         apply_window_theme(cx);
         crate::icon_theme::clear_caches();

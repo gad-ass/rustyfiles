@@ -478,10 +478,13 @@ fn flatten(dir: &std::path::Path, t: &fileops::Tracker, rec: &mut Flattened) -> 
         if stopped() {
             return Ok(false);
         }
-        for e in std::fs::read_dir(exact(&d))?.flatten() {
+        for e in std::fs::read_dir(exact(&d))? {
             if stopped() {
                 return Ok(false);
             }
+            // an entry that cannot be read is not skipped: flattening past it reported
+            // success with that file still in its subfolder
+            let e = e?;
             let p = d.join(e.file_name());
             let ft = e.file_type()?;
             if ft.is_dir() && !ft.is_symlink() {
@@ -493,6 +496,13 @@ fn flatten(dir: &std::path::Path, t: &fileops::Tracker, rec: &mut Flattened) -> 
         }
     }
     let total = files.len() as u32;
+    // The names already at the top, read once: probing the disk for every number tried made many
+    // same-named files cost a metadata call per name already taken. A link that leads nowhere is
+    // in the listing all the same, so its name still counts as taken.
+    let name_key = |name: &str| if cfg!(windows) { name.to_lowercase() } else { name.to_string() };
+    let mut taken: std::collections::HashSet<String> = std::fs::read_dir(exact(dir))
+        .map(|entries| entries.flatten().map(|e| name_key(&e.file_name().to_string_lossy())).collect())
+        .unwrap_or_default();
     for (i, f) in files.iter().enumerate() {
         if stopped() {
             return Ok(false);
@@ -505,11 +515,16 @@ fn flatten(dir: &std::path::Path, t: &fileops::Tracker, rec: &mut Flattened) -> 
             _ => (name.clone(), String::new()),
         };
         let mut n = 2;
-        // (a link that leads nowhere has its name all the same, and a rename would replace it)
-        while std::fs::symlink_metadata(exact(&dest)).is_ok() {
-            dest = dir.join(format!("{stem} ({n}){ext}"));
+        let mut dest_name = name.clone();
+        // One disk check per file stays, for a name that appeared since the listing was read: if it
+        // is taken after all, the search moves to the next number instead of replacing it.
+        while taken.contains(&name_key(&dest_name)) || std::fs::symlink_metadata(exact(&dest)).is_ok() {
+            taken.insert(name_key(&dest_name));
+            dest_name = format!("{stem} ({n}){ext}");
+            dest = dir.join(&dest_name);
             n += 1;
         }
+        taken.insert(name_key(&dest_name));
         if stopped() {
             return Ok(false);
         }
@@ -518,13 +533,22 @@ fn flatten(dir: &std::path::Path, t: &fileops::Tracker, rec: &mut Flattened) -> 
     }
     // deepest first: a folder is empty once its children are gone
     dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+    let mut left = None;
     for d in dirs {
         if stopped() {
             return Ok(false);
         }
-        if std::fs::remove_dir(exact(&d)).is_ok() {
-            rec.removed.push(d);
+        match std::fs::remove_dir(exact(&d)) {
+            Ok(()) => rec.removed.push(d),
+            // already gone is the state flatten wanted; anything else, a folder that is
+            // not empty above all, is a failure and not a finished flatten (told once the other
+            // emptied folders are gone too)
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => left = left.or(Some(e)),
         }
+    }
+    if let Some(e) = left {
+        return Err(e.into());
     }
     (t.on_progress)(total, total, None);
     Ok(true)
@@ -948,10 +972,17 @@ impl FolderView {
         .detach();
     }
 
-    /// Delete in a shell folder (a phone's): there is no recycle bin there, so it is for good, after asking; Windows' engine does it.
-    fn delete_in_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Deletes items in a shell folder. When every selected item has a file-system path (for example a saved `.search-ms`
+    /// search), it uses the regular delete path so normal Delete can go to the Recycle Bin (issue #8911). Items with no
+    /// file-system path (a phone over USB) stay on the permanent device delete path through Windows' engine.
+    fn delete_in_shell(&mut self, permanent: bool, window: &mut Window, cx: &mut Context<Self>) {
         let items = self.selection_shell();
         if items.is_empty() {
+            return;
+        }
+        if let Some(paths) = shell_fs_paths(&items) {
+            let gone: std::collections::HashSet<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+            self.delete_paths_then(paths, permanent, Some((cx.entity().downgrade(), gone)), window, cx);
             return;
         }
         let what = if items.len() == 1 { format!("\"{}\"", items[0].name) } else { crate::i18n::items(items.len()) };
@@ -1296,7 +1327,7 @@ impl FolderView {
             return;
         }
         if self.shell_dest().is_some() {
-            self.delete_in_shell(window, cx);
+            self.delete_in_shell(permanent, window, cx);
             return;
         }
         if !permanent && matches!(self.location(), rf_core::Location::Downloads) {
@@ -1326,6 +1357,10 @@ impl FolderView {
     /// Deletes `paths` the way the selection is deleted (the same question first, the same Status Center work). The sidebar's
     /// folder menu uses it for the folder it was opened on (issue 53).
     pub fn delete_paths(&mut self, paths: Vec<PathBuf>, permanent: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.delete_paths_then(paths, permanent, None, window, cx);
+    }
+
+    fn delete_paths_then(&mut self, paths: Vec<PathBuf>, permanent: bool, after: Option<ShellDeleteAfter>, window: &mut Window, cx: &mut Context<Self>) {
         if paths.is_empty() {
             return;
         }
@@ -1374,11 +1409,12 @@ impl FolderView {
         // Total Commander's question (Settings → `tc_confirm_ops`) stands in for the app's own: the items listed, and where they go
         if self.tc_on && cx.global::<crate::settings::Settings>().tc_confirm_ops {
             let listed = paths.clone();
-            crate::tc_confirm::show_delete(&listed, permanent, move |cx| crate::status_center::delete(cx, paths.clone(), permanent), window, cx);
+            let after = after.clone();
+            crate::tc_confirm::show_delete(&listed, permanent, move |cx| crate::status_center::delete_then(cx, paths.clone(), permanent, after_delete(after.clone())), window, cx);
             return;
         }
         if !ask {
-            crate::status_center::delete(cx, paths, permanent);
+            crate::status_center::delete_then(cx, paths, permanent, after_delete(after));
             return;
         }
         let what = if paths.len() == 1 {
@@ -1398,7 +1434,7 @@ impl FolderView {
             Some(msg),
             vec![
                 crate::prompt::Button::new(t!("Sil"), if permanent { crate::prompt::Kind::Danger } else { crate::prompt::Kind::Primary }, move |_, _, cx| {
-                    crate::status_center::delete(cx, paths.clone(), permanent);
+                    crate::status_center::delete_then(cx, paths.clone(), permanent, after_delete(after.clone()));
                     Ok(())
                 }),
                 crate::prompt::Button::cancel(),
@@ -2817,6 +2853,63 @@ mod rename_preview_tests {
     }
 }
 
+type ShellDeleteAfter = (WeakEntity<FolderView>, std::collections::HashSet<String>);
+
+/// File-system paths of selected shell-folder items when every item has one (for example a saved `.search-ms` search
+/// whose results live on disk). Returns `None` when the selection is empty or holds a device item with no file-system
+/// path, which stays on the device delete path (issue #8911).
+fn shell_fs_paths(items: &[rf_win::shellfolder::ShellChild]) -> Option<Vec<PathBuf>> {
+    (!items.is_empty() && items.iter().all(|c| c.fs_path.is_some()))
+        .then(|| items.iter().filter_map(|c| c.fs_path.clone()).collect())
+}
+
+fn after_delete(shell: Option<ShellDeleteAfter>) -> Option<crate::status_center::OnDone> {
+    shell.map(|(view, gone)| {
+        Box::new(move |ok, cx: &mut App| {
+            let _ = view.update(cx, |v, cx| if ok { v.remove_shell_items(&gone, cx) } else { v.refresh(cx) });
+        }) as crate::status_center::OnDone
+    })
+}
+
+#[cfg(test)]
+mod shell_delete_tests {
+    use std::path::PathBuf;
+
+    use rf_win::shellfolder::ShellChild;
+
+    use super::shell_fs_paths;
+
+    fn item(name: &str, parsing: &str, fs_path: Option<&str>) -> ShellChild {
+        ShellChild {
+            name: name.into(),
+            parsing: parsing.into(),
+            is_folder: false,
+            fs_path: fs_path.map(PathBuf::from),
+            size: Some(1),
+            modified_ms: Some(1),
+            created_ms: Some(1),
+        }
+    }
+
+    #[test]
+    fn saved_search_items_with_disk_paths_use_regular_delete_routing() {
+        let first = r"C:\Users\me\CrossDevice\Phone\storage\Pictures\Screenshots\one.jpg";
+        let second = r"C:\Users\me\CrossDevice\Phone\storage\Pictures\Screenshots\two.jpg";
+        let items = [item("one.jpg", first, Some(first)), item("two.jpg", second, Some(second))];
+        assert_eq!(shell_fs_paths(&items), Some(vec![PathBuf::from(first), PathBuf::from(second)]));
+    }
+
+    #[test]
+    fn device_only_or_mixed_shell_selections_stay_on_device_delete_routing() {
+        let phone = item("IMG_1.jpg", r"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}\phone\IMG_1.jpg", None);
+        let disk_path = r"C:\Users\me\CrossDevice\Phone\storage\Pictures\one.jpg";
+        let disk = item("one.jpg", disk_path, Some(disk_path));
+        assert_eq!(shell_fs_paths(&[]), None);
+        assert_eq!(shell_fs_paths(std::slice::from_ref(&phone)), None);
+        assert_eq!(shell_fs_paths(&[phone, disk]), None);
+    }
+}
+
 #[cfg(test)]
 mod delete_ask_tests {
     use super::delete_asks;
@@ -3200,6 +3293,28 @@ mod tests {
         }
         out.sort();
         out
+    }
+
+    #[test]
+    fn a_flatten_that_leaves_a_folder_behind_reports_failure() {
+        // a file appears in the subfolder while flattening moves the collected ones out:
+        // the folder cannot be removed, and that is not a finished flatten
+        let root = std::env::temp_dir().join(format!("rf-flatten-left-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("a")).unwrap();
+        std::fs::write(root.join("a/one.txt"), b"1").unwrap();
+        let sub = root.join("a");
+        let t = fileops::Tracker::new(
+            Box::new(move |_, _, _| {
+                let _ = std::fs::write(sub.join("late.txt"), b"late");
+            }),
+            Default::default(),
+        );
+        let mut rec = Flattened::default();
+        assert!(flatten(&root, &t, &mut rec).is_err(), "the folder left behind is reported");
+        assert_eq!(rec.moves.len(), 1, "what did move is still recorded for undo");
+        assert!(root.join("a/late.txt").is_file());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
