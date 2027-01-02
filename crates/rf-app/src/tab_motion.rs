@@ -184,6 +184,8 @@ pub(super) fn leaving_tab(face: &Face, share: f32, place: (Pixels, Pixels), bg: 
         .text_color(if face.active { p.text } else { p.text_secondary })
         .when_some(bg, |d, bg| d.bg(bg))
         .opacity(share)
+        // (a second middle click on it is not one on the empty strip, which would open a new tab)
+        .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
         .when(look.roomy, |d| {
             d.child(match &face.picture {
                 Some(picture) => img(picture.clone()).size(icon::SM).flex_shrink_0().into_any_element(),
