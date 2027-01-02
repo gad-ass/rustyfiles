@@ -85,6 +85,15 @@ impl Conflict {
     pub fn mismatched(&self) -> bool {
         self.src_dir != self.dst_dir
     }
+
+    /// The answer for an engine that asks about one file at a time: [`Resolve::Newer`] by the two dates of this question.
+    pub fn settled(&self, answer: Resolve) -> Resolve {
+        match answer {
+            Resolve::Newer if self.src_time.zip(self.dst_time).is_some_and(|(from, to)| from > to) => Resolve::Replace,
+            Resolve::Newer => Resolve::Skip,
+            other => other,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -95,6 +104,8 @@ pub enum Resolve {
     /// Kept beside the one there under this name ("Copy as…", discussion 1194). A name that is taken as well, or that is not a
     /// plain name, is numbered from there as KeepBoth numbers: never a replace.
     As(String),
+    /// A folder over a folder: replace only the files in it that are newer here (issue 8997).
+    Newer,
 }
 
 /// A name that stays in the folder it is given for: not empty, no separator, no drive or stream colon, not "." or "..".
@@ -434,6 +445,7 @@ impl Plan {
     fn resolve(&mut self, answers: &[Resolve]) {
         let conflicts = std::mem::take(&mut self.conflicts);
         for ((c, mut job), r) in conflicts.into_iter().zip(answers.iter().cloned()) {
+            let r = c.settled(r);
             let mut r = if r == Resolve::Replace && c.mismatched() { Resolve::KeepBoth } else { r };
             // Two sources of one name into one destination (issue 2190): the first "replace"
             // takes the name; a second would write over it, and a move would then delete both
@@ -442,7 +454,7 @@ impl Plan {
                 r = Resolve::KeepBoth;
             }
             match r {
-                Resolve::Skip => {}
+                Resolve::Skip | Resolve::Newer => {}
                 Resolve::Replace => {
                     job.replace = true;
                     self.replaced += c.dst_size;
@@ -539,23 +551,28 @@ fn order(jobs: Vec<Job>) -> Vec<Job> {
     let mut folders: Vec<std::collections::VecDeque<Job>> = Vec::new();
     let mut at: std::collections::HashMap<PathBuf, usize> = Default::default();
     for j in small {
-        let parent = j.dst.parent().map(Path::to_path_buf).unwrap_or_default();
-        let ix = *at.entry(parent).or_insert_with(|| {
-            folders.push(Default::default());
-            folders.len() - 1
-        });
+        let parent = j.dst.parent().unwrap_or(Path::new(""));
+        let ix = match at.get(parent) {
+            Some(&ix) => ix,
+            None => {
+                let ix = folders.len();
+                folders.push(Default::default());
+                at.insert(parent.to_path_buf(), ix);
+                ix
+            }
+        };
         folders[ix].push_back(j);
     }
     let mut out = big;
-    loop {
-        let before = out.len();
-        for q in folders.iter_mut() {
-            if let Some(j) = q.pop_front() {
-                out.push(j);
-            }
+    // Only folders that still hold files take a turn. Checking every folder on every round
+    // costs rounds times folders when one folder holds most of the files.
+    let mut live: std::collections::VecDeque<usize> = (0..folders.len()).collect();
+    while let Some(ix) = live.pop_front() {
+        if let Some(j) = folders[ix].pop_front() {
+            out.push(j);
         }
-        if out.len() == before {
-            break;
+        if !folders[ix].is_empty() {
+            live.push_back(ix);
         }
     }
     out
@@ -2091,7 +2108,7 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
     let mut plan_records: Vec<&mut Vec<String>> = l.records.iter_mut().filter(|r| r[0] == "J" && r.len() == 6).collect();
     for ((i, c), answer) in at.into_iter().zip(&strangers).zip(answers) {
         let j = &mut jobs[i];
-        match answer {
+        match c.settled(answer) {
             Resolve::Skip => {
                 skipped.insert(i);
             }
@@ -2567,6 +2584,16 @@ mod leftover_tests {
 mod tests {
 
     /// Issue 938: Windows uses the faster plain copy when either end is on SMB.
+    #[test]
+    fn only_newer_is_settled_by_the_dates_of_the_question() {
+        let at = |s| Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(s));
+        let ask = |from, to| Conflict { src: "a".into(), dst: "b".into(), src_dir: true, dst_dir: true, src_size: 0, dst_size: 0, src_time: from, dst_time: to };
+        assert_eq!(ask(at(2), at(1)).settled(Resolve::Newer), Resolve::Replace);
+        assert_eq!(ask(at(1), at(1)).settled(Resolve::Newer), Resolve::Skip);
+        assert_eq!(ask(None, at(1)).settled(Resolve::Newer), Resolve::Skip);
+        assert_eq!(ask(at(1), at(2)).settled(Resolve::KeepBoth), Resolve::KeepBoth);
+    }
+
     #[test]
     fn only_what_moves_into_an_encrypted_folder_is_encrypted() {
         use super::wants_encryption;
@@ -3982,6 +4009,17 @@ mod tests {
         let jobs = vec![j("a", "1", 10), j("a", "2", 10), j("a", "3", 10), j("b", "1", 10), j("b", "2", 10), j("c", "big", 100 << 20)];
         let order: Vec<String> = order(jobs).iter().map(|j| j.dst.to_string_lossy().replace('\\', "/")).collect();
         assert_eq!(order, ["d/c/big", "d/a/1", "d/b/1", "d/a/2", "d/b/2", "d/a/3"]);
+    }
+
+    #[test]
+    fn order_keeps_the_spread_when_one_folder_holds_most_small_files() {
+        let j = |d: &str, f: &str, size: u64| Job { src: PathBuf::from(format!("s/{d}/{f}")), dst: PathBuf::from(format!("d/{d}/{f}")), size, op: Op::Copy, replace: false, resume: false };
+        let mut jobs: Vec<Job> = (1..=5).map(|n| j("a", &n.to_string(), 10)).collect();
+        for d in ["b", "c", "d", "e", "f", "g", "h", "i"] {
+            jobs.push(j(d, "1", 10));
+        }
+        let order: Vec<String> = order(jobs).iter().map(|j| j.dst.to_string_lossy().replace('\\', "/")).collect();
+        assert_eq!(order, ["d/a/1", "d/b/1", "d/c/1", "d/d/1", "d/e/1", "d/f/1", "d/g/1", "d/h/1", "d/i/1", "d/a/2", "d/a/3", "d/a/4", "d/a/5"]);
     }
 
     #[test]
