@@ -570,7 +570,7 @@ fn wait_until_running(started: Option<Instant>) -> bool {
 /// Does nothing in a side process (DirectLook, the dock itself) or when `RUSTYFILES_NO_DOCK` is set.
 pub fn sync_process(s: &Settings) {
     // (nor an Open / Save window another program opened: a helper of a few seconds starts and stops no dock, issue 1459)
-    if crate::background::side_process() || disabled_by_environment() || std::env::args().nth(1).as_deref() == Some("--pick") {
+    if crate::background::side_process() || disabled_by_environment() || crate::args().nth(1).as_deref() == Some("--pick") {
         return;
     }
     let _one_at_a_time = BUSY.lock().unwrap_or_else(|p| p.into_inner());
@@ -667,10 +667,16 @@ pub fn stop_for_update() {
     told.keys = None;
 }
 
-/// "Çıkış" (`background::quit_all`): the running dock is told to end, at once and without waiting for it (the process that asks is
-/// ending). The settings switch stays as it is, so the next start of rustyfiles brings the dock back. False when no dock answered.
+/// Exit can stop the Dock only beside Explorer. ShellAppRuntime can own the shell window
+/// while the Dock is still the only taskbar (issue 8974).
+pub(super) fn exit_allowed(mode: rf_win::shellhost::ShellMode) -> bool {
+    mode == rf_win::shellhost::ShellMode::Beside
+}
+
+/// "Çıkış" (`background::quit_all`) asks the Dock to stop beside Explorer and leaves the settings switch alone.
+/// Check the owner here too, since Exit can also come from the tray or the toolbar. True when a Dock took the message.
 pub fn stop_now() -> bool {
-    if disabled_by_environment() || !is_running() {
+    if disabled_by_environment() || !is_running() || !exit_allowed(rf_win::shellhost::mode::detect()) {
         return false;
     }
     rf_win::single_instance::send_to(APP, "stop")
@@ -837,6 +843,15 @@ pub fn start_if_wanted(s: &Settings) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exit_keeps_the_dock_when_shell_app_runtime_owns_the_shell_window() {
+        use rf_win::shellhost::mode::{Owner, decide};
+        let owner = |name: &str| Owner { class: "Progman".into(), program: name.into(), path: None, pid: 1, own_process: false };
+        assert!(!exit_allowed(decide(Some(&owner("ShellAppRuntime.exe")), r"C:\Windows")));
+        assert!(!exit_allowed(decide(None, r"C:\Windows")));
+        assert!(exit_allowed(decide(Some(&owner("explorer.exe")), r"C:\Windows")));
+    }
 
     /// Issue 1150: in a session whose shell is rustyfiles the sign-in start leaves the dock to the guard.
     #[test]
