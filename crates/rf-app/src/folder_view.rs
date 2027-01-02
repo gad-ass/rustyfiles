@@ -452,8 +452,16 @@ impl DayCtx {
     /// before 1970 (issue 2615).
     fn local(&self, ms: i64) -> Option<chrono::NaiveDateTime> {
         use chrono::TimeZone;
-        chrono::Local.timestamp_millis_opt(ms).single().filter(|_| ms != 0).map(|t| t.naive_local())
+        chrono::Local.timestamp_millis_opt(ms).single().filter(|_| ms != 0).map(|t| calendar_time(&t))
     }
+}
+
+/// The local time of `t`, or its UTC time where the zone's offset no longer fits in the calendar: `naive_local` panics in the
+/// last hours of the year 262142 east of UTC, and one file with such a date closed the program on Linux (issue 9005).
+fn calendar_time<Tz: chrono::TimeZone>(t: &chrono::DateTime<Tz>) -> chrono::NaiveDateTime {
+    use chrono::Offset;
+    let zone = chrono::Duration::seconds(t.offset().fix().local_minus_utc().into());
+    t.naive_utc().checked_add_signed(zone).unwrap_or_else(|| t.naive_utc())
 }
 
 /// "Today / yesterday / this week / last week ..." of a time, newest first.
@@ -9130,14 +9138,14 @@ impl FolderView {
             // (kept by the item's object id, size and time: a refresh of the folder keeps it, see `image_cache::device_thumb_key`)
             self.images.update(cx, |c, cx| c.device_thumb(&parsing, size, modified, crate::image_cache::ui_px(thumb_px), cx))
         });
-        // Settings › "Windows' icons while pictures load": until the tile's own picture comes, Windows' icon for the type (one for
-        // every plain folder, one per file type) instead of ours
-        // (an item with no folder, a phone's, has no Windows icon to wait for: ours stays, issue 5740)
-        let placeholder = thumb.is_none() && parent.is_some() && cx.global::<crate::settings::Settings>().windows_placeholder_icons.applies(e.is_dir());
-        let thumb = if placeholder {
-            parent.and_then(|d| self.images.update(cx, |c, cx| c.windows_icon(d, e, thumb_px, cx)))
+        // Keep the placeholder out of the thumbnail layout, including its size and video badge.
+        let (thumb, placeholder) = if thumb.is_none() && let Some(d) = parent {
+            let windows = cx.global::<crate::settings::Settings>().windows_placeholder_icons.applies(e.is_dir());
+            let icon = self.images.update(cx, |c, cx| c.file_placeholder(d, e, thumb_px, windows, cx));
+            let placeholder = windows || icon.is_some();
+            (icon, placeholder)
         } else {
-            thumb
+            (thumb, false)
         };
         // An online-only picture drawn with its thumbnail is not faded, as in File Explorer (issue 1745): faded, every photo of a
         // folder kept in the cloud looked washed out beside the downloaded ones. Hidden and cut files still fade, and so does an
@@ -11902,6 +11910,20 @@ impl FolderView {
     pub(crate) fn expect_new_item_listed(&mut self, name: String, open_rename: bool) {
         self.set_reselect(name);
         self.rename_after_load = open_rename;
+    }
+
+    /// PageUp, PageDown, Home and End on a page without a list (Settings, What's new) scroll it. Before, they moved the selection of the
+    /// folder that is not shown there (Discord, 2027-01-01).
+    fn page_key(&mut self, step: HomeMove, cx: &mut Context<Self>) -> bool {
+        if !matches!(self.location(), Location::Settings | Location::WhatsNew) {
+            return false;
+        }
+        let handle = &self.settings_scroll;
+        let at = handle.offset();
+        let y = page_key_offset(f32::from(at.y), f32::from(handle.bounds().size.height), f32::from(handle.max_offset().y), step);
+        handle.set_offset(point(at.x, px(y)));
+        cx.notify();
+        true
     }
 
     /// A middle click on a folder opens it in a new tab, in every view (issue 245: only Details did).
@@ -16108,6 +16130,20 @@ enum HomeMove {
     PageDown,
 }
 
+/// Where a page `height` tall, scrolled to `at` (0 at its top, `-max` at its end), stands after one of these keys. A page keeps a strip
+/// of what was shown, so that the eye finds its place.
+fn page_key_offset(at: f32, height: f32, max: f32, step: HomeMove) -> f32 {
+    let page = (height * 0.9).max(1.);
+    let to = match step {
+        HomeMove::PageDown => at - page,
+        HomeMove::PageUp => at + page,
+        HomeMove::First => 0.,
+        HomeMove::Last => -max,
+        _ => at,
+    };
+    to.clamp(-max.max(0.), 0.)
+}
+
 /// Where Home, End, Page Up and Page Down go on Home, and the arrows (`home_step`): the first tile; the last; a page of `rows` rows up
 /// or down, by the same rule as the arrow key (the column kept where the row has it), stopping on the last or first row.
 fn home_jump(groups: &[(usize, usize)], at: Option<(usize, usize)>, step: HomeMove, rows: usize) -> Option<(usize, usize)> {
@@ -16379,6 +16415,18 @@ mod tile_tests {
         assert_eq!(home_page_rows(345., 56.), 4);
         assert_eq!(home_page_rows(345., 0.), 4, "a tile not drawn yet: the usual height");
         assert_eq!(home_page_rows(40., 56.), 1, "never less than a row");
+    }
+
+    #[test]
+    fn page_keys_scroll_a_page_without_a_list_and_stop_at_its_ends() {
+        use super::HomeMove::*;
+        use super::page_key_offset as to;
+        assert_eq!(to(0., 500., 1000., PageDown), -450.);
+        assert_eq!(to(-900., 500., 1000., PageDown), -1000.);
+        assert_eq!(to(-300., 500., 1000., PageUp), 0.);
+        assert_eq!(to(-300., 500., 1000., Last), -1000.);
+        assert_eq!(to(-300., 500., 1000., First), 0.);
+        assert_eq!(to(0., 500., 0., PageDown), 0., "a page that fits stays");
     }
 
     /// Letters typed on Home look a tile up by its name.
@@ -18342,13 +18390,13 @@ impl Render for FolderView {
                 }
             }))
             .on_action(cx.listener(|this, _: &PageDown, _, cx| {
-                if this.bin_key_move(PAGE_STEP, false, cx) {
+                if this.page_key(HomeMove::PageDown, cx) || this.bin_key_move(PAGE_STEP, false, cx) {
                 } else if !this.home_arrow(HomeMove::PageDown, cx) {
                     this.key_move(PAGE_STEP, cx)
                 }
             }))
             .on_action(cx.listener(|this, _: &PageUp, _, cx| {
-                if this.bin_key_move(-PAGE_STEP, false, cx) {
+                if this.page_key(HomeMove::PageUp, cx) || this.bin_key_move(-PAGE_STEP, false, cx) {
                 } else if !this.home_arrow(HomeMove::PageUp, cx) {
                     this.key_move(-PAGE_STEP, cx)
                 }
@@ -18356,13 +18404,13 @@ impl Render for FolderView {
             .on_action(cx.listener(|this, _: &ExtendPageDown, _, cx| if !this.bin_key_move(PAGE_STEP, true, cx) { this.move_cursor(PAGE_STEP, true, cx) }))
             .on_action(cx.listener(|this, _: &ExtendPageUp, _, cx| if !this.bin_key_move(-PAGE_STEP, true, cx) { this.move_cursor(-PAGE_STEP, true, cx) }))
             .on_action(cx.listener(|this, _: &SelectFirst, _, cx| {
-                if this.bin_key_move(isize::MIN / 2, false, cx) {
+                if this.page_key(HomeMove::First, cx) || this.bin_key_move(isize::MIN / 2, false, cx) {
                 } else if !this.home_arrow(HomeMove::First, cx) {
                     this.key_move(isize::MIN / 2, cx)
                 }
             }))
             .on_action(cx.listener(|this, _: &SelectLast, _, cx| {
-                if this.bin_key_move(isize::MAX / 2, false, cx) {
+                if this.page_key(HomeMove::Last, cx) || this.bin_key_move(isize::MAX / 2, false, cx) {
                 } else if !this.home_arrow(HomeMove::Last, cx) {
                     this.key_move(isize::MAX / 2, cx)
                 }
@@ -21297,6 +21345,19 @@ mod date_group_tests {
             .map(|t| super::relative_day(t.timestamp_millis(), now).0)
             .collect();
         assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
+    }
+
+    /// Issue 9005: a file dated in the last hours of the year 262142 closed the program east of UTC, where that local time is
+    /// past the end of the calendar.
+    #[test]
+    fn a_date_at_the_end_of_the_calendar_still_gets_a_group() {
+        let end = chrono::NaiveDateTime::MAX.and_utc();
+        let east = chrono::FixedOffset::east_opt(3 * 3600).unwrap();
+        assert_eq!(super::calendar_time(&end.with_timezone(&east)), chrono::NaiveDateTime::MAX, "the calendar's last moment stands in");
+        assert_eq!(super::relative_day(end.timestamp_millis(), at(2026, 12, 5)).1, "Gelecekte");
+        // a date the zone's offset has room for keeps it
+        let noon = at(2026, 12, 5);
+        assert_eq!(super::calendar_time(&noon), noon.naive_local());
     }
 }
 
