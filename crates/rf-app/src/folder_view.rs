@@ -452,8 +452,16 @@ impl DayCtx {
     /// before 1970 (issue 2615).
     fn local(&self, ms: i64) -> Option<chrono::NaiveDateTime> {
         use chrono::TimeZone;
-        chrono::Local.timestamp_millis_opt(ms).single().filter(|_| ms != 0).map(|t| t.naive_local())
+        chrono::Local.timestamp_millis_opt(ms).single().filter(|_| ms != 0).map(|t| calendar_time(&t))
     }
+}
+
+/// The local time of `t`, or its UTC time where the zone's offset no longer fits in the calendar: `naive_local` panics in the
+/// last hours of the year 262142 east of UTC, and one file with such a date closed the program on Linux (issue 9005).
+fn calendar_time<Tz: chrono::TimeZone>(t: &chrono::DateTime<Tz>) -> chrono::NaiveDateTime {
+    use chrono::Offset;
+    let zone = chrono::Duration::seconds(t.offset().fix().local_minus_utc().into());
+    t.naive_utc().checked_add_signed(zone).unwrap_or_else(|| t.naive_utc())
 }
 
 /// "Today / yesterday / this week / last week ..." of a time, newest first.
@@ -548,6 +556,11 @@ impl ExtDisplay {
     }
 }
 
+/// Whether each extension drawn in one frame takes dropped files (`FolderView::drop_target`): one entry per distinct extension, so
+/// the rows after the first of a type ask nothing. The key is the entry's own `Arc<str>` cloned once per distinct extension, because
+/// the memo has to live across the `&mut self` calls between rows and so cannot borrow the entries.
+type DropMemo = Vec<(Arc<str>, bool)>;
+
 /// What every tile of one frame of the grid shares (see `FolderView::grid_cell`).
 struct GridCellCtx {
     hover_select: bool,
@@ -572,6 +585,8 @@ struct GridCellCtx {
     /// The selected tile's fill this frame (`theme::selected_item` read once, not per selected tile).
     selected_fill: Hsla,
     single_click: crate::settings::ClickPref,
+    /// The frame's drop answers by extension (see `DropMemo`); behind a cell because `finish_cell` only borrows the frame.
+    drops: std::cell::RefCell<DropMemo>,
 }
 
 /// The shaded box behind every other line of the List with Settings → "Alternating row colors", as high as the tiles of the line.
@@ -2516,6 +2531,14 @@ fn retain_visible_selection(selected: &mut HashSet<u32>, visible: &[u32]) {
     if selected.is_empty() {
         return;
     }
+    // A filter that leaves far fewer rows than are selected: test those rows against the
+    // selection instead of walking every selected index to drop the ones now hidden.
+    if visible.len() < selected.len() / 8 {
+        let keep: Vec<u32> = visible.iter().copied().filter(|i| selected.contains(i)).collect();
+        selected.clear();
+        selected.extend(keep);
+        return;
+    }
     // One selected item is a single membership test, and a few of them are cheaper to look up
     // in the list directly. For many (Select all, a box), mark the visible indices once in a
     // bitset kept per thread instead of hashing the whole list into a new HashSet every view.
@@ -2577,6 +2600,17 @@ mod visible_selection_tests {
         let mut selected = HashSet::from([1, 5, 7, u32::MAX]);
         retain_visible_selection(&mut selected, &[9, 5, 1, 5]);
         assert_eq!(selected, HashSet::from([1, 5]));
+    }
+
+    #[test]
+    fn a_narrow_filter_keeps_only_the_selected_rows_it_shows() {
+        let mut selected: HashSet<u32> = (0..100_000).collect();
+        selected.insert(u32::MAX);
+        retain_visible_selection(&mut selected, &[7, 7, 90_000, 500_000, 4]);
+        assert_eq!(selected, HashSet::from([4, 7, 90_000]));
+        let mut selected: HashSet<u32> = (0..100_000).collect();
+        retain_visible_selection(&mut selected, &[]);
+        assert!(selected.is_empty());
     }
 
     #[test]
@@ -4274,6 +4308,7 @@ impl FolderView {
         let single_click = cx.global::<crate::settings::Settings>().single_click;
         // (what a screen reader says after a name is made only while one is connected: it is a clock read and four strings a row)
         let a11y = window.is_a11y_active();
+        let mut drop_memo = DropMemo::new();
         let mut out = Vec::with_capacity(range.len());
         for vi in range {
             let Some(&ei) = self.visible.get(vi) else { break };
@@ -4285,6 +4320,7 @@ impl FolderView {
             let sync_mark = sync_box(self.sync_icons(ei, vi, false, true, &p, cx));
             let e = &self.entries[ei as usize];
             let is_dir = e.is_dir();
+            let drop = self.drop_target(ei, &mut drop_memo);
             let dim = e.is_hidden() || e.is_cloud_placeholder() || (cut_any && self.path_of(ei).is_some_and(|p| crate::cut_marks::is_cut(&p)));
             // the rename box, as in the Details rows (issue 319: the columns drew none, so F2 seemed to do nothing while the keys
             // went to a box that was not on the screen)
@@ -4369,7 +4405,7 @@ impl FolderView {
                         cx.listener(move |this, ev: &MouseDownEvent, window, cx| this.on_row_right_down(vi, ev.position, window, cx)),
                     )
                     .on_mouse_down(MouseButton::Middle, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.middle_open(vi, ev.modifiers, ev.position, cx)))
-                    .when_some(self.path_of(ei), |d, path| file_drop_target(d, path, is_dir, &p, Some(cx.entity().downgrade())))
+                    .when_some(drop, |d, (path, program)| file_drop_target(d, path, is_dir, program, &p, Some(cx.entity().downgrade())))
                     .map(|d| file_drag_source(d, self.own_drag(ei), cx))
                     .on_hover(cx.listener(move |this, on: &bool, window, cx| {
                         this.item_hover(vi, *on, window, cx);
@@ -7381,9 +7417,11 @@ impl FolderView {
 
     fn apply_folder_layout_inner(&mut self, cx: &mut Context<Self>) {
         self.pending_layout_properties = None;
-        let s = cx.global::<crate::settings::Settings>().clone();
+        // only the one flag is read up front: Settings is borrowed again below, after the
+        // layouts lookups that need `cx`, instead of cloned whole on every navigation
+        let sync_layout = cx.global::<crate::settings::Settings>().sync_layout;
         let here = own_layout_key(self.location());
-        let pinned_layout = if s.sync_layout {
+        let pinned_layout = if sync_layout {
             here.as_deref().and_then(|p| crate::layouts::pinned(p, cx))
         } else {
             None
@@ -7392,21 +7430,21 @@ impl FolderView {
         // the columns of the nearest folder default above this one that hands columns down
         // (issue 3590): a folder's own remembered columns above cover only that folder, and a
         // default without columns of its own leaves these as they were
-        self.own_cols = (!s.sync_layout || pinned_layout.is_some())
+        self.own_cols = (!sync_layout || pinned_layout.is_some())
             .then_some(here)
             .flatten()
             .and_then(|p| match crate::layouts::columns(&p, cx) {
                 Some(c) => Some(c),
                 // (a folder kept apart from the shared layout has the columns it was given, or those of Settings)
-                None if s.sync_layout => None,
+                None if sync_layout => None,
                 None => crate::layouts::covering_default_columns(&p, cx),
             })
             .map(|mut c| {
-                c.follow_settings(&s.columns);
+                c.follow_settings(&cx.global::<crate::settings::Settings>().columns);
                 c
             });
         let first = !std::mem::replace(&mut self.layout_seeded, true);
-        if s.sync_layout {
+        if sync_layout {
             if let Some(l) = pinned_layout {
                 self.using_pinned_layout = true;
                 self.apply_layout_values(l, false, cx);
@@ -7415,7 +7453,8 @@ impl FolderView {
             let leaving_pinned = std::mem::replace(&mut self.using_pinned_layout, false);
             // the tab keeps its own from folder to folder; a new tab (and every tab at a start) begins with the shared one
             if first || leaving_pinned {
-                let l = crate::layouts::get(std::path::Path::new(SHARED_LAYOUT), cx).unwrap_or_else(|| default_shared_layout(&s));
+                let l = crate::layouts::get(std::path::Path::new(SHARED_LAYOUT), cx)
+                    .unwrap_or_else(|| default_shared_layout(cx.global::<crate::settings::Settings>()));
                 self.apply_layout_values(l, false, cx);
             } else {
                 self.pending_layout_properties = Some((self.props.stored_sort().map(|(name, _)| name), self.props.stored_group()));
@@ -7437,21 +7476,20 @@ impl FolderView {
             return;
         }
         let Some(p) = own_layout_key(self.location()) else { return };
-        let (l, adaptive) = folder_layout_for(&p, &s, cx);
+        let (l, adaptive) = folder_layout_for(&p, cx);
         self.apply_layout_values(l, adaptive, cx);
     }
 
     /// The order a side column of the Columns view is listed in: the one its folder gets when it is opened (its own remembered
     /// layout, or the adaptive one), or the tab's when one layout is used for every folder.
     fn column_sort(&self, dir: &Path, cx: &mut App) -> SortSpec {
-        let s = cx.global::<crate::settings::Settings>().clone();
-        if s.sync_layout {
+        if cx.global::<crate::settings::Settings>().sync_layout {
             if let Some(l) = crate::layouts::pinned(dir, cx) {
                 return SortSpec { key: l.sort, dir: if l.desc { SortDir::Desc } else { SortDir::Asc }, dirs_first: l.dirs_first, files_first: l.files_first };
             }
             return self.sort;
         }
-        let (l, _) = folder_layout_for(dir, &s, cx);
+        let (l, _) = folder_layout_for(dir, cx);
         SortSpec { key: l.sort, dir: if l.desc { SortDir::Desc } else { SortDir::Asc }, dirs_first: l.dirs_first, files_first: l.files_first }
     }
 
@@ -7506,7 +7544,9 @@ enum KnownKind {
 /// Pictures and Videos (and folders inside them), or Downloads itself.
 /// The layout a folder opens with when every folder keeps its own: the one remembered for it, the adaptive one (Pictures and
 /// Videos as a grid, Downloads newest first in date groups), else the defaults of Settings. True: adaptive, decided once listed.
-fn folder_layout_for(p: &Path, s: &crate::settings::Settings, cx: &mut App) -> (crate::layouts::FolderLayout, bool) {
+fn folder_layout_for(p: &Path, cx: &mut App) -> (crate::layouts::FolderLayout, bool) {
+    // the layouts lookups need `cx` mutably, so they run first; Settings is borrowed only
+    // for the fallback, which is why no caller has to clone it whole to get here
     match crate::layouts::get(p, cx) {
             Some(l) => (l, false),
             // the nearest folder above this one that hands a default down (issue 3590): a folder's
@@ -7514,7 +7554,7 @@ fn folder_layout_for(p: &Path, s: &crate::settings::Settings, cx: &mut App) -> (
             // is none, and it stands ahead of the Settings default and the adaptive choice
             None => match crate::layouts::covering_default(p, cx) {
                 Some((_, d)) => (d.layout, false),
-                None => folder_layout_from_settings(p, s),
+                None => folder_layout_from_settings(p, cx.global::<crate::settings::Settings>()),
             },
         }
 }
@@ -7596,6 +7636,75 @@ fn known_kind(p: &std::path::Path) -> Option<KnownKind> {
             KnownKind::Pictures => here.starts_with(&r).then_some(*kind),
         }
     })
+}
+
+/// Whether `name`, folded as type-ahead folds it, starts with the already folded `needle`. The letters the needle can touch are
+/// compared where they are when they are plain ASCII and the letter after them is too: folding those is only lowercasing them, and
+/// no combining mark follows to compose with the last one (a decomposed "cafe\u{301}" must not match "cafe"). Every other name
+/// folds whole into `folded`, which the caller keeps for the whole scan, so a keystroke in a big folder makes no string per name
+/// it passes.
+fn typeahead_matches(name: &str, needle: &str, folded: &mut String) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.len() < needle.len() {
+        if name.is_ascii() {
+            return false; // folding an ASCII name keeps its length, so it cannot reach the needle
+        }
+    } else if bytes[..needle.len()].is_ascii() && bytes.get(needle.len()).is_none_or(|b| b.is_ascii()) {
+        return bytes[..needle.len()].eq_ignore_ascii_case(needle.as_bytes());
+    }
+    rf_core::entry::fold_case_into(name, folded);
+    folded.starts_with(needle)
+}
+
+#[cfg(test)]
+mod typeahead_match_tests {
+    use super::typeahead_matches;
+    use rf_core::entry::fold_case;
+
+    #[test]
+    fn it_matches_exactly_what_folding_the_whole_name_matched() {
+        let mut folded = String::new();
+        for (name, typed) in [
+            ("Report (copy).DOCX", "rep"),
+            ("Report (copy).DOCX", "por"),
+            ("ab.txt", "ab.txtx"), // needle longer than the name
+            ("abc", ""),
+            ("İşlem raporu.txt", "iş"),
+            ("ilik.txt", "ıl"),
+            ("IMG_001.jpg", "ımg"),
+            ("Şeker.txt", "şek"),
+            ("Şeker.txt", "sek"),
+            ("cafe\u{301}.pdf", "café"), // composed needle, decomposed name
+            ("cafe\u{301}.pdf", "cafe"), // and the plain letters are not a match there
+            ("café.pdf", "cafe"),
+            ("ΟΔΟΣ.txt", "οδος"),
+            ("مُشْرُوعـنا.docx", "مشروعنا"),
+            ("Report-Şubat.pdf", "rep"),
+            ("Report-Şubat.pdf", "report-"),
+            ("Report-Şubat.pdf", "report-ş"),
+            ("Report-Şubat.pdf", "report-s"),
+            ("İ.txt", "i"),
+            ("ab\u{301}c.txt", "ab"),
+            ("a\u{301}b.txt", "áb"),
+            ("\u{212A}elvin.txt", "k"),
+            ("ﬀoo.txt", "ff"),
+        ] {
+            let needle = fold_case(typed);
+            assert_eq!(typeahead_matches(name, &needle, &mut folded), fold_case(name).starts_with(&needle), "{name:?} / {typed:?}");
+        }
+    }
+
+    #[test]
+    fn a_repeated_letter_cycles_to_the_next_match_and_wraps() {
+        let names = ["apple.txt", "avocado.txt", "banana.txt", "apricot.txt"];
+        let mut folded = String::new();
+        let next = |from: usize, folded: &mut String| {
+            (0..names.len()).map(|k| (from + k) % names.len()).find(|&i| typeahead_matches(names[i], "a", folded))
+        };
+        assert_eq!(next(1, &mut folded), Some(1));
+        assert_eq!(next(2, &mut folded), Some(3));
+        assert_eq!(next(0, &mut folded), Some(0)); // wrapped past the end
+    }
 }
 
 impl FolderView {
@@ -8606,6 +8715,7 @@ impl FolderView {
             cut_any: crate::cut_marks::any(),
             selected_fill: theme::selected_item(&p, cx),
             single_click: cx.global::<crate::settings::Settings>().single_click,
+            drops: std::cell::RefCell::new(Vec::new()),
         };
         // Settings → "Alternating row colors": every other line across all the columns, under them, from the left padding to the
         // last column's end or the view's right edge
@@ -8895,6 +9005,7 @@ impl FolderView {
             cut_any: crate::cut_marks::any(),
             selected_fill: theme::selected_item(&p, cx),
             single_click: cx.global::<crate::settings::Settings>().single_click,
+            drops: std::cell::RefCell::new(Vec::new()),
         };
         for u in range {
             if u >= layout.total {
@@ -8974,7 +9085,7 @@ impl FolderView {
         let mut out = Vec::with_capacity(range.len());
         let (_, slice_h) = self.grid_slices();
         let compare_marks = self.compare_marks(cx);
-        let mut g = GridCellCtx { hover_select, p, tile_w, row_h, thumb_px, style, visual_px, ext, renamed, hover: p.hover, compare_marks, heat_now: self.tints_by_age(cx.global::<crate::settings::Settings>()).then(now_ms), a11y: window.is_a11y_active(), cut_any: crate::cut_marks::any(), selected_fill: theme::selected_item(&p, cx), single_click: cx.global::<crate::settings::Settings>().single_click };
+        let mut g = GridCellCtx { hover_select, p, tile_w, row_h, thumb_px, style, visual_px, ext, renamed, hover: p.hover, compare_marks, heat_now: self.tints_by_age(cx.global::<crate::settings::Settings>()).then(now_ms), a11y: window.is_a11y_active(), cut_any: crate::cut_marks::any(), selected_fill: theme::selected_item(&p, cx), single_click: cx.global::<crate::settings::Settings>().single_click, drops: std::cell::RefCell::new(Vec::new()) };
         // the row of tiles (by its first tile) that the lines above have drawn already
         let mut drawn = None;
         let go_on = style == GridStyle::List && stripes_go_on(cx);
@@ -9096,14 +9207,14 @@ impl FolderView {
             // (kept by the item's object id, size and time: a refresh of the folder keeps it, see `image_cache::device_thumb_key`)
             self.images.update(cx, |c, cx| c.device_thumb(&parsing, size, modified, crate::image_cache::ui_px(thumb_px), cx))
         });
-        // Settings › "Windows' icons while pictures load": until the tile's own picture comes, Windows' icon for the type (one for
-        // every plain folder, one per file type) instead of ours
-        // (an item with no folder, a phone's, has no Windows icon to wait for: ours stays, issue 5740)
-        let placeholder = thumb.is_none() && parent.is_some() && cx.global::<crate::settings::Settings>().windows_placeholder_icons.applies(e.is_dir());
-        let thumb = if placeholder {
-            parent.and_then(|d| self.images.update(cx, |c, cx| c.windows_icon(d, e, thumb_px, cx)))
+        // Keep the placeholder out of the thumbnail layout, including its size and video badge.
+        let (thumb, placeholder) = if thumb.is_none() && let Some(d) = parent {
+            let windows = cx.global::<crate::settings::Settings>().windows_placeholder_icons.applies(e.is_dir());
+            let icon = self.images.update(cx, |c, cx| c.file_placeholder(d, e, thumb_px, windows, cx));
+            let placeholder = windows || icon.is_some();
+            (icon, placeholder)
         } else {
-            thumb
+            (thumb, false)
         };
         // An online-only picture drawn with its thumbnail is not faded, as in File Explorer (issue 1745): faded, every photo of a
         // folder kept in the cloud looked washed out beside the downloaded ones. Hidden and cut files still fade, and so does an
@@ -9608,6 +9719,8 @@ impl FolderView {
         // the mark of a compared split tab (Shift+F2) on a Photos picture: in the top right corner, as the checkbox is in the top left
         // one (the picture is the whole cell; the other tiles have it beside the name)
         let compare_mark = mark_in_corner.then(|| g.compare_marks.as_ref().and_then(|m| self.compare_mark_of(m, ei)).map(|m| compare::badge(m, vi))).flatten();
+        let is_dir = e.is_dir();
+        let drop = self.drop_target(ei, &mut g.drops.borrow_mut());
         let cell = base
             .id(("cell", vi))
             // the same reading as a Details row (see `render_rows`): the name, then what the file is, its size and date
@@ -9647,7 +9760,7 @@ impl FolderView {
                 cx.listener(move |this, ev: &MouseDownEvent, window, cx| this.on_row_right_down(vi, ev.position, window, cx)),
             )
             .on_mouse_down(MouseButton::Middle, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.middle_open(vi, ev.modifiers, ev.position, cx)))
-            .when_some(self.path_of(ei), |d, path| file_drop_target(d, path, e.is_dir(), &p, Some(cx.entity().downgrade())))
+            .when_some(drop, |d, (path, program)| file_drop_target(d, path, is_dir, program, &p, Some(cx.entity().downgrade())))
             .map(|d| file_drag_source(d, self.own_drag(ei), cx))
             // Settings → "Select files and folders on hover"; in a sliced row the tile's fill follows the whole tile.
             .on_hover(cx.listener(move |this, on: &bool, window, cx| {
@@ -10978,10 +11091,10 @@ impl FolderView {
             Some(c) => c,
             None => 0,
         };
+        let mut folded = String::new();
         for k in 0..n {
             let vi = (start + k) % n;
-            let name = rf_core::entry::fold_case(self.entries[self.visible[vi] as usize].shown());
-            if name.starts_with(&needle) {
+            if typeahead_matches(self.entries[self.visible[vi] as usize].shown(), &needle, &mut folded) {
                 self.select_only(vi);
                 self.reveal_item(vi);
                 cx.notify();
@@ -11520,6 +11633,30 @@ impl FolderView {
         Some(entry.path_in(dir))
     }
 
+    /// The path a drop on entry `ei` goes to, and whether it is a program, when the entry takes dropped files at all: a folder, a
+    /// program or shortcut, or a file whose type has a drop handler (`file_drop_target`). Every row used to make its whole path
+    /// while it was drawn, and every file that is not a program then lower-cased its extension, locked the remembered answers and
+    /// read the clock to ask about its type, although the entry already carries `is_dir` and the lower-case extension. So the entry
+    /// answers first, `memo` keeps one answer per distinct extension for the frame, and the path is made only for a row that takes
+    /// the drop. The path still answers where the entry cannot: a shell folder's items (the path is the shell item's, not the
+    /// entry's name in a folder), a rename that has landed but the listing has not taken yet (the new name may be another type), a
+    /// name that is not text (`real_name`: the shown name is not the name on the disk), and a name ending in a dot (no extension in
+    /// the entry, an empty one in the path).
+    fn drop_target(&self, ei: u32, memo: &mut DropMemo) -> Option<(PathBuf, bool)> {
+        let e = self.entries.get(ei as usize)?;
+        let by_path = matches!(self.location(), Location::Shell { .. })
+            || e.real_name.is_some()
+            || self.renamed.as_ref().is_some_and(|(old, _)| old == &e.name)
+            || (e.ext.is_empty() && !e.is_dir() && e.name.ends_with('.'));
+        if by_path {
+            let path = self.path_of(ei)?;
+            let program = !e.is_dir() && crate::program_launch::accepts_program(&path);
+            return (e.is_dir() || program || crate::program_launch::takes_drops(&path)).then_some((path, program));
+        }
+        let program = row_takes_drop(e.is_dir(), &e.ext, memo, |ext| crate::program_launch::takes_drops_ext(ext, || self.path_of(ei)))?;
+        Some((self.path_of(ei)?, program))
+    }
+
     pub(crate) fn places_pinned_paths(&self, cx: &App) -> Vec<PathBuf> {
         self.places.read(cx).pinned.iter().map(|p| p.path.clone()).collect()
     }
@@ -11842,6 +11979,20 @@ impl FolderView {
     pub(crate) fn expect_new_item_listed(&mut self, name: String, open_rename: bool) {
         self.set_reselect(name);
         self.rename_after_load = open_rename;
+    }
+
+    /// PageUp, PageDown, Home and End on a page without a list (Settings, What's new) scroll it. Before, they moved the selection of the
+    /// folder that is not shown there (Discord, 2027-01-01).
+    fn page_key(&mut self, step: HomeMove, cx: &mut Context<Self>) -> bool {
+        if !matches!(self.location(), Location::Settings | Location::WhatsNew) {
+            return false;
+        }
+        let handle = &self.settings_scroll;
+        let at = handle.offset();
+        let y = page_key_offset(f32::from(at.y), f32::from(handle.bounds().size.height), f32::from(handle.max_offset().y), step);
+        handle.set_offset(point(at.x, px(y)));
+        cx.notify();
+        true
     }
 
     /// A middle click on a folder opens it in a new tab, in every view (issue 245: only Details did).
@@ -13532,6 +13683,7 @@ impl FolderView {
         // repo-relative path and the state inherited from a collapsed untracked / ignored folder) is worked out
         // once here, not per row per frame. Rows from another parent (search results) ask the old way.
         let git_here = self.git.as_ref().and_then(|g| self.location().path().map(|d| rf_win::git::child_states(g, d)));
+        let mut drop_memo = DropMemo::new();
         let mut shown: Option<(usize, usize)> = None;
         let mut out = Vec::with_capacity(range.len());
         for r in range {
@@ -13756,6 +13908,7 @@ impl FolderView {
                     }
                 }
             };
+            let drop = self.drop_target(ei, &mut drop_memo);
             let row = h_flex()
                 .id(("row", vi))
                 // For a screen reader the list is a ListBox and a row a ListBoxOption (UI Automation: List and ListItem, with the
@@ -13831,7 +13984,7 @@ impl FolderView {
                         }
                     }),
                 )
-                .when_some(self.path_of(ei), |d, path| file_drop_target(d, path, e.is_dir(), &p, Some(cx.entity().downgrade())))
+                .when_some(drop, |d, (path, program)| file_drop_target(d, path, e.is_dir(), program, &p, Some(cx.entity().downgrade())))
                 .map(|d| file_drag_source(d, self.own_drag(ei), cx))
                 .on_mouse_down(MouseButton::Middle, cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                     let hit_name = this.hits_name(ei, ev.position);
@@ -16046,6 +16199,20 @@ enum HomeMove {
     PageDown,
 }
 
+/// Where a page `height` tall, scrolled to `at` (0 at its top, `-max` at its end), stands after one of these keys. A page keeps a strip
+/// of what was shown, so that the eye finds its place.
+fn page_key_offset(at: f32, height: f32, max: f32, step: HomeMove) -> f32 {
+    let page = (height * 0.9).max(1.);
+    let to = match step {
+        HomeMove::PageDown => at - page,
+        HomeMove::PageUp => at + page,
+        HomeMove::First => 0.,
+        HomeMove::Last => -max,
+        _ => at,
+    };
+    to.clamp(-max.max(0.), 0.)
+}
+
 /// Where Home, End, Page Up and Page Down go on Home, and the arrows (`home_step`): the first tile; the last; a page of `rows` rows up
 /// or down, by the same rule as the arrow key (the column kept where the row has it), stopping on the last or first row.
 fn home_jump(groups: &[(usize, usize)], at: Option<(usize, usize)>, step: HomeMove, rows: usize) -> Option<(usize, usize)> {
@@ -16317,6 +16484,18 @@ mod tile_tests {
         assert_eq!(home_page_rows(345., 56.), 4);
         assert_eq!(home_page_rows(345., 0.), 4, "a tile not drawn yet: the usual height");
         assert_eq!(home_page_rows(40., 56.), 1, "never less than a row");
+    }
+
+    #[test]
+    fn page_keys_scroll_a_page_without_a_list_and_stop_at_its_ends() {
+        use super::HomeMove::*;
+        use super::page_key_offset as to;
+        assert_eq!(to(0., 500., 1000., PageDown), -450.);
+        assert_eq!(to(-900., 500., 1000., PageDown), -1000.);
+        assert_eq!(to(-300., 500., 1000., PageUp), 0.);
+        assert_eq!(to(-300., 500., 1000., Last), -1000.);
+        assert_eq!(to(-300., 500., 1000., First), 0.);
+        assert_eq!(to(0., 500., 0., PageDown), 0., "a page that fits stays");
     }
 
     /// Letters typed on Home look a tile up by its name.
@@ -17547,7 +17726,12 @@ fn static_column(
                                     view.update(cx, |v, cx| v.column_row_click(dir.clone(), name.clone(), is_dir, second, ctrl, cx));
                                 }
                             });
-                        file_drop_target(row, drop_path, is_dir, &pal, None).into_any_element()
+                        let program = !is_dir && crate::program_launch::accepts_program(&drop_path);
+                        if is_dir || program || crate::program_launch::takes_drops(&drop_path) {
+                            file_drop_target(row, drop_path, is_dir, program, &pal, None).into_any_element()
+                        } else {
+                            row.into_any_element()
+                        }
                     })
                     .collect::<Vec<_>>()
             }))
@@ -18275,13 +18459,13 @@ impl Render for FolderView {
                 }
             }))
             .on_action(cx.listener(|this, _: &PageDown, _, cx| {
-                if this.bin_key_move(PAGE_STEP, false, cx) {
+                if this.page_key(HomeMove::PageDown, cx) || this.bin_key_move(PAGE_STEP, false, cx) {
                 } else if !this.home_arrow(HomeMove::PageDown, cx) {
                     this.key_move(PAGE_STEP, cx)
                 }
             }))
             .on_action(cx.listener(|this, _: &PageUp, _, cx| {
-                if this.bin_key_move(-PAGE_STEP, false, cx) {
+                if this.page_key(HomeMove::PageUp, cx) || this.bin_key_move(-PAGE_STEP, false, cx) {
                 } else if !this.home_arrow(HomeMove::PageUp, cx) {
                     this.key_move(-PAGE_STEP, cx)
                 }
@@ -18289,13 +18473,13 @@ impl Render for FolderView {
             .on_action(cx.listener(|this, _: &ExtendPageDown, _, cx| if !this.bin_key_move(PAGE_STEP, true, cx) { this.move_cursor(PAGE_STEP, true, cx) }))
             .on_action(cx.listener(|this, _: &ExtendPageUp, _, cx| if !this.bin_key_move(-PAGE_STEP, true, cx) { this.move_cursor(-PAGE_STEP, true, cx) }))
             .on_action(cx.listener(|this, _: &SelectFirst, _, cx| {
-                if this.bin_key_move(isize::MIN / 2, false, cx) {
+                if this.page_key(HomeMove::First, cx) || this.bin_key_move(isize::MIN / 2, false, cx) {
                 } else if !this.home_arrow(HomeMove::First, cx) {
                     this.key_move(isize::MIN / 2, cx)
                 }
             }))
             .on_action(cx.listener(|this, _: &SelectLast, _, cx| {
-                if this.bin_key_move(isize::MAX / 2, false, cx) {
+                if this.page_key(HomeMove::Last, cx) || this.bin_key_move(isize::MAX / 2, false, cx) {
                 } else if !this.home_arrow(HomeMove::Last, cx) {
                     this.key_move(isize::MAX / 2, cx)
                 }
@@ -20305,15 +20489,68 @@ mod same_type_tests {
     }
 }
 
-/// Use the rendered path, so a refresh during a drag cannot retarget it by shifting row indices.
+/// Whether a row takes dropped files, from the entry alone: `Some(program)` when it does (a folder, a program or shortcut, or a
+/// type with a drop handler), `None` when it does not. `ext` is the entry's lower-case extension, `""` for none, a dotfile and a
+/// folder alike. `takes` is asked at most once per distinct extension in a frame (`memo`); folders, programs and files with no
+/// extension never ask it.
+fn row_takes_drop(is_dir: bool, ext: &Arc<str>, memo: &mut DropMemo, takes: impl FnOnce(&str) -> bool) -> Option<bool> {
+    if is_dir {
+        return Some(false);
+    }
+    if crate::program_launch::accepts_program_ext(ext) {
+        return Some(true);
+    }
+    if ext.is_empty() {
+        return None;
+    }
+    let yes = match memo.iter().find(|(seen, _)| &**seen == &**ext) {
+        Some(&(_, yes)) => yes,
+        None => {
+            let yes = takes(ext);
+            memo.push((ext.clone(), yes));
+            yes
+        }
+    };
+    yes.then_some(false)
+}
+
+#[cfg(test)]
+mod drop_target_tests {
+    use super::{DropMemo, row_takes_drop};
+    use rf_core::{Entry, EntryKind};
+
+    #[test]
+    fn a_row_takes_dropped_files_by_its_entry_and_each_type_is_asked_once_a_frame() {
+        let entry = |name: &str, is_dir: bool| Entry::new(name, if is_dir { EntryKind::Dir } else { EntryKind::File }, 0, 0, 0, 0);
+        let mut memo = DropMemo::new();
+        let mut asked: Vec<String> = Vec::new();
+        // a zip takes files in, a text file does not; the closure records every type it is asked about
+        let verdict = |e: &Entry, memo: &mut DropMemo, asked: &mut Vec<String>| {
+            row_takes_drop(e.is_dir(), &e.ext, memo, |ext| {
+                asked.push(ext.to_owned());
+                ext == "zip"
+            })
+        };
+        assert_eq!(verdict(&entry("tool.EXE", false), &mut memo, &mut asked), Some(true), "a program runs with the dropped files");
+        assert_eq!(verdict(&entry("link.lnk", false), &mut memo, &mut asked), Some(true), "a shortcut does too");
+        assert_eq!(verdict(&entry("photos.zip", false), &mut memo, &mut asked), Some(false), "a zip takes them in");
+        assert_eq!(verdict(&entry("more.ZIP", false), &mut memo, &mut asked), Some(false), "the same type in another case is the same answer");
+        assert_eq!(verdict(&entry("notes.txt", false), &mut memo, &mut asked), None);
+        assert_eq!(verdict(&entry("README", false), &mut memo, &mut asked), None, "no extension takes nothing");
+        assert_eq!(verdict(&entry(".gitignore", false), &mut memo, &mut asked), None, "a dotfile has no extension either");
+        assert_eq!(verdict(&entry("folder.exe", true), &mut memo, &mut asked), Some(false), "a folder takes them, program name or not");
+        assert_eq!(asked, ["zip", "txt"], "each distinct type was asked once, programs and the rest never");
+        assert_eq!(memo.len(), 2, "one memo entry per distinct type asked about");
+    }
+}
+
+/// Use the rendered path, so a refresh during a drag cannot retarget it by shifting row indices. The caller has already checked that
+/// the target takes dropped files (`FolderView::drop_target`, or the side columns by path); `program` says it runs with them rather
+/// than taking them in.
 ///
 /// `spring`: the view that opens the folder when files rest on it (`spring_load`, Settings); `None` where a folder row is not a place
 /// to go to (the Miller columns, where a folder is a selection of its column).
-fn file_drop_target(row: Stateful<Div>, target: PathBuf, is_dir: bool, p: &Palette, spring: Option<WeakEntity<FolderView>>) -> Stateful<Div> {
-    let program = !is_dir && crate::program_launch::accepts_program(&target);
-    if !is_dir && !program && !crate::program_launch::takes_drops(&target) {
-        return row;
-    }
+fn file_drop_target(row: Stateful<Div>, target: PathBuf, is_dir: bool, program: bool, p: &Palette, spring: Option<WeakEntity<FolderView>>) -> Stateful<Div> {
     let (color, border) = (p.selection, p.accent);
     let hover_target = target.clone();
     let slot = spring.as_ref().map(|v| crate::spring_load::Slot::List(v.entity_id()));
@@ -21177,6 +21414,19 @@ mod date_group_tests {
             .map(|t| super::relative_day(t.timestamp_millis(), now).0)
             .collect();
         assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
+    }
+
+    /// Issue 9005: a file dated in the last hours of the year 262142 closed the program east of UTC, where that local time is
+    /// past the end of the calendar.
+    #[test]
+    fn a_date_at_the_end_of_the_calendar_still_gets_a_group() {
+        let end = chrono::NaiveDateTime::MAX.and_utc();
+        let east = chrono::FixedOffset::east_opt(3 * 3600).unwrap();
+        assert_eq!(super::calendar_time(&end.with_timezone(&east)), chrono::NaiveDateTime::MAX, "the calendar's last moment stands in");
+        assert_eq!(super::relative_day(end.timestamp_millis(), at(2026, 12, 5)).1, "Gelecekte");
+        // a date the zone's offset has room for keeps it
+        let noon = at(2026, 12, 5);
+        assert_eq!(super::calendar_time(&noon), noon.naive_local());
     }
 }
 
