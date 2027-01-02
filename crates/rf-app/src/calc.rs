@@ -163,8 +163,10 @@ impl Parser<'_> {
                 w = -w;
             }
             let r = v + w;
-            // what is left of two numbers that cancel out is rounding ("0.1+0.2-0.3" is 0)
-            v = if r.abs() < 1e-12 * v.abs().max(w.abs()) { 0.0 } else { r };
+            // Treat tiny rounding errors as zero (0.1+0.2-0.3). Without a cap, a difference of one byte
+            // between two sizes over a terabyte also came out as zero.
+            let rounding = (1e-12 * v.abs().max(w.abs())).min(1e-9);
+            v = if r.abs() < rounding { 0.0 } else { r };
             self.percent = false;
         }
         Some(v)
@@ -284,6 +286,9 @@ mod tests {
             (".5+1", "1.5"),
             ("0.1+0.2", "0.3"),
             ("0.1+0.2-0.3", "0"),
+            ("0.3-0.2-0.1", "0"),
+            ("0.7%-0.007", "0"),
+            ("1.1*100000-110000", "0"),
             ("5-5", "0"),
             ("1/3", "0.333333333333"),
             ("100000*100000", "10000000000"),
@@ -301,6 +306,21 @@ mod tests {
             ("-2^2", "-4"),
             ("2^3^2", "512"),
             ("2^-1", "0.5"),
+        ] {
+            assert_eq!(answer(query).as_deref(), Some(expected), "{query}");
+        }
+    }
+
+    #[test]
+    fn small_differences_between_large_numbers_survive_subtraction() {
+        for (query, expected) in [
+            ("1099511627777-1099511627776", "1"),
+            ("1099511627776-1099511627777", "-1"),
+            ("999999999999999.125-999999999999999", "0.125"),
+            ("999999999999999.125+0-999999999999999", "0.125"),
+            ("2^40+1-2^40", "1"),
+            ("1/(1099511627777-1099511627776)", "1"),
+            ("1099511627777-1099511627776 B to bits", "8 bit"),
         ] {
             assert_eq!(answer(query).as_deref(), Some(expected), "{query}");
         }
