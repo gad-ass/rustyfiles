@@ -78,6 +78,8 @@ pub struct Opened {
     whole: u64,
     /// It is unpacked row by row, straight into the size asked for (see [`rows`]).
     in_rows: bool,
+    /// An 8-bit PNG's own colours, where the picture has to be made sRGB from them.
+    profile: Option<Vec<u8>>,
 }
 
 /// No frame is this big; a file that is (a multi-page TIFF, a wrong extension) is not read into memory to find that out.
@@ -204,13 +206,13 @@ fn from_bytes(bytes: Vec<u8>, place: Option<Place>, ext: &str, fresh: bool, pass
         if crate::look::decode::too_large(whole / 2) {
             return Err(Fault::TooLarge);
         }
-        return Ok(Opened { bytes, place, pass: pass.cloned(), format, fresh, size, whole, in_rows });
+        return Ok(Opened { bytes, place, pass: pass.cloned(), format, fresh, size, whole, in_rows, profile: None });
     }
     let _ = place;
     if pass.is_some() {
         return Err(Fault::NoLayer);
     }
-    let (size, colour, profiled) = {
+    let (size, colour, profiled, profile) = {
         let decoder = ImageReader::with_format(Cursor::new(&bytes), format).into_decoder().map_err(|_| bad)?;
         let (w, h) = decoder.dimensions();
         if w == 0 || h == 0 {
@@ -219,14 +221,19 @@ fn from_bytes(bytes: Vec<u8>, place: Option<Place>, ext: &str, fresh: bool, pass
         let colour = decoder.total_bytes();
         // A 16-bit PNG with colours of its own is made sRGB from all its bits when it stands (`decode::tagged_png16`). Row by row only
         // 8 of them would be left, in the file's colours: such a film would change its colours whenever it stops.
+        // (one with 8 bits loses nothing that way, and is made sRGB at the size it is shown in, as when it stands)
         #[cfg(windows)]
-        let profiled = format == ImageFormat::Png && decoder.color_type() == image::ColorType::Rgb16 && {
+        let (profiled, profile) = {
+            use image::ColorType::{Rgb8, Rgb16, Rgba8};
             let mut decoder = decoder;
-            decoder.icc_profile().ok().flatten().is_some_and(|p| crate::look::decode::own_colours(&p))
+            let kind = decoder.color_type();
+            let managed = format == ImageFormat::Png && matches!(kind, Rgb8 | Rgba8 | Rgb16);
+            let profile = if managed { decoder.icc_profile().ok().flatten().filter(|p| crate::look::decode::own_colours(p)) } else { None };
+            if kind == Rgb16 { (profile.is_some(), None) } else { (false, profile) }
         };
         #[cfg(not(windows))]
-        let profiled = false;
-        ((w, h), colour, profiled)
+        let (profiled, profile) = (false, None);
+        ((w, h), colour, profiled, profile)
     };
     let rgba = u64::from(size.0) * u64::from(size.1) * 4;
     if crate::look::decode::too_large(colour.max(rgba)) {
@@ -251,6 +258,7 @@ fn from_bytes(bytes: Vec<u8>, place: Option<Place>, ext: &str, fresh: bool, pass
         size,
         whole: colour * twice + rgba + floats,
         in_rows,
+        profile,
     })
 }
 
@@ -261,7 +269,9 @@ impl Opened {
         const STRIPS: u64 = 8 << 20;
         let (w, h) = rows::fit(self.size.0, self.size.1, max_side.max(16));
         let work = if self.in_rows { u64::from(w) * u64::from(h) * 4 + STRIPS } else { self.whole };
-        self.bytes.len() as u64 + work.min(self.whole)
+        // (the small picture without its alpha, Windows' copy of that, and the sRGB one)
+        let colours = if self.profile.is_some() { u64::from(w) * u64::from(h) * 10 } else { 0 };
+        self.bytes.len() as u64 + work.min(self.whole) + colours
     }
 
     /// The picture for the running film, its longer side at most `max_side`: made on this thread alone, because the frames after it are
@@ -276,6 +286,11 @@ impl Opened {
             _ => Err(No::NotThisWay),
         };
         match small {
+            #[cfg(windows)]
+            Ok(mut s) if self.profile.is_some() => {
+                self.to_srgb(&mut s.pixels);
+                Ok(Picture { pixels: s.pixels, file_alpha: s.file_alpha, width: s.size.0, height: s.size.1, see_through: s.see_through, exif: Vec::new() })
+            }
             Ok(s) => Ok(Picture { pixels: s.pixels, file_alpha: s.file_alpha, width: s.size.0, height: s.size.1, see_through: s.see_through, exif: Vec::new() }),
             Err(No::Broken) => Err(self.bad()),
             Err(No::NotThisWay) if self.format == ImageFormat::OpenExr => {
@@ -291,6 +306,18 @@ impl Opened {
     /// The picture for looking at while the film stands, as soon as it can be had.
     pub fn whole(self, max_side: u32) -> Result<Picture, Fault> {
         self.read_whole(max_side, std::thread::available_parallelism().map_or(1, |n| n.get()).min(8))
+    }
+
+    /// The colours of an 8-bit PNG as `decode::still` makes them; each pixel keeps its alpha. A broken profile leaves them as they are.
+    #[cfg(windows)]
+    fn to_srgb(&self, pixels: &mut Bgra) {
+        let Some(profile) = &self.profile else { return };
+        let rgb: Vec<u8> = pixels.data.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0]]).collect();
+        if let Some(srgb) = crate::pane_picture::profile_to_srgb(profile, pixels.width, pixels.height, &rgb, 8) {
+            for (to, from) in pixels.data.as_chunks_mut::<4>().0.iter_mut().zip(srgb.as_chunks::<4>().0) {
+                (to[0], to[1], to[2]) = (from[2], from[1], from[0]);
+            }
+        }
     }
 
     fn bad(&self) -> Fault {
@@ -557,6 +584,35 @@ mod tests {
             let p = &film.pixels.data[..4];
             assert!(p[0].abs_diff(188) <= 2 && p[1].abs_diff(188) <= 2 && p[2].abs_diff(5) <= 2 && p[3] == 255, "{side}: {p:?}");
             assert_eq!(small(open(false), side).unwrap().pixels.data[..4], [128, 128, 0, 255]);
+        }
+    }
+
+    /// An 8-bit one too, and it is still unpacked row by row.
+    #[cfg(windows)]
+    #[test]
+    fn a_film_of_8_bit_pngs_plays_in_the_colours_of_their_profile() {
+        use image::ImageEncoder;
+        let linear = include_bytes!("../../tests/data/linear16.png");
+        let profile = image::codecs::png::PngDecoder::new(Cursor::new(&linear[..])).unwrap().icc_profile().unwrap().unwrap();
+        for (kind, pixel) in [(image::ExtendedColorType::Rgb8, &[10u8, 128, 60][..]), (image::ExtendedColorType::Rgba8, &[10, 128, 60, 90][..])] {
+            let encode = |tagged: bool| {
+                let mut out = Vec::new();
+                let mut encoder = image::codecs::png::PngEncoder::new(&mut out);
+                if tagged {
+                    encoder.set_icc_profile(profile.clone()).unwrap();
+                }
+                encoder.write_image(&pixel.repeat(64 * 32), 64, 32, kind).unwrap();
+                out
+            };
+            let open = |tagged| from_bytes(encode(tagged), None, "png", false, None).unwrap();
+            assert!(open(true).in_rows && open(true).cost(64) > open(false).cost(64));
+            for side in [64, 32] {
+                let (film, still) = (small(open(true), side).unwrap(), open(true).whole(side).unwrap());
+                let plain = small(open(false), side).unwrap();
+                let near = film.pixels.data.iter().zip(&still.pixels.data).all(|(f, s)| f.abs_diff(*s) <= 2);
+                assert!(near, "{side} {kind:?}: {:?} {:?}", &film.pixels.data[..4], &still.pixels.data[..4]);
+                assert!(film.pixels.data[1] > plain.pixels.data[1] + 30 && film.pixels.data[3] == plain.pixels.data[3], "{side} {kind:?}");
+            }
         }
     }
 
