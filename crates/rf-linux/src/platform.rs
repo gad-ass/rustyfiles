@@ -1621,11 +1621,21 @@ pub mod fastcopy {
 
     impl Conflict {
         pub fn mismatched(&self) -> bool { self.src_dir != self.dst_dir }
+
+        /// The answer for an engine that asks about one file at a time: [`Resolve::Newer`] by the two dates of this question.
+        pub fn settled(&self, answer: Resolve) -> Resolve {
+            match answer {
+                Resolve::Newer if self.src_time.zip(self.dst_time).is_some_and(|(from, to)| from > to) => Resolve::Replace,
+                Resolve::Newer => Resolve::Skip,
+                other => other,
+            }
+        }
     }
 
-    /// As on Windows: `As` is "keep both" under a name the user typed.
+    /// As on Windows: `As` is "keep both" under a name the user typed, `Newer` merges a folder and replaces only the files in it
+    /// that are newer here.
     #[derive(Debug, Clone, PartialEq, Eq)]
-    pub enum Resolve { Replace, Skip, KeepBoth, As(String) }
+    pub enum Resolve { Replace, Skip, KeepBoth, As(String), Newer }
 
     #[derive(Debug, Clone, Default)]
     pub struct Outcome {
@@ -1669,6 +1679,40 @@ pub mod fastcopy {
         }
     }
     impl std::error::Error for ItemsGone {}
+
+    /// A drive that went away while a job ran, as on Windows (never made here yet).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Side {
+        Source,
+        Destination,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct Disconnected {
+        pub side: Side,
+        pub at: PathBuf,
+        pub done: usize,
+        pub left: usize,
+        pub job: Option<Interrupted>,
+    }
+    impl std::fmt::Display for Disconnected {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{} was disconnected; {} files done, {} left", self.at.display(), self.done, self.left)
+        }
+    }
+    impl std::error::Error for Disconnected {}
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct OtherDrive {
+        pub side: Side,
+        pub at: PathBuf,
+    }
+    impl std::fmt::Display for OtherDrive {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{} is not what the job started with; the job is kept", self.at.display())
+        }
+    }
+    impl std::error::Error for OtherDrive {}
 
     pub fn on_wsl(_p: &Path) -> bool { false }
     pub fn set_journal_dir(_dir: PathBuf) {}
@@ -2758,11 +2802,20 @@ pub mod foldersize {
 
         /// Forgets `dir` and every folder above it (a change inside one moves all their sizes), not the ones beside them.
         pub fn invalidate_up(&self, dir: &Path) {
+            self.invalidate_up_many(&[dir]);
+        }
+
+        /// [`invalidate_up`](Self::invalidate_up) for many folders at once: each folder above any of them is forgotten once,
+        /// however many of them share it.
+        pub fn invalidate_up_many(&self, dirs: &[impl AsRef<Path>]) {
             let mut removed = false;
             if let Ok(mut g) = self.inner.lock() {
-                for a in dir.ancestors() {
-                    if g.map.remove(a).is_some() {
-                        removed = true;
+                let mut seen: std::collections::HashSet<&Path> = std::collections::HashSet::new();
+                for dir in dirs {
+                    for a in dir.as_ref().ancestors() {
+                        if seen.insert(a) && g.map.remove(a).is_some() {
+                            removed = true;
+                        }
                     }
                 }
             }
@@ -5089,7 +5142,8 @@ pub mod look {
 
         pub fn is_raw(_ext: &str) -> bool { false }
         pub fn decode_raw_preview(_path: &Path, _max_side: u32) -> Option<Decoded> { None }
-        pub fn dimensions(_path: &Path) -> Option<(u32, u32)> { None }
+        /// (without it very large pictures were all decoded at once, issue 9030)
+        pub fn dimensions(path: &Path) -> Option<(u32, u32)> { crate::thumbnails::oriented_size(path) }
         pub fn decode_full(path: &Path, max_side: u32) -> anyhow::Result<Decoded> {
             decode(path, max_side)
         }
@@ -5100,6 +5154,7 @@ pub mod look {
         /// the full picture. This was a stub that always failed, so the thumbnail stayed on screen stretched over
         /// the window. The decoders are the ones Linux thumbnails already use, with the EXIF turn applied.
         fn decode(path: &Path, max_side: u32) -> anyhow::Result<Decoded> {
+            anyhow::ensure!(crate::thumbnails::no_pipe(path), "not a file");
             if let Some(img) = crate::design::preview(path) {
                 let (width, height) = img.dimensions();
                 let frame = crate::thumbnails::to_bgra(&crate::thumbnails::fit(img, max_side.max(16)));

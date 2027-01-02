@@ -453,18 +453,6 @@ fn holder_rows(holders: &[rf_win::lockers::Locker]) -> Vec<(String, String)> {
         .collect()
 }
 
-/// "photos.tar.gz" → "photos" (pure string work; the unique folder is chosen at extract time).
-pub(crate) fn archive_stem(p: &std::path::Path) -> String {
-    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let lower = name.to_lowercase();
-    for suf in [".tar.gz", ".tar.zst", ".tar.xz", ".tar.bz2", ".tgz", ".tzst", ".txz", ".tbz2", ".tbz", ".zip", ".7z", ".rar", ".iso", ".tar", ".gz", ".xz", ".zst", ".bz2"] {
-        if lower.ends_with(suf) && name.len() > suf.len() && name.is_char_boundary(name.len() - suf.len()) {
-            return name[..name.len() - suf.len()].to_string();
-        }
-    }
-    name
-}
-
 /// What "Flatten folder" did, for undo / redo: every file's (old, new) path and the folders it
 /// removed.
 #[derive(Debug, Clone, Default)]
@@ -967,10 +955,17 @@ impl FolderView {
         .detach();
     }
 
-    /// Delete in a shell folder (a phone's): there is no recycle bin there, so it is for good, after asking; Windows' engine does it.
-    fn delete_in_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Deletes items in a shell folder. When every selected item has a file-system path (for example a saved `.search-ms`
+    /// search), it uses the regular delete path so normal Delete can go to the Recycle Bin (issue #8911). Items with no
+    /// file-system path (a phone over USB) stay on the permanent device delete path through Windows' engine.
+    fn delete_in_shell(&mut self, permanent: bool, window: &mut Window, cx: &mut Context<Self>) {
         let items = self.selection_shell();
         if items.is_empty() {
+            return;
+        }
+        if let Some(paths) = shell_fs_paths(&items) {
+            let gone: std::collections::HashSet<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+            self.delete_paths_then(paths, permanent, Some((cx.entity().downgrade(), gone)), window, cx);
             return;
         }
         let what = if items.len() == 1 { format!("\"{}\"", items[0].name) } else { crate::i18n::items(items.len()) };
@@ -1315,7 +1310,7 @@ impl FolderView {
             return;
         }
         if self.shell_dest().is_some() {
-            self.delete_in_shell(window, cx);
+            self.delete_in_shell(permanent, window, cx);
             return;
         }
         if !permanent && matches!(self.location(), rf_core::Location::Downloads) {
@@ -1345,6 +1340,10 @@ impl FolderView {
     /// Deletes `paths` the way the selection is deleted (the same question first, the same Status Center work). The sidebar's
     /// folder menu uses it for the folder it was opened on (issue 53).
     pub fn delete_paths(&mut self, paths: Vec<PathBuf>, permanent: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.delete_paths_then(paths, permanent, None, window, cx);
+    }
+
+    fn delete_paths_then(&mut self, paths: Vec<PathBuf>, permanent: bool, after: Option<ShellDeleteAfter>, window: &mut Window, cx: &mut Context<Self>) {
         if paths.is_empty() {
             return;
         }
@@ -1393,11 +1392,12 @@ impl FolderView {
         // Total Commander's question (Settings → `tc_confirm_ops`) stands in for the app's own: the items listed, and where they go
         if self.tc_on && cx.global::<crate::settings::Settings>().tc_confirm_ops {
             let listed = paths.clone();
-            crate::tc_confirm::show_delete(&listed, permanent, move |cx| crate::status_center::delete(cx, paths.clone(), permanent), window, cx);
+            let after = after.clone();
+            crate::tc_confirm::show_delete(&listed, permanent, move |cx| crate::status_center::delete_then(cx, paths.clone(), permanent, after_delete(after.clone())), window, cx);
             return;
         }
         if !ask {
-            crate::status_center::delete(cx, paths, permanent);
+            crate::status_center::delete_then(cx, paths, permanent, after_delete(after));
             return;
         }
         let what = if paths.len() == 1 {
@@ -1417,7 +1417,7 @@ impl FolderView {
             None,
             vec![
                 crate::prompt::Button::new(t!("Sil"), if permanent { crate::prompt::Kind::Danger } else { crate::prompt::Kind::Primary }, move |_, _, cx| {
-                    crate::status_center::delete(cx, paths.clone(), permanent);
+                    crate::status_center::delete_then(cx, paths.clone(), permanent, after_delete(after.clone()));
                     Ok(())
                 }),
                 crate::prompt::Button::cancel(),
@@ -2040,15 +2040,16 @@ impl FolderView {
             None
         };
         let item = |id: u32, label: &str| ExtraItem { id, label: label.to_string(), enabled: true };
+        let keys = |label: &str, built_in: &str| crate::keymap_editor::native_label(label, built_in, cx);
         let shares = self.lists_shares();
         let extra: Vec<ExtraItem> = if background {
             vec![
                 // (Explorer's own Refresh row is its view's, not the folder's: the shell's menu for a folder's background comes
                 // without it, so with "Always the classic Windows menu" on there was no Refresh in any folder, issue 3696)
-                item(MENU_REFRESH, t!("Yenile\tCtrl+R")),
-                ExtraItem { enabled: !shares, ..item(MENU_NEW_FOLDER, t!("Yeni klasör\tCtrl+Shift+N")) },
+                item(MENU_REFRESH, &keys(t!("Yenile\tCtrl+R"), "Ctrl+R")),
+                ExtraItem { enabled: !shares, ..item(MENU_NEW_FOLDER, &keys(t!("Yeni klasör\tCtrl+Shift+N"), "Ctrl+Shift+N")) },
                 ExtraItem { enabled: !shares, ..item(MENU_NEW_TEXT, t!("Yeni metin belgesi")) },
-                ExtraItem { id: MENU_PASTE, label: t!("Yapıştır\tCtrl+V").into(), enabled: !shares && (cloud_clipboard() || crate::archive_view::can_paste()) },
+                ExtraItem { id: MENU_PASTE, label: keys(t!("Yapıştır\tCtrl+V"), "Ctrl+V"), enabled: !shares && (cloud_clipboard() || crate::archive_view::can_paste()) },
                 item(MENU_TERMINAL, crate::ctx_menu::terminal_labels().0),
                 item(MENU_TERMINAL_ADMIN, crate::ctx_menu::terminal_labels().1),
                 item(MENU_COPY_PATH, t!("Yolu kopyala")),
@@ -2065,19 +2066,19 @@ impl FolderView {
                 v.push(item(MENU_TERMINAL, crate::ctx_menu::terminal_labels().0));
                 v.push(item(MENU_TERMINAL_ADMIN, crate::ctx_menu::terminal_labels().1));
             }
-            v.push(item(MENU_COPY_PATH, t!("Yolu kopyala\tCtrl+Shift+C")));
+            v.push(item(MENU_COPY_PATH, &keys(t!("Yolu kopyala\tCtrl+Shift+C"), "Ctrl+Shift+C")));
             v.push(item(MENU_COPY_NAME, t!("Adı kopyala")));
             if !single_dir {
                 v.push(item(MENU_COPY_STEM, t!("Adı uzantısız kopyala")));
             }
             if !self.is_search() && crate::bulk_rename::can_bulk_rename(&items) {
-                v.push(item(MENU_BULK_RENAME, t!("Toplu yeniden adlandır…\tF2")));
+                v.push(item(MENU_BULK_RENAME, &keys(t!("Toplu yeniden adlandır…\tF2"), "F2")));
             }
             if !items.is_empty() && items.iter().all(|p| rf_archive::is_supported(p)) {
                 v.push(item(MENU_EXTRACT_HERE, t!("Buraya çıkar")));
                 v.push(item(MENU_EXTRACT_SMART, t!("Akıllı çıkar")));
                 if items.len() == 1 {
-                    v.push(item(MENU_EXTRACT_TO, &format!("{} {}{}", t!("Klasöre çıkar:"), archive_stem(&items[0]), std::path::MAIN_SEPARATOR)));
+                    v.push(item(MENU_EXTRACT_TO, &format!("{} {}{}", t!("Klasöre çıkar:"), rf_archive::own_dir_name(&items[0]), std::path::MAIN_SEPARATOR)));
                 } else {
                     v.push(item(MENU_EXTRACT_TO, t!("Her birini kendi klasörüne çıkar")));
                 }
@@ -2099,7 +2100,7 @@ impl FolderView {
             } else if cx.global::<crate::tags::Tags>().0.any_tagged(&items) {
                 v.push(item(MENU_CLEAR_TAGS, t!("Tüm etiketleri kaldır")));
             }
-            v.push(item(MENU_SHELF, t!("Rafa ekle\tCtrl+Shift+S")));
+            v.push(item(MENU_SHELF, &keys(t!("Rafa ekle\tCtrl+Shift+S"), "Ctrl+Shift+S")));
             // as in our own menu, where it is a submenu (issue 1074: "Send with Ferry" was missing with "Always the classic
             // Windows menu" on); here it opens a second menu with the devices, as "Tag…" does
             if crate::ferry::running(cx) && !items.iter().any(|p| crate::archive_view::split(p).is_some() && !p.exists()) {
@@ -2833,6 +2834,63 @@ mod rename_preview_tests {
         };
         assert!(held(true).is_ok() && tried.get() == 2);
         assert!(held(false).is_err() && tried.get() == 1);
+    }
+}
+
+type ShellDeleteAfter = (WeakEntity<FolderView>, std::collections::HashSet<String>);
+
+/// File-system paths of selected shell-folder items when every item has one (for example a saved `.search-ms` search
+/// whose results live on disk). Returns `None` when the selection is empty or holds a device item with no file-system
+/// path, which stays on the device delete path (issue #8911).
+fn shell_fs_paths(items: &[rf_win::shellfolder::ShellChild]) -> Option<Vec<PathBuf>> {
+    (!items.is_empty() && items.iter().all(|c| c.fs_path.is_some()))
+        .then(|| items.iter().filter_map(|c| c.fs_path.clone()).collect())
+}
+
+fn after_delete(shell: Option<ShellDeleteAfter>) -> Option<crate::status_center::OnDone> {
+    shell.map(|(view, gone)| {
+        Box::new(move |ok, cx: &mut App| {
+            let _ = view.update(cx, |v, cx| if ok { v.remove_shell_items(&gone, cx) } else { v.refresh(cx) });
+        }) as crate::status_center::OnDone
+    })
+}
+
+#[cfg(test)]
+mod shell_delete_tests {
+    use std::path::PathBuf;
+
+    use rf_win::shellfolder::ShellChild;
+
+    use super::shell_fs_paths;
+
+    fn item(name: &str, parsing: &str, fs_path: Option<&str>) -> ShellChild {
+        ShellChild {
+            name: name.into(),
+            parsing: parsing.into(),
+            is_folder: false,
+            fs_path: fs_path.map(PathBuf::from),
+            size: Some(1),
+            modified_ms: Some(1),
+            created_ms: Some(1),
+        }
+    }
+
+    #[test]
+    fn saved_search_items_with_disk_paths_use_regular_delete_routing() {
+        let first = r"C:\Users\me\CrossDevice\Phone\storage\Pictures\Screenshots\one.jpg";
+        let second = r"C:\Users\me\CrossDevice\Phone\storage\Pictures\Screenshots\two.jpg";
+        let items = [item("one.jpg", first, Some(first)), item("two.jpg", second, Some(second))];
+        assert_eq!(shell_fs_paths(&items), Some(vec![PathBuf::from(first), PathBuf::from(second)]));
+    }
+
+    #[test]
+    fn device_only_or_mixed_shell_selections_stay_on_device_delete_routing() {
+        let phone = item("IMG_1.jpg", r"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}\phone\IMG_1.jpg", None);
+        let disk_path = r"C:\Users\me\CrossDevice\Phone\storage\Pictures\one.jpg";
+        let disk = item("one.jpg", disk_path, Some(disk_path));
+        assert_eq!(shell_fs_paths(&[]), None);
+        assert_eq!(shell_fs_paths(std::slice::from_ref(&phone)), None);
+        assert_eq!(shell_fs_paths(&[phone, disk]), None);
     }
 }
 

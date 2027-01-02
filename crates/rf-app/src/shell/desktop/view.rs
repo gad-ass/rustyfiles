@@ -1501,7 +1501,7 @@ impl DesktopView {
                 self.images.update(cx, |c, cx| {
                     if thumbs && !it.cloud_placeholder {
                         // Even a small preview shows the same folder pictures. Fit the shell's answer on the worker.
-                        c.thumbnail_fit(&dir, &e, frame.tl.icon, px, cx)
+                        c.thumbnail_fit(&dir, &e, frame.tl.icon, px, cx).or_else(|| c.file_placeholder(&dir, &e, px, false, cx))
                     } else {
                         // The list's 32 px icon was stretched even at 100 % (a medium desktop icon is 48 px).
                         c.icon_sized(&dir, &e, px, cx)
@@ -1846,7 +1846,10 @@ impl Render for DesktopView {
             cx.on_focus(&self.focus, window, |_, _, cx| cx.notify()).detach();
             cx.on_blur(&self.focus, window, |_, _, cx| cx.notify()).detach();
             cx.observe_window_activation(window, |this, window, cx| {
-                if !window.is_window_active() {
+                if window.is_window_active() {
+                    // (the bin may have been emptied elsewhere meanwhile, as in the main window: issue 7819)
+                    crate::undo::forget_emptied(cx);
+                } else {
                     this.on_window_deactivated(window, cx);
                 }
                 cx.notify();

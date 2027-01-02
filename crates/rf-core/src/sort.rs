@@ -912,8 +912,17 @@ fn is_apostrophe(c: char) -> bool {
 /// apostrophe is only joined to the word when it is a contraction or possessive ending (s, t, d,
 /// m, re, ve, ll, am, i, n), so "Life's" stays "Life's" and "ma'am" is not "Ma'Am". Any other part
 /// starts a new word, which keeps the capital of a name: "O'Brien", "D'Angelo".
-fn title_word(w: &str, tr: bool) -> String {
+///
+/// On a Turkish locale the endings Turkish writes after a name are joined too: "Ankara'dan", "Ayşe'nin", "A'dan Z'ye".
+fn title_word(w: &str, turkish: bool) -> String {
     const JOINED: [&str; 10] = ["s", "t", "d", "m", "re", "ve", "ll", "am", "i", "n"];
+    const TURKISH_ENDINGS: &[&str] = &[
+        "a", "e", "ı", "i", "u", "ü", "ya", "ye", "yı", "yi", "yu", "yü", "na", "ne", "nı", "ni", "nu", "nü",
+        "da", "de", "ta", "te", "nda", "nde", "dan", "den", "tan", "ten", "ndan", "nden", "daki", "deki", "taki", "teki", "ndaki", "ndeki", "dakiler", "dekiler", "takiler", "tekiler",
+        "ın", "in", "un", "ün", "nın", "nin", "nun", "nün", "la", "le", "yla", "yle", "ca", "ce", "ça", "çe", "lı", "li", "lu", "lü", "ki",
+        "lar", "ler", "lara", "lere", "ları", "leri", "ların", "lerin", "larda", "lerde", "lardan", "lerden",
+    ];
+    let tr = turkish && is_turkish_word(w);
     let mut out = String::with_capacity(w.len());
     let mut rest = w;
     let mut first = true;
@@ -923,9 +932,16 @@ fn title_word(w: &str, tr: bool) -> String {
             None => (rest, ""),
         };
         let joined = !first && JOINED.iter().any(|e| part.eq_ignore_ascii_case(e));
+        // (a capital I in an ending may be either i: the vowel before it says which, "ANKARA'NIN" is "Ankara'nın" and "AYŞE'NIN" "Ayşe'nin")
+        let ending = |before: &str| {
+            let back = before.chars().rev().find(|c| "aeıioöuüAEIİOÖUÜ".contains(*c)).is_some_and(|c| "aıouAIOU".contains(c));
+            [back, !back].map(|dotless| part.chars().map(|c| lower_char(c, dotless)).collect::<String>()).into_iter().find(|e| TURKISH_ENDINGS.contains(&e.as_str()))
+        };
         let mut cs = part.chars();
         if joined {
             out.extend(cs.map(|c| lower_char(c, tr)));
+        } else if let Some(ending) = (!first && turkish).then(|| ending(&w[..w.len() - rest.len()])).flatten() {
+            out.push_str(&ending);
         } else if let Some(f) = cs.next() {
             out.push_str(&upper_char(f, tr));
             out.extend(cs.map(|c| lower_char(c, tr)));
@@ -939,11 +955,12 @@ fn title_word(w: &str, tr: bool) -> String {
 }
 
 fn title_with(s: &str, turkish: bool) -> String {
+    use unicode_normalization::char::is_combining_mark;
     let mut out = String::with_capacity(s.len());
     let mut word = String::new();
     let flush = |word: &mut String, out: &mut String| {
         if !word.is_empty() {
-            out.push_str(&title_word(word, turkish && is_turkish_word(word)));
+            out.push_str(&title_word(word, turkish));
             word.clear();
         }
     };
@@ -951,6 +968,9 @@ fn title_with(s: &str, turkish: bool) -> String {
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
         if c.is_alphanumeric() {
+            word.push(c);
+        } else if is_combining_mark(c) && word.ends_with(|p: char| p.is_alphabetic() || is_combining_mark(p)) {
+            // a Mac writes é as e and an accent, and the accent does not end the word (not after a digit: "1️⃣photo" is "1️⃣Photo")
             word.push(c);
         } else if is_apostrophe(c) && !word.is_empty() && chars.peek().is_some_and(|n| n.is_alphanumeric()) {
             word.push(c);
@@ -997,6 +1017,11 @@ const RANK_TURKISH_I: u32 = 0x1000 + (b'i' - b'a') as u32 * 4 - 2;
 ///   whose place in the alphabet a code point cannot name (Han, kana, accented Latin).
 #[inline]
 fn rank(c: char) -> u32 {
+    // The table above already holds every ASCII weight; the branches below are for the rest.
+    // (`natural_cmp` and a mixed name's key still weigh their ASCII characters through here.)
+    if c.is_ascii() {
+        return if c == 'I' && TURKISH.load(AtomicOrdering::Relaxed) { RANK_TURKISH_I } else { RANK_ASCII[c as usize] };
+    }
     const LETTERS: u32 = 0x1000;
     const DIGITS: u32 = 0x100;
     let r = |b: char| LETTERS + (b as u32 - 'a' as u32) * 4;
@@ -1787,5 +1812,25 @@ mod tests {
         assert_eq!(title_with("MA'AM HAWAI'I", true), "Ma'am Hawai'i", "any case of the source");
         // a name is still capitalized
         assert_eq!(title_with("d'angelo o'brien l'oreal", true), "D'Angelo O'Brien L'Oreal");
+    }
+
+    /// Names from a Mac have their accents as separate characters: "résumé" became "RéSumé".
+    #[test]
+    fn a_separate_accent_keeps_its_word_together_in_title_case() {
+        assert_eq!(title_with("re\u{301}sume\u{301} CAFE\u{301}'S", false), "Re\u{301}sume\u{301} Cafe\u{301}'s");
+        assert_eq!(title_with("a\u{308}pfel u\u{308}ber vie\u{323}\u{302}t", false), "A\u{308}pfel U\u{308}ber Vie\u{323}\u{302}t");
+        assert_eq!(title_with("1\u{fe0f}\u{20e3}photo", false), "1\u{fe0f}\u{20e3}Photo", "a number in a box is not a part of the word");
+    }
+
+    #[test]
+    fn a_turkish_ending_after_an_apostrophe_stays_lowercase_on_a_turkish_locale() {
+        assert_eq!(title_with("ankara'dan izmir'e", true), "Ankara'dan Izmir'e");
+        assert_eq!(title_with("ayşe'nin düğünü, atatürk’ün evi", true), "Ayşe'nin Düğünü, Atatürk’ün Evi", "the curly apostrophe too");
+        assert_eq!(title_with("AYŞE'NİN IŞIK'IN", true), "Ayşe'nin Işık'ın", "any case of the source");
+        assert_eq!(title_with("a'dan z'ye 2026'da", true), "A'dan Z'ye 2026'da");
+        assert_eq!(title_with("o'brien'ın d'angelo'dan", true), "O'Brien'ın D'Angelo'dan", "a name inside keeps its capital");
+        assert_eq!(title_with("ANKARA'NIN İZMİR'İ van gölü'ndeki türkler'in", true), "Ankara'nın İzmir'i Van Gölü'ndeki Türkler'in");
+        assert_eq!(title_with("ANKARA'DAKI AYŞE'NIN AYDIN'IN paris'tekiler", true), "Ankara'daki Ayşe'nin Aydin'ın Paris'tekiler");
+        assert_eq!(title_with("ankara'dan İZMİR'İ", false), "Ankara'Dan İzmir'İ", "other locales are as they were");
     }
 }

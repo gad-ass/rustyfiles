@@ -1004,6 +1004,14 @@ pub fn close(window: &mut Window, cx: &mut App) {
     close_inner(true, window, cx);
 }
 
+/// The content of `window` was scrolled: a menu that window opened in popup windows of its own closes. (A menu drawn inside the
+/// window hears the wheel itself, and the wheel over a popup goes to that popup, whose long list scrolls.)
+pub fn close_scrolled_under(window: &mut Window, cx: &mut App) {
+    if host(cx).is_some_and(|h| h.popup && !h.waiting && !h.passive && h.main == window.window_handle()) {
+        close(window, cx);
+    }
+}
+
 type OnDismiss = Rc<RefCell<Option<Box<dyn FnOnce(&mut App)>>>>;
 
 /// Runs what [`on_dismiss_for`] left, once. (Taken out first: it may open or close a menu itself.)
