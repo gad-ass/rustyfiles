@@ -443,10 +443,10 @@ fn ask_clashes(
         .collect();
     let conflicts: Vec<Conflict> = list.iter().map(|(_, c)| c.clone()).collect();
     let Some(resolved) = ask(&conflicts) else { return Ok(None) };
-    for ((top, _), r) in list.into_iter().zip(resolved) {
-        let taken = match r {
+    for ((top, c), r) in list.into_iter().zip(resolved) {
+        let taken = match c.settled(r) {
             Resolve::Replace => rf_archive::Taken::Replace,
-            Resolve::Skip => rf_archive::Taken::Skip,
+            Resolve::Skip | Resolve::Newer => rf_archive::Taken::Skip,
             Resolve::KeepBoth => rf_archive::Taken::KeepBoth,
             Resolve::As(name) => rf_archive::Taken::As(name),
         };
@@ -663,6 +663,10 @@ fn mtime_ms(p: &Path) -> i64 {
 }
 
 fn listing(archive: &Path) -> anyhow::Result<Listing> {
+    listing_until(archive, &|| false)
+}
+
+fn listing_until(archive: &Path, stop: &dyn Fn() -> bool) -> anyhow::Result<Listing> {
     let m = mtime_ms(archive);
     {
         let g = LISTINGS.lock().unwrap();
@@ -673,7 +677,7 @@ fn listing(archive: &Path) -> anyhow::Result<Listing> {
         }
     }
     let opts = options(archive);
-    let l: Listing = Arc::new(rf_archive::list_with(archive, &opts)?);
+    let l: Listing = Arc::new(rf_archive::list_until(archive, &opts, stop)?);
     let mut g = LISTINGS.lock().unwrap();
     let c = g.get_or_insert_with(HashMap::new);
     if c.len() > 32 {
@@ -878,7 +882,12 @@ fn folder_size_from_members(
 
 /// The entries directly inside `inner` (folders implied by deeper paths included).
 pub fn list_inside(archive: &Path, inner: &Path) -> anyhow::Result<Vec<Entry>> {
-    let l = listing(archive)?;
+    list_inside_until(archive, inner, &|| false)
+}
+
+/// [`list_inside`], given up once `stop` says so (issue 8945).
+pub fn list_inside_until(archive: &Path, inner: &Path, stop: &dyn Fn() -> bool) -> anyhow::Result<Vec<Entry>> {
+    let l = listing_until(archive, stop)?;
     let prefix = member_prefix(inner);
     // Sort without regard to case, but keep both spellings when the archive has both (#5103).
     let mut out: BTreeMap<(String, String), Entry> = BTreeMap::new();
