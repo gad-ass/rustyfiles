@@ -51,6 +51,9 @@ pub struct Request {
     /// to the folder last picked in for this app, as Windows' own dialog does with its memory (HANO on Discord, 2026-12-05).
     #[serde(default)]
     pub folder_from_app: Option<bool>,
+    /// The app asked that its files stay out of the recent items (FOS_DONTADDTORECENT). (A DLL older than this field does not send it.)
+    #[serde(default)]
+    pub not_recent: bool,
 }
 
 /// Whether an app that showed an Open dialog also takes a folder from it, from what its OK button says for each kind of selection.
