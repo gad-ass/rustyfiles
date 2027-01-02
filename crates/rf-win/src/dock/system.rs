@@ -96,6 +96,8 @@ pub enum SystemEvent {
     LayoutChanged,
     /// The light / dark theme or the accent colour changed. Read [`crate::accent`] again.
     ThemeChanged,
+    /// Windows announced a new wallpaper (`WM_SETTINGCHANGE` with `SPI_SETDESKWALLPAPER`). Read it again.
+    WallpaperSet,
     /// A full-screen application came to the front on the primary monitor (`true`) or left it (`false`).
     Fullscreen(bool),
     /// A window focus or size change arrived that may affect full-screen state on a secondary monitor
@@ -1450,6 +1452,8 @@ unsafe extern "system" fn wndproc(hwnd: windows::Win32::Foundation::HWND, msg: u
             WM_SETTINGCHANGE => {
                 if wp.0 == SPI_SETWORKAREA {
                     schedule_layout(ctx);
+                } else if crate::desktop::wallwatch::is_wallpaper_setting_change(wp.0) {
+                    ctx.emit(SystemEvent::WallpaperSet);
                 } else if wp.0 == 0 && lp.0 != 0 {
                     // a named setting: "ImmersiveColorSet" is the theme or the accent, "TraySettings" the Windows taskbar's own
                     let name = windows::core::PCWSTR(lp.0 as *const u16).to_string().unwrap_or_default();

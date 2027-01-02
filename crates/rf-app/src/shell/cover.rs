@@ -607,6 +607,13 @@ fn ensure_app_watch(cx: &mut App) {
     .detach();
 }
 
+/// Windows announced a new wallpaper: the follower looks again. (It was written for this message, and no window passed it on.)
+pub fn wallpaper_set(cx: &mut App) {
+    if let Some(host) = cx.try_global::<CoverHost>() {
+        host._follower.poke(rf_win::desktop::wallwatch::Cause::SettingChange);
+    }
+}
+
 /// The shell host noticed that the shell's desktop window came or went (Explorer closed, restarted, replaced). The desktop windows are
 /// placed again at once (to the bottom of the z-order without a shell desktop, directly above it with one) and the wallpaper is read
 /// again, by the route that fits (see `rf_core::desktop::cover::bare`). Nothing at all while cover mode is off.

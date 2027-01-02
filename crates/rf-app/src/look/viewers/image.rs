@@ -344,7 +344,8 @@ pub struct ImageView {
     looks_for_sequence: bool,
     /// The state the file had when its picture was read, to read it again when a render writes over it.
     stamp: Option<Stamp>,
-    whole_frame: Option<Task<()>>,
+    /// The frame the film stopped at, on its way to be loaded whole.
+    whole_frame: Option<(PathBuf, Task<()>)>,
     /// Where the mouse button went down on the picture.
     pressed_at: Option<(f32, f32)>,
     /// The longer side of the pictures the player makes, in the screen's pixels.
@@ -454,6 +455,12 @@ fn ready_to_play(path: &Path) -> Option<Ready> {
     Some(Ready { source: DecodedSource::Image, width, height, exif: Vec::new(), has_alpha, frame: Some(image), animation: Some(film), turned: 0 })
 }
 
+/// The sequence a file is a frame of. A file that moves by itself plays as the film it is, whatever number stands in its name.
+fn sequence_of(path: &Path) -> Option<Timeline> {
+    let moves = rf_win::look::decode::Animation::open(path).is_some_and(|a| a.expected() > 1);
+    if moves { None } else { reader::find(path) }
+}
+
 fn image_size(img: &RenderImage) -> (u32, u32) {
     let s = img.size(0);
     (s.width.0 as u32, s.height.0 as u32)
@@ -545,6 +552,29 @@ fn checker(dark: bool) -> Arc<RenderImage> {
         })
         .clone()
     })
+}
+
+/// From this many pixels on, pictures are decoded one at a time (about 160 MB once decoded).
+const HEAVY_PIXELS: u64 = 40_000_000;
+
+fn is_heavy((w, h): (u32, u32)) -> bool {
+    u64::from(w) * u64::from(h) >= HEAVY_PIXELS
+}
+
+/// The right to decode a very large picture, held until it is decoded; nothing for any other picture.
+///
+/// WHY. A decoder cannot be stopped half way. Stepping through 15000 x 15000 pictures left one running for every picture passed, each
+/// with hundreds of MB, until the memory was gone (issue 8952). A picture that is passed while it waits here is never decoded: its
+/// view drops the task.
+async fn turn_to_decode(path: &Path, dims: Option<(f32, f32)>) -> Option<futures::lock::MutexGuard<'static, ()>> {
+    static TURN: futures::lock::Mutex<()> = futures::lock::Mutex::new(());
+    let dims = dims.map(|(w, h)| (w as u32, h as u32)).or_else(|| rf_win::look::decode::dimensions(path))?;
+    if is_heavy(dims) { Some(TURN.lock().await) } else { None }
+}
+
+/// Whether the film has left the frame `of`: it runs, or stands at another one.
+fn is_passed(of: &Path, moving: bool, now: Option<&Path>) -> bool {
+    moving || now != Some(of)
 }
 
 impl ImageView {
@@ -650,11 +680,7 @@ impl ImageView {
         }
         self.looks_for_sequence = true;
         let path = self.path.clone();
-        let look = cx.background_spawn(async move {
-            // (a file that moves by itself plays as the film it is, whatever number stands in its name)
-            let moves = rf_win::look::decode::Animation::open(&path).is_some_and(|a| a.expected() > 1);
-            if moves { None } else { reader::find(&path) }
-        });
+        let look = cx.background_spawn(async move { sequence_of(&path) });
         self._tasks.push(cx.spawn(async move |this, cx| {
             let line = look.await;
             let _ = this.update(cx, |v, cx| {
@@ -697,6 +723,10 @@ impl ImageView {
         self.stamp = name.and_then(|n| line.slot_of_name(n)).and_then(|s| line.file_at(s)).map(|f| f.stamp);
         cx.observe(&player, |v, player, cx| {
             let p = player.read(cx);
+            // (the film went on: a frame that still waits for its turn gives its place up, and the next picture does not wait for it)
+            if v.whole_frame.as_ref().is_some_and(|(of, _)| is_passed(of, p.moving(), p.path().as_deref())) {
+                v.whole_frame = None;
+            }
             // (opened at a frame that does not read, the film would play at the size of its icon)
             if !v.dims_are_own
                 && let Some(shot) = p.shot()
@@ -736,8 +766,14 @@ impl ImageView {
         }
         let (file, pass, side) = (path.clone(), self.film_pass.clone(), self.max_side());
         let of = pass.clone();
-        let load = cx.background_spawn(async move { frame::open(&file, of.as_ref()).and_then(|f| f.whole(side)).map(ready_frame) });
-        self.whole_frame = Some(cx.spawn(async move |this, cx| {
+        let load = cx.background_spawn(async move {
+            // (a step through very large frames is a step through very large pictures: a frame that is passed while it waits is not
+            // read. The film never waits: it reads its own small pictures. The size is the file's own, `dims` may be a smaller copy's)
+            let _turn = turn_to_decode(&file, None).await;
+            frame::open(&file, of.as_ref()).and_then(|f| f.whole(side)).map(ready_frame)
+        });
+        let stop = path.clone();
+        let whole = cx.spawn(async move |this, cx| {
             let loaded = match load.await {
                 Ok(d) => Ok(Self::turn_like_view(&this, d, cx).await),
                 Err(fault) => Err(fault),
@@ -771,7 +807,8 @@ impl ImageView {
                 v.set_channel_picture(None, cx);
                 v.loaded(Ok(d), None, cx);
             });
-        }));
+        });
+        self.whole_frame = Some((stop, whole));
     }
 
     /// The player's picture, while it is the one to show: the film runs, or the frame it stopped at is not loaded whole yet.
@@ -839,7 +876,9 @@ impl ImageView {
         let path = self.path.clone();
         let decode = if raw { decode_picture } else { decode_full };
         let side = self.max_side();
+        let dims = self.dims;
         let full = cx.background_spawn(async move {
+            let _turn = turn_to_decode(&path, dims).await;
             match ready_to_play(&path) {
                 Some(film) => Ok(film),
                 None => decode(&path, side).map(ready),
@@ -1437,6 +1476,53 @@ mod tests {
         Probe { ext: Probe::ext_of(&path), path, head: Vec::new(), is_dir: false, exists: true }
     }
 
+    /// What waits for its turn is a task of the view, so closing the view ends it; the film going on does too.
+    #[test]
+    fn a_frame_the_film_has_left_is_not_loaded_whole() {
+        let (of, other) = (std::path::Path::new("shot.0010.exr"), std::path::Path::new("shot.0011.exr"));
+        assert!(!super::is_passed(of, false, Some(of)));
+        assert!(super::is_passed(of, false, Some(other)), "a step on");
+        assert!(super::is_passed(of, true, Some(of)), "played on");
+        assert!(super::is_passed(of, false, None), "gone");
+    }
+
+    /// Issue 8952: of two very large pictures the second waits, one that is passed meanwhile gives its place up, and a picture of an
+    /// ordinary size never waits.
+    #[test]
+    fn very_large_pictures_are_decoded_one_at_a_time() {
+        use futures::FutureExt;
+        let path = std::path::Path::new("no such picture.png");
+        let first = super::turn_to_decode(path, Some((15000., 15000.))).now_or_never().flatten();
+        assert!(first.is_some());
+        let mut passed = Box::pin(super::turn_to_decode(path, Some((15000., 15000.))));
+        assert!(passed.as_mut().now_or_never().is_none());
+        assert!(super::turn_to_decode(path, Some((6000., 4000.))).now_or_never().is_some_and(|turn| turn.is_none()));
+        // (a frame a film stops at: its size is read from the file, here the header of a bitmap without its pixels)
+        let frame = std::env::temp_dir().join(format!("rf-image-heavy-{}.bmp", std::process::id()));
+        for (side, waits) in [(8000i32, true), (4000, false)] {
+            let mut head = b"BM".to_vec();
+            head.extend([54u32, 0, 54, 40].map(u32::to_le_bytes).concat());
+            head.extend([side, side].map(i32::to_le_bytes).concat());
+            head.extend([1u16, 24].map(u16::to_le_bytes).concat());
+            head.extend([0u8; 24]);
+            std::fs::write(&frame, head).unwrap();
+            assert_eq!(rf_win::look::decode::dimensions(&frame), Some((side as u32, side as u32)));
+            assert_eq!(super::turn_to_decode(&frame, None).now_or_never().is_none(), waits, "{side}");
+        }
+        let _ = std::fs::remove_file(&frame);
+        drop(passed);
+        // (one that is passed just as its turn comes hands it on)
+        let mut passed = Box::pin(super::turn_to_decode(path, Some((8000., 8000.))));
+        assert!(passed.as_mut().now_or_never().is_none());
+        let mut next = Box::pin(super::turn_to_decode(path, Some((15000., 15000.))));
+        assert!(next.as_mut().now_or_never().is_none());
+        drop(first);
+        drop(passed);
+        assert!(next.as_mut().now_or_never().flatten().is_some());
+        drop(next);
+        assert!(super::turn_to_decode(path, Some((15000., 15000.))).now_or_never().flatten().is_some());
+    }
+
     /// The 3×2 picture `1 2 3 / 4 5 6` turned, as its width, its height and the first byte of each pixel.
     fn turned(quarters: u8) -> (u32, u32, Vec<u8>) {
         let data = (1..=6u8).flat_map(|n| [n, n + 10, n + 20, n + 30]).collect();
@@ -1458,6 +1544,32 @@ mod tests {
     #[test]
     fn two_turns_stand_the_picture_on_its_head() {
         assert_eq!(turned(2), (3, 2, vec![6, 5, 4, 3, 2, 1]));
+    }
+
+    #[test]
+    fn a_numbered_file_that_moves_by_itself_is_no_frame_of_a_sequence() {
+        let dir = std::env::temp_dir().join(format!("rf-look-moving-frames-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let save = |name: String, frames: u32| {
+            let mut png = png::Encoder::new(fs::File::create(dir.join(name)).unwrap(), 2, 2);
+            png.set_color(png::ColorType::Rgb);
+            if frames > 1 {
+                png.set_animated(frames, 0).unwrap();
+            }
+            let mut png = png.write_header().unwrap();
+            for n in 0..frames {
+                png.write_image_data(&[n as u8 * 200; 12]).unwrap();
+            }
+            png.finish().unwrap();
+        };
+        for n in 1..=3 {
+            save(format!("moving.{n:04}.png"), 2);
+            save(format!("still.{n:04}.png"), 1);
+        }
+        let (moving, still) = (dir.join("moving.0001.png"), dir.join("still.0001.png"));
+        let found = (super::reader::find(&moving).is_some(), super::sequence_of(&moving).is_some(), super::sequence_of(&still).is_some());
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(found, (true, false, true), "(by its name alone, by what is in it, one that does not move)");
     }
 
     #[test]

@@ -373,7 +373,9 @@ fn write_part(src: &Path, mut from: std::fs::File, mut to: std::fs::File, md: &s
     }
     // (before the permissions: a read-only file takes none)
     copy_user_xattrs(&from, &to);
-    to.set_permissions(std::fs::Permissions::from_mode(md.mode() & 0o7777))?;
+    // (best effort, as for a folder: a share or a phone that GVfs shows keeps no permissions and refuses them, and no file could be
+    // copied there. The copy is then as closed as it was made)
+    let _ = to.set_permissions(std::fs::Permissions::from_mode(md.mode() & 0o7777));
     if let (Ok(a), Ok(m)) = (md.accessed(), md.modified()) {
         let _ = to.set_times(std::fs::FileTimes::new().set_accessed(a).set_modified(m));
     }
@@ -1356,6 +1358,24 @@ mod tests {
         assert!(transfer(Transfer::Copy, &[PathBuf::from("/proc/self/mem")], &d.join("out"), &t).is_err());
         assert_eq!(std::fs::read_dir(d.join("out")).unwrap().count(), 0);
         assert!(t.results.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// GVfs refuses a file's permissions on an SMB share and a phone, and every copy to them failed.
+    #[test]
+    fn a_copy_arrives_where_permissions_cannot_be_set() {
+        let d = scratch("no-permissions");
+        let src = d.join("a.txt");
+        std::fs::write(&src, b"hello").unwrap();
+        // (this thread's name: a file that can be written, on a file system that lets no one change permissions)
+        let name = Path::new("/proc/thread-self/comm");
+        let to = std::fs::OpenOptions::new().write(true).open(name).unwrap();
+        assert!(to.set_permissions(std::fs::Permissions::from_mode(0o644)).is_err());
+        let t = tracker();
+        let mut run = Run { tracker: &t, done_items: 0, total_items: 1, done_bytes: 0, total_bytes: 5, last_report: None, errors: Vec::new() };
+        let md = std::fs::metadata(&src).unwrap();
+        assert!(write_part(&src, std::fs::File::open(&src).unwrap(), to, &md, &mut run, Verify::Off).unwrap());
+        assert_eq!(std::fs::read(name).unwrap(), b"hello\n");
         let _ = std::fs::remove_dir_all(&d);
     }
 
