@@ -667,7 +667,7 @@ fn no_results(p: &Palette, s: &Settings, all: &[Found], query: &str) -> Vec<AnyE
     }
     rows.push(link_row(p, "set-found-discord", L::Users, t!("Discord'da sorun"), None, |_, _| open_url(DISCORD_URL)));
     // (Windows' catalogue is read once in the background: until then there is nothing to show, and the next keystroke has it)
-    let windows: Vec<crate::quick_search::Item> = crate::settings_rows::find(&crate::quick_search::fold(query), &|_| 0).into_iter().take(3).collect();
+    let windows: Vec<crate::quick_search::Item> = crate::settings_rows::find(&crate::quick_search::ParsedQuery::new(crate::quick_search::fold(query)), &|_| 0).into_iter().take(3).collect();
     if windows.is_empty() {
         crate::settings_rows::warm();
     } else {
@@ -3356,8 +3356,8 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     v.push(card(
         p,
         L::Settings,
-        t!("Ayarlar ve Geri Dönüşüm Kutusu yeni sekmede açılsın"),
-        Some(t!("Açık klasör yerinde kalır. Giriş sayfasından ya da bu iki sayfadan birinden açılınca aynı sekmede açılırlar.")),
+        t!("Ayarlar, Geri Dönüşüm Kutusu ve hyperdownload yeni sekmede açılsın"),
+        Some(t!("Açık klasör yerinde kalır. Giriş sayfasından ya da bu sayfalardan birinden açılınca aynı sekmede açılırlar.")),
         sw("pages-new-tab", p, s.pages_in_new_tab, |s, v| s.pages_in_new_tab = v),
     ));
     v.push(key_card(
@@ -4457,17 +4457,19 @@ fn backdrop_card(p: &Palette, s: &Settings) -> AnyElement {
     // (HyperGlass stays the shown choice while the graphics card is missing and Acrylic stands in for it; choosing it again tries the
     // glass once more, see `rf_settings::glass_gpu`)
     let shown = if s.backdrop == BackdropPref::Glass { BackdropPref::Glass } else { s.backdrop_in_use() };
-    let control = dropdown("backdrop", p, shown, choices, |s, v| {
+    let control = dropdown_then("backdrop", p, shown, choices, |s, v| s.backdrop = v, |v, cx| {
         if v == BackdropPref::Glass {
             crate::settings::set_glass_no_device(false);
+            crate::settings::set_glass_card_slow(false);
+            crate::glass::chosen(cx);
         }
-        s.backdrop = v
     });
     let mut notes: Vec<String> = Vec::new();
     if s.backdrop == BackdropPref::Glass {
         match crate::settings::glass_gpu_block() {
             Some(true) => notes.push(t!("HyperGlass yalnızca ekran kartıyla çizilir. Arayüz işlemciyle çizilirken (Sistem › Performans › Çizim) yerine Akrilik kullanılır.").to_string()),
             Some(false) => notes.push(t!("Bu bilgisayarın ekran kartı HyperGlass'ı çizemiyor (Direct3D 11 gerekir); yerine Akrilik kullanılıyor. HyperGlass'ı yeniden seçmek bir kez daha dener.").to_string()),
+            None if crate::settings::glass_card_slow() => notes.push(t!("Ekran kartı HyperGlass'a şu an yetişemiyor; bir süre yerine Akrilik kullanılıyor, sonra cam yeniden denenir. Çizim yöntemi olarak ekran kartını seçerseniz (Sistem › Performans › Çizim) cam hep açık kalır.").to_string()),
             // (the theme keeps every window black, issue 45: someone looked for the glass in three places. Discord, 1.3.4)
             None if s.theme == ThemePref::Black => notes.push(t!("“Siyah (OLED)” temasında pencereler bilerek siyah kalır, HyperGlass çizilmez. Camı görmek için başka bir tema seçin.").to_string()),
             None => {}
@@ -4569,8 +4571,13 @@ fn choose_glass(preset: crate::glass_preset::Preset, cx: &mut App) {
     // (as the material list does when HyperGlass is picked: try the graphics card once more, `rf_settings::glass_gpu`)
     if preset == crate::glass_preset::Preset::Everywhere {
         crate::settings::set_glass_no_device(false);
+        crate::settings::set_glass_card_slow(false);
     }
     settings::update(cx, |s| crate::glass_preset::apply(s, preset));
+    // (the Dock's glass needs the graphics card too)
+    if preset != crate::glass_preset::Preset::None {
+        crate::glass::chosen(cx);
+    }
 }
 
 /// A Glass preset's name as its box shows it.
@@ -5255,6 +5262,13 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 .children(icon_variant_dropdown(p))
                 .into_any_element(),
         )),
+        (ag(AppearanceGroup::Theme), card(
+            p,
+            L::Folder,
+            t!("HyperGlass simgeler"),
+            Some(t!("rustyfiles masaüstündeki klasörler, arkalarındaki duvar kâğıdını büken cam klasörlere dönüşür. Kendi simgesi olan klasörler değişmez; bir simge paketi ya da temanın klasör resmi seçiliyse o kullanılır.")),
+            sw("hyperglass-icons", p, s.hyperglass_icons, |s, v| s.hyperglass_icons = v),
+        )),
         // Look and feel › Glass and transparency (design 1.2.2, M15): where glass is, then the window's and the menus' materials,
         // then the HyperGlass sliders (the Dock's glass rows follow from the Dock's table, `dock_page::Section::Glass`)
         (ag(AppearanceGroup::Glass), glass_preset_card(p, s)),
@@ -5264,7 +5278,7 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             L::Layers,
             t!("Menü arka planı"),
             Some(t!("Bağlam menülerinin ve açılır listelerin arka planını belirler. Renkler seçili temayı izler.")),
-            dropdown(
+            dropdown_then(
                 "menu-material",
                 p,
                 s.menu_material,
@@ -5277,6 +5291,11 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                     (settings::MenuMaterial::Glass, "HyperGlass".into()),
                 ],
                 |s, v| s.menu_material = v,
+                |v, cx| {
+                    if v == settings::MenuMaterial::Glass {
+                        crate::glass::chosen(cx);
+                    }
+                },
             ),
         )),
         (ag(AppearanceGroup::Glass), hyperglass_tuning(p, s, cx)),
@@ -10888,6 +10907,14 @@ enum PickTarget {
     Git,
     QuickLook,
     DocxTemplate,
+}
+
+/// HyperGlass was chosen on a PC whose graphics card cannot draw it (`crate::glass::chosen`).
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn tell_no_card(cx: &mut App) {
+    let Some(w) = cx.active_window().or_else(|| cx.windows().first().copied()) else { return };
+    let message = t!("HyperGlass, DirectX 11 destekleyen bir ekran kartı ister; bu bilgisayarda öyle bir kart bulunamadı. Yerine düz bir görünüm ya da Akrilik kullanılır. Kartınız DirectX 11 destekliyorsa sürücüsünü güncelleyip HyperGlass'ı yeniden seçin.");
+    notice_on(w, t!("HyperGlass bu bilgisayarda çizilemiyor"), message.to_string(), cx);
 }
 
 /// Shows a notice on the window the user clicked in. The file dialog belongs to the shell thread and its hidden owner so by the
