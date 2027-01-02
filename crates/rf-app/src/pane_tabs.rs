@@ -16,6 +16,7 @@ use super::{
     FolderView, Location, TAB_MIN_W, TITLEBAR_LEAD, TITLEBAR_NEW_TAB_SIZE, Tab, TabDrag, Workspace, hide_tab_drag_popup, marks_to_restore, recent_order, session_place,
     session_text, tab_marks, titlebar_tabs_width,
 };
+use super::sidebar_tree::TabTree;
 use crate::settings::{SessionPaneTabs, Settings};
 use crate::t;
 use crate::theme::{self, Palette};
@@ -41,6 +42,8 @@ pub(super) struct PaneTabs {
     right_name: Option<String>,
     right_pinned: bool,
     right_back_to: Option<EntityId>,
+    /// The sidebar's folder tree of the tab the second pane shows (`Settings::sidebar_tree_per_tab`).
+    right_tree: TabTree,
     /// Where the window's tabs stood that came into the first pane when the view was split: see [`unfolded_order`].
     came_from: Vec<(EntityId, Option<EntityId>)>,
 }
@@ -168,6 +171,7 @@ impl Tab {
         } else {
             (shown.name, shown.pinned, shown.back_to) = (self.name.clone(), self.pinned, self.back_to);
         }
+        shown.tree = own.filter(|_| right).map_or(&self.tree, |o| &o.right_tree).clone();
         let Some(behind) = own.map(|o| &o.behind[usize::from(right)]) else { return (vec![shown], 0) };
         // (it is on the screen, so it is the one used last)
         shown.used.at = behind.tabs.iter().map(|t| t.used.at).max().unwrap_or(0) + 1;
@@ -186,20 +190,51 @@ impl Tab {
         let at = at.min(list.len() - 1);
         let reordered = !right && !same_order(&ids(&self.pane_list(false).0), &ids(&list));
         let shown = list.remove(at);
-        let mut own = self.own.take().unwrap_or_default();
+        let mut own = self.take_own();
         if reordered {
             own.came_from.clear();
         }
         own.behind[usize::from(right)] = Behind { tabs: list, at, reached: shown.used.reached };
         if right {
             self.right = Some(shown.left);
-            (own.right_name, own.right_pinned, own.right_back_to) = (shown.name, shown.pinned, shown.back_to);
+            (own.right_name, own.right_pinned, own.right_back_to, own.right_tree) = (shown.name, shown.pinned, shown.back_to, shown.tree);
         } else {
             self.left = shown.left;
-            (self.name, self.pinned, self.back_to) = (shown.name, shown.pinned, shown.back_to);
+            (self.name, self.pinned, self.back_to, self.tree) = (shown.name, shown.pinned, shown.back_to, shown.tree);
         }
         let needed = own.behind.iter().any(|b| !b.tabs.is_empty()) || own.right_name.is_some() || own.right_pinned;
-        self.own = needed.then_some(own);
+        if !needed && self.right_active {
+            self.tree = own.right_tree;
+        } else if needed {
+            self.own = Some(own);
+        }
+    }
+
+    /// What the panes have, or the start of it: until then both panes have the one folder tree of the split tab.
+    fn take_own(&mut self) -> Box<PaneTabs> {
+        self.own.take().unwrap_or_else(|| Box::new(PaneTabs { right_tree: self.tree.clone(), ..Default::default() }))
+    }
+
+    fn own_mut(&mut self) -> &mut PaneTabs {
+        let own = self.take_own();
+        self.own.insert(own)
+    }
+
+    /// The folder tree of what is in front: with tabs of their own each pane's shown tab has its own.
+    pub(super) fn front_tree(&mut self) -> &mut TabTree {
+        match &mut self.own {
+            Some(own) if self.right_active => &mut own.right_tree,
+            _ => &mut self.tree,
+        }
+    }
+
+    /// The folder trees of everything the tab holds.
+    pub(super) fn trees_mut(&mut self) -> impl Iterator<Item = &mut TabTree> {
+        let own = self.own.iter_mut().flat_map(|o| {
+            let PaneTabs { behind, right_tree, .. } = &mut **o;
+            std::iter::once(right_tree).chain(behind.iter_mut().flat_map(|b| &mut b.tabs).map(|t| &mut t.tree))
+        });
+        std::iter::once(&mut self.tree).chain(own)
     }
 
     /// The folder views behind the panes.
@@ -421,7 +456,7 @@ impl Workspace {
                 return;
             }
             if t.right.as_ref() == Some(left) {
-                t.own.get_or_insert_default().right_name = name;
+                t.own_mut().right_name = name;
                 return;
             }
             if let Some(t) = t.own.iter_mut().flat_map(|o| &mut o.behind).flat_map(|b| &mut b.tabs).find(|t| t.left == *left) {
@@ -500,16 +535,18 @@ impl Workspace {
     /// becomes the window's tabs, so nothing that was open is lost. `left_closed`: the pane that stayed is the one that was the second.
     /// `kept`: see [`Self::tab_to_keep`].
     pub(super) fn unfold_panes(&mut self, ix: usize, left_closed: bool, kept: Option<(Tab, bool)>, cx: &mut Context<Self>) {
-        let own = match self.tabs.get_mut(ix).and_then(|t| t.own.take()) {
-            Some(own) => *own,
-            None if kept.is_some() => PaneTabs::default(),
-            None => return,
-        };
+        let Some(t) = self.tabs.get_mut(ix).filter(|t| t.own.is_some() || kept.is_some()) else { return };
+        let own = *t.take_own();
         let mut front = self.tabs[self.active].left.entity_id();
-        let PaneTabs { behind: [mut first, mut second], right_name, right_pinned, right_back_to, came_from } = own;
+        let PaneTabs { behind: [mut first, mut second], right_name, right_pinned, right_back_to, right_tree, came_from } = own;
         if left_closed {
             let t = &mut self.tabs[ix];
             (t.name, t.pinned, t.back_to) = (right_name, right_pinned, right_back_to);
+        }
+        // (still split, with the setting gone off: the one tree it has now is the one on the screen)
+        let t = &mut self.tabs[ix];
+        if left_closed || t.right_active {
+            t.tree = right_tree;
         }
         let stayed = self.tabs[ix].left.entity_id();
         let left_kept = left_closed && kept.is_some();
@@ -613,7 +650,7 @@ impl Workspace {
                 }
                 tabs.push(tab);
             }
-            let own = self.tabs[ix].own.get_or_insert_default();
+            let own = self.tabs[ix].own_mut();
             own.behind[side] = Behind { at: rec.at.min(tabs.len()), tabs, reached: false };
             if rec.second {
                 own.right_pinned = rec.pinned;
@@ -655,6 +692,16 @@ impl Workspace {
             .child(canvas(move |b, _, _| area.set(b), |_, _, _, _| ()).absolute().size_full())
             .child(tabs)
             .child(plus)
+            // a middle click on the empty part (or "+") opens the tab in this pane, as it does for the window on the window's strip
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                    if cx.global::<Settings>().middle_click_opens_tab {
+                        cx.stop_propagation();
+                        this.in_strip(Some(right), window, cx, |ws, window, cx| ws.open_new_tab(window, cx));
+                    }
+                }),
+            )
             // a tab let go of after the last one goes to the end, as in the window's strip
             .on_drop(cx.listener(move |this, d: &TabDrag, window, cx| {
                 hide_tab_drag_popup(cx);
@@ -717,6 +764,13 @@ impl Workspace {
         .size_full()
     }
 
+    /// The pane whose strip the title bar has at `x`, the empty part after its tabs included. None while the strips are not in the bar.
+    pub(super) fn pane_under_title_bar(&self, x: Pixels, window: &Window, cx: &App) -> Option<bool> {
+        let second = self.second_pane_at.get();
+        let x = if gpui::layout_rtl() { window.viewport_size().width - x } else { x };
+        (self.panes_have_tabs(cx) && !self.pane_strips_in_rows(cx) && second > 0.).then(|| f32::from(x) >= second)
+    }
+
     /// The window's own tabs while the panes have theirs: how many there are, and a click lists them. Not there for one.
     pub(super) fn render_window_tabs_button(&mut self, control_margin: f32, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         if self.tabs.len() < 2 || self.tabs_vertical {
@@ -747,6 +801,7 @@ impl Workspace {
                 .child(Icon::new(L::ChevronDown).size(icon::XS))
                 .occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, _, cx| {
                     let open = !this.tab_dropdown_open;
                     this.close_tab_lists();

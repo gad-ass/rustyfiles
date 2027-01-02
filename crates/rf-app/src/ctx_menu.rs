@@ -1600,8 +1600,8 @@ pub enum BarMenu {
     /// The "…" button: undo and redo, the selection commands, the folder's properties, Settings (issue 55: as Explorer's "See more"
     /// menu has them). First the commands the bar had no room for.
     More(Vec<Item>),
-    /// Layout + view toggles; the flags are workspace state shown as check marks.
-    View { dual: bool, shelf: bool },
+    /// Layout + view toggles; the live workspace handle backs the flyout so toggling dual pane keeps it working.
+    View { workspace: WeakEntity<crate::workspace::Workspace>, dual: bool, can_split: bool, shelf: bool },
     /// The optional Compress button: the "Sıkıştır" submenu for the selection (discussion 677).
     Compress,
     /// The optional Extract button: the "Çıkar" submenu for the selected archives (discussion 677).
@@ -1788,13 +1788,13 @@ impl FolderView {
                 }
                 v
             }
-            BarMenu::View { dual, shelf } if !crate::fluent_menu::in_window_menus() => {
+            BarMenu::View { workspace, .. } if !crate::fluent_menu::in_window_menus() => {
                 // Files' layout flyout (tiles, size slider, switches)
-                // opened after this update: its first frame reads this view
-                window.defer(cx, move |window, cx| crate::layout_panel::open(me, dual, shelf, pos, window, cx));
+                // opened after this update: its first frame reads the live workspace
+                window.defer(cx, move |window, cx| crate::layout_panel::open(workspace, pos, window, cx));
                 return;
             }
-            BarMenu::View { dual, shelf } => {
+            BarMenu::View { dual, can_split, shelf, .. } => {
                 let mut v = layout_items(&me, self.view_mode, self.grid_style, cx);
                 v.push(Item::Separator);
                 // (an item pinned to the command bar is left out here, so it is not offered twice: discussion 2971)
@@ -1813,6 +1813,7 @@ impl FolderView {
                     v.push(
                         Item::action(t!("Çift panel"), icon(L::Columns2), |w, cx| w.dispatch_action(Box::new(crate::actions::ToggleDualPane), cx))
                             .checked(dual)
+                            .enabled(can_split)
                             .hint("Ctrl+Shift+D"),
                     );
                 }
@@ -1893,6 +1894,8 @@ fn select_items(me: &Me, has_selection: bool, compared: bool, cx: &App) -> Vec<I
         Item::action(t!("Seçimi tersine çevir"), icon(L::ArrowLeftRight), act(me, |v, _, cx| v.invert_selected_items(cx))),
         // (discussion 906)
         Item::action(t!("Aynı türdekileri seç"), icon(L::Files), act(me, |v, _, cx| v.select_same_type(cx))).hint(crate::keymap_editor::given_keys("SelectSameType", cx)).enabled(has_selection),
+        // (issue 2034)
+        Item::action(t!("Aynı karakterle başlayanları seç"), icon(L::CaseSensitive), act(me, |v, _, cx| v.select_same_start(cx))).hint(crate::keymap_editor::given_keys("SelectSameStart", cx)).enabled(has_selection),
     ];
     if compared {
         v.push(Item::action(t!("Farklı olanları seç"), icon(L::ListChecks), act(me, |v, _, cx| v.select_compare_differences(cx))));

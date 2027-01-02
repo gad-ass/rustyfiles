@@ -597,6 +597,11 @@ fn tiff(path: &Path, max_side: u32) -> Option<Decoded> {
 
 /// Windows Imaging Component: kurulu codec'ler (HEIC, AVIF, JXL, JPEG XR, kamera RAW…).
 fn wic(path: &Path, max_side: u32) -> anyhow::Result<Decoded> {
+    // (WIC finds one of the three planes of such a file: a red picture, issue 5334)
+    if let Some(b) = super::avif_rgb::decode(path) {
+        let (width, height) = (b.width, b.height);
+        return Ok(Decoded { source: DecodedSource::WindowsCodec, frames: vec![(super::avif_rgb::within(b, max_side), 0)], orientation: 1, exif: Vec::new(), width, height });
+    }
     use windows::Win32::Foundation::GENERIC_READ;
     use windows::Win32::Graphics::Imaging::*;
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
@@ -1353,7 +1358,7 @@ fn decode_full_with_orientation(
     // WIC opened it again and allocated the full decoded frame.
     let native = shell_fallback.is_some() && matches!(ext.as_str(), "jxl" | "heic" | "heif" | "hif")
         && std::fs::File::open(path).is_ok_and(|f| native_photo_header(&ext, f));
-    let bytes = if native { Vec::new() } else {
+    let mut bytes = if native { Vec::new() } else {
         std::fs::read(path).with_context(|| path.display().to_string())?
     };
     if is_svg(&ext) {
@@ -1371,6 +1376,10 @@ fn decode_full_with_orientation(
         }
     }
     if !raw {
+        // (Windows' codec opens the file itself: only the Photoshop reader below still needs these bytes, issue 8952)
+        if ext != "psd" && ext != "psb" {
+            bytes = Vec::new();
+        }
         if let Ok(d) = wic(path, max_side) {
             return Ok(d);
         }

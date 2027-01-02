@@ -952,6 +952,9 @@ struct Tab {
     used: TabUse,
     /// The tabs behind its panes, when they have any (Settings → `dual_pane_own_tabs`).
     own: Option<Box<pane_tabs::PaneTabs>>,
+    /// The sidebar's folder tree as this tab left it (`Settings::sidebar_tree_per_tab`). With tabs of their own in the panes it is the
+    /// one of the first pane's shown tab, see [`Tab::front_tree`].
+    tree: sidebar_tree::TabTree,
 }
 
 /// When a tab was last used (issue 5967). Kept in the tab, so that moving, closing or splitting tabs cannot mix the order up.
@@ -977,6 +980,7 @@ impl Tab {
             last_front: now_secs(),
             used: TabUse::default(),
             own: None,
+            tree: Default::default(),
         }
     }
 
@@ -1754,9 +1758,7 @@ pub(crate) fn reread_touched(touched: &rf_core::touched::Touched, cx: &mut App) 
     // the sizes remembered for the changed folders and every folder above them, also where no pane shows them now (issue 965: a
     // deletion in a subfolder, then Back, showed the parent's old size)
     let all = touched.all_dirs();
-    for d in &all {
-        rf_win::foldersize::shared_cache().invalidate_up(d);
-    }
+    rf_win::foldersize::shared_cache().invalidate_up_many(&all);
     let dirs = touched.remote_dirs();
     for (_, ws) in list {
         let Some(ws) = ws.upgrade() else { continue };
@@ -1789,6 +1791,12 @@ pub(crate) fn reread_archive(archive: &Path, cx: &mut App) {
             v.update(cx, |v, cx| v.reread_archive(archive, cx));
         }
     }
+}
+
+/// Keeps `loc` open while its tab goes to a window of its own: the tab here is gone before that window is made, and an archive's
+/// password would be asked for again there ([`crate::archive_view::OpenPlace`]).
+fn stays_open(loc: &Location) -> Option<crate::archive_view::OpenPlace> {
+    loc.path().map(|p| crate::archive_view::OpenPlace::new(p.to_path_buf()))
 }
 
 /// Whether any app window (not a menu / flyout popup) is still open.
@@ -2488,6 +2496,7 @@ pub(crate) fn hide_all_windows(cx: &mut App) {
 }
 
 pub fn save_all_sessions(cx: &mut App) {
+    crate::restart_windows::remember_session(cx);
     let list = cx.try_global::<OpenWorkspaces>().map(|g| g.0.clone()).unwrap_or_default();
     for (handle, ws) in list {
         let Some(ws) = ws.upgrade() else { continue };
@@ -4380,6 +4389,20 @@ impl Workspace {
 
     pub(crate) fn active_view(&self) -> Entity<FolderView> {
         self.active_tab().clone()
+    }
+
+    pub(crate) fn is_dual_pane(&self) -> bool {
+        self.tabs.get(self.active).is_some_and(|t| t.right.is_some())
+    }
+
+    pub(crate) fn can_toggle_dual_pane(&self, cx: &App) -> bool {
+        self.tabs.get(self.active).is_some_and(|t| {
+            t.right.is_some() || dual_pane_allowed(self.picker.is_some(), matches!(t.left.read(cx).location(), Location::Settings))
+        })
+    }
+
+    pub(crate) fn is_shelf_open(&self) -> bool {
+        self.shelf_open
     }
 
     /// Settings → "dual_pane_tab_card": the pointer came onto (`on`) or left a dual-pane tab (`key`: its left pane). Coming from
@@ -6518,6 +6541,7 @@ impl Workspace {
         for tree in self.side_tree.views() {
             tree.update(cx, |t, cx| t.release_paths(gone.paths, cx));
         }
+        self.tabs.iter_mut().flat_map(Tab::trees_mut).for_each(|t| t.release_paths(gone.paths));
     }
 
     fn release_drive(&mut self, letter: char, cx: &mut Context<Self>) {
@@ -6537,6 +6561,7 @@ impl Workspace {
         for tree in self.side_tree.views() {
             tree.update(cx, |t, cx| t.release_drive(letter, cx));
         }
+        self.tabs.iter_mut().flat_map(Tab::trees_mut).for_each(|t| t.release_drive(letter));
         self.preview.update(cx, |pv, cx| pv.release_drive(letter, cx));
         self.images.update(cx, |c, _| c.cancel_pending());
         cx.notify();
@@ -8453,7 +8478,10 @@ impl Workspace {
                     )
                     .on_mouse_down(
                         MouseButton::Middle,
-                        cx.listener(move |this, _: &MouseDownEvent, window, cx| this.in_strip(pane, window, cx, |ws, window, cx| ws.close_tab(i, window, cx))),
+                        cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.in_strip(pane, window, cx, |ws, window, cx| ws.close_tab(i, window, cx));
+                        }),
                     )
                     .on_mouse_down(
                         MouseButton::Right,
@@ -8534,7 +8562,8 @@ impl Workspace {
                             MouseButton::Middle,
                             cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                                 if ev.position.y < strip_bottom {
-                                    this.in_strip(pane, window, cx, |ws, window, cx| ws.close_tab(i, window, cx))
+                                    cx.stop_propagation();
+                                    this.in_strip(pane, window, cx, |ws, window, cx| ws.close_tab(i, window, cx));
                                 }
                             }),
                         )
@@ -8598,6 +8627,7 @@ impl Workspace {
                 .child(Icon::new(L::ChevronDown).size(icon::SM))
                 .occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.in_strip(pane, window, cx, |ws, _, _| ws.tab_dropdown_open = !ws.tab_dropdown_open);
                     cx.notify();
@@ -8722,6 +8752,7 @@ impl Workspace {
                     .text_xs()
                     .text_color(p.text_secondary)
                     .when(!popups_open, |d| d.tooltip(|_, cx| rf_ui::tooltip::label(t!("Kayıtlı oturum"), cx)))
+                    .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
                     .child(Icon::new(L::Layers).size(px(SESSION_ICON_SIZE)).text_color(p.accent))
                     .child(div().min_w_0().truncate().child(name))
             })
@@ -8777,6 +8808,7 @@ impl Workspace {
                                 .child(Icon::new(if is_compact { L::PictureInPicture2 } else { L::PanelLeft }).size(icon::MD))
                                 .occlude()
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     if narrow_sidebar {
                                         this.narrow_sidebar_open = !this.narrow_sidebar_open;
@@ -8808,6 +8840,18 @@ impl Workspace {
                             let from = d.ix;
                             this.in_strip(d.pane, window, cx, |ws, window, cx| ws.move_tab(from, ws.tabs.len().saturating_sub(1), window, cx))
                         }))
+                        // a middle click on the empty part of the tab bar (or "+") opens a new tab when the setting is on;
+                        // tabs and other controls stop propagation so they keep their own behaviour
+                        .on_mouse_down(
+                            MouseButton::Middle,
+                            cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                                if cx.global::<crate::settings::Settings>().middle_click_opens_tab {
+                                    cx.stop_propagation();
+                                    let pane = this.pane_under_title_bar(ev.position.x, window, cx);
+                                    this.in_strip(pane, window, cx, |ws, window, cx| ws.open_new_tab(window, cx));
+                                }
+                            }),
+                        )
                     }),
         )
     }
@@ -8853,7 +8897,17 @@ impl Workspace {
             .pb_1()
             .gap_1()
             .overflow_y_scroll()
-            .track_scroll(&self.tab_scroll);
+            .track_scroll(&self.tab_scroll)
+            // a middle click on the empty part below the tabs opens a new tab when the setting is on (each tab stops propagation)
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                    if cx.global::<crate::settings::Settings>().middle_click_opens_tab {
+                        cx.stop_propagation();
+                        this.open_new_tab(window, cx);
+                    }
+                }),
+            );
         for i in 0..self.tabs.len() {
             if i == pinned_n && pinned_n > 0 && pinned_n < self.tabs.len() {
                 list = list.child(div().flex_shrink_0().h(px(1.)).mx_1().my_1().bg(p.divider));
@@ -8923,6 +8977,15 @@ impl Workspace {
             .child(Icon::new(L::Plus).size(icon::SM))
             .when(!collapsed, |d| d.child(t!("Yeni sekme")))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                    if cx.global::<crate::settings::Settings>().middle_click_opens_tab {
+                        cx.stop_propagation();
+                        this.open_new_tab(window, cx);
+                    }
+                }),
+            )
             .on_click(cx.listener(|this, _, window, cx| this.open_new_tab(window, cx)))
             // a right click lists every tab, to find one among many (discussion 1101), as the strip's "+" does
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
@@ -9148,7 +9211,10 @@ impl Workspace {
             )
             .on_mouse_down(
                 MouseButton::Middle,
-                cx.listener(move |this, _: &MouseDownEvent, window, cx| this.close_tab(i, window, cx)),
+                cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.close_tab(i, window, cx);
+                }),
             )
             .on_mouse_down(
                 MouseButton::Right,
@@ -10335,7 +10401,9 @@ impl Workspace {
                         // the new window's corner where the pointer is, a little up and left so the tab strip is under it
                         let mut b = window.bounds();
                         b.origin = point(px(at.0 as f32 / scale - 60.), px(at.1 as f32 / scale - 16.));
+                        let open = stays_open(&loc);
                         cx.defer(move |cx| {
+                            let _open = open;
                             crate::open_main_window_in_front_at(Some(loc), Some(WindowBounds::Windowed(b)), cx);
                         });
                     }
@@ -10364,7 +10432,9 @@ impl Workspace {
         let mut b = window.bounds();
         b.origin.x += px(48.);
         b.origin.y += px(48.);
+        let open = stays_open(&loc);
         cx.defer(move |cx| {
+            let _open = open;
             crate::open_main_window_in_front_at(Some(loc), Some(WindowBounds::Windowed(b)), cx);
         });
     }
@@ -10885,7 +10955,7 @@ impl Workspace {
                 button.w(command_width)
             }
         };
-        let drop = |id: &'static str, icon: L, label: Option<&'static str>, tip: &'static str, enabled: bool, look: crate::toolbar_layout::Look, cx: &mut Context<Self>, which: fn(&Self, &App) -> crate::ctx_menu::BarMenu| {
+        let drop = |id: &'static str, icon: L, label: Option<&'static str>, tip: &'static str, enabled: bool, look: crate::toolbar_layout::Look, cx: &mut Context<Self>, which: fn(&Self, &Context<Self>) -> crate::ctx_menu::BarMenu| {
             // (a word of its own, or the tooltip's: "Sırala ve gruplandır")
             let label: Option<SharedString> = look.word_shown(label.is_some()).then(|| label.map(SharedString::from).unwrap_or_else(|| crate::i18n::t(tip).into()));
             // (where the button stands, so its menu can open on its left edge: a click carries no bounds, issue 1876)
@@ -11138,7 +11208,12 @@ impl Workspace {
                 // (in the Explorer look only: in the other one they stand in the right group)
                 "sort" => on("sort").then(|| drop("cb-sort", L::ArrowUpDown, sort_label, "Sırala ve gruplandır", can_organize, look("sort"), cx, |_, _| crate::ctx_menu::BarMenu::Sort).into_any_element()),
                 "view" => on("view").then(|| {
-                    drop("cb-view", L::LayoutGrid, view_label, "Görünüm", true, look("view"), cx, move |this, _| crate::ctx_menu::BarMenu::View { dual: this.tabs[this.active].right.is_some(), shelf: this.shelf_open }).into_any_element()
+                    drop("cb-view", L::LayoutGrid, view_label, "Görünüm", true, look("view"), cx, move |this, cx| crate::ctx_menu::BarMenu::View {
+                        workspace: cx.entity().downgrade(),
+                        dual: this.is_dual_pane(),
+                        can_split: this.can_toggle_dual_pane(cx),
+                        shelf: this.is_shelf_open(),
+                    }).into_any_element()
                 }),
                 _ => None,
             };
@@ -11387,7 +11462,12 @@ impl Workspace {
                         }),
                         "sort" => (!windows_theme && on("sort")).then(|| drop("cb-sort", L::ArrowUpDown, None, "Sırala ve gruplandır", can_organize, look("sort"), cx, |_, _| crate::ctx_menu::BarMenu::Sort).into_any_element()),
                         "view" => (!windows_theme && on("view")).then(|| {
-                            drop("cb-view", L::LayoutGrid, None, "Görünüm", true, look("view"), cx, move |this, _| crate::ctx_menu::BarMenu::View { dual: this.tabs[this.active].right.is_some(), shelf: this.shelf_open }).into_any_element()
+                            drop("cb-view", L::LayoutGrid, None, "Görünüm", true, look("view"), cx, move |this, cx| crate::ctx_menu::BarMenu::View {
+                                workspace: cx.entity().downgrade(),
+                                dual: this.is_dual_pane(),
+                                can_split: this.can_toggle_dual_pane(cx),
+                                shelf: this.is_shelf_open(),
+                            }).into_any_element()
                         }),
                         // (the line before it stays with it, wherever it stands)
                         "preview" => on("preview").then(|| {
@@ -15145,28 +15225,57 @@ fn tab_path_shown(path: &str, max_w: f32, measure: &dyn Fn(&str) -> f32) -> Stri
 /// two "Programs" tabs, one under ProgramData and one under the user's AppData): the nearest level whose name differs, up to five
 /// levels; `None` for a tab whose folder name no other tab has, and for places that are no folder.
 pub(crate) fn tab_hints(paths: &[Option<PathBuf>]) -> Vec<Option<String>> {
+    use std::collections::HashMap;
+    let mut hints = vec![None; paths.len()];
+    if paths.len() < 2 {
+        return hints;
+    }
     let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase());
     let level = |p: &Path, up: usize| -> Option<String> { p.ancestors().nth(up).and_then(|a| a.file_name().or_else(|| a.to_str().map(std::ffi::OsStr::new))).map(|n| n.to_string_lossy().trim_end_matches('\\').to_string()) };
-    paths
-        .iter()
-        .map(|me| {
-            let me = me.as_deref()?;
-            let mine = name(me)?;
-            let others: Vec<&Path> = paths
-                .iter()
-                .flatten()
-                .map(PathBuf::as_path)
-                .filter(|o| name(o).as_deref() == Some(mine.as_str()) && !o.as_os_str().eq_ignore_ascii_case(me.as_os_str()))
-                .collect();
-            if others.is_empty() {
-                return None;
+    // Group same-named folders once instead of folding every other name for every tab on every render.
+    let mut groups: HashMap<String, Vec<(usize, &Path)>> = HashMap::new();
+    for (i, path) in paths.iter().enumerate() {
+        if let Some(path) = path.as_deref() {
+            if let Some(key) = name(path) {
+                groups.entry(key).or_default().push((i, path));
             }
-            (1..=5).find_map(|up| {
-                let here = level(me, up)?;
-                others.iter().all(|o| level(o, up).is_none_or(|t| !t.eq_ignore_ascii_case(&here))).then_some(here)
-            })
-        })
-        .collect()
+        }
+    }
+    for group in groups.into_values().filter(|g| g.len() > 1) {
+        // Repeated tabs of the same path do not need to distinguish one another.
+        // The original path comparison ignores ASCII case only; the encoded byte key does too.
+        let mut distinct: HashMap<Vec<u8>, Vec<(usize, &Path)>> = HashMap::new();
+        for (i, path) in group {
+            distinct.entry(path.as_os_str().as_encoded_bytes().to_ascii_lowercase()).or_default().push((i, path));
+        }
+        if distinct.len() < 2 {
+            continue;
+        }
+        let mut unresolved = distinct.len();
+        for up in 1..=5 {
+            let mut counts: HashMap<String, usize> = HashMap::new();
+            let levels: Vec<_> = distinct.values().map(|tabs| {
+                let key = level(tabs[0].1, up).map(|s| s.to_ascii_lowercase());
+                if let Some(key) = &key {
+                    *counts.entry(key.clone()).or_default() += 1;
+                }
+                (tabs, key)
+            }).collect();
+            for (tabs, key) in levels {
+                if hints[tabs[0].0].is_none() && key.as_ref().is_some_and(|key| counts.get(key) == Some(&1)) {
+                    // Keep each tab's own spelling, even if another tab of the same path has different case.
+                    for &(i, path) in tabs {
+                        hints[i] = level(path, up);
+                    }
+                    unresolved -= 1;
+                }
+            }
+            if unresolved == 0 {
+                break;
+            }
+        }
+    }
+    hints
 }
 
 /// What a screen reader says for an icon-only button: its tooltip without the key ("Geri  (Alt+←)" is "Geri"), the same words a
@@ -18348,6 +18457,26 @@ mod tests {
         assert_eq!(tab_terminal_dir(&Location::Path(dir.clone())), Some(dir));
         assert!(tab_terminal_dir(&Location::Path(PathBuf::from(r"C:\Downloads\photos.zip\2024"))).is_none());
         assert!(tab_terminal_dir(&Location::Path(PathBuf::from("ftp://example.com/pub"))).is_none());
+    }
+
+    #[test]
+    fn tab_hints_keep_duplicate_paths_and_original_parent_spelling() {
+        let p = |s: &str| Some(PathBuf::from(s));
+        let hints = tab_hints(&[
+            p("C:/A/Shared/Reports"),
+            p("c:/a/shared/reports"),
+            p("D:/B/Shared/REPORTS"),
+            p("D:/B/Other/Reports"),
+            p("C:/Unique"),
+            None,
+        ]);
+        assert_eq!(hints[0].as_deref(), Some("A"));
+        assert_eq!(hints[1].as_deref(), Some("a"));
+        assert_eq!(hints[2], None, "each ancestor is shared by another different path");
+        assert_eq!(hints[3].as_deref(), Some("Other"));
+        assert_eq!(hints[4], None);
+        assert_eq!(hints[5], None);
+        assert_eq!(tab_hints(&[p("C:/A/Reports"), p("c:/a/reports")]), vec![None, None]);
     }
 
     #[test]
