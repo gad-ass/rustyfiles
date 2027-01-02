@@ -58,6 +58,17 @@ pub fn launch_as_admin(app: &App) -> anyhow::Result<()> {
     crate::sta::call_launch(START_LIMIT, move || own_link(&app.id).map_or_else(|| run_as_admin(&app), |link| run_file_as_admin(&link))).unwrap_or_else(|| anyhow::bail!("the shell did not answer in {START_LIMIT:?}"))
 }
 
+/// Whether "Run as administrator" can work for a packaged app, by its AppUserModelID (issue 8108: Calculator had the row, and Windows
+/// answered with an error). Reads the package's manifest once: not for the interface thread.
+pub fn can_run_as_admin(aumid: &str) -> bool {
+    super::iconload::elevates(aumid)
+}
+
+/// The same as far as it is known now.
+pub fn can_run_as_admin_known(aumid: &str) -> Option<bool> {
+    super::iconload::elevates_known(aumid)
+}
+
 /// Starts a packaged app with administrator rights through its place in "All apps", the way the Start panel starts one
 /// (`launch_as_admin`): the Dock menu asks for a packaged app by its AppUserModelID alone (issue 8108).
 pub fn launch_packaged_as_admin(aumid: &str) -> anyhow::Result<()> {

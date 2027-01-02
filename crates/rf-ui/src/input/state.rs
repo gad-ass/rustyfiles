@@ -1,6 +1,6 @@
 use super::*;
-use crate::{Theme, tokens::input};
-use gpui::{Bounds, ClipboardItem, Context, EntityInputHandler, Point, UTF16Selection, Window};
+use crate::{Theme, tokens::{BORDER, input}};
+use gpui::{Bounds, ClipboardItem, Context, EntityInputHandler, Point, UTF16Selection, Window, point, size};
 use std::borrow::Cow;
 use std::time::Duration;
 use unicode_segmentation::UnicodeSegmentation as _;
@@ -61,12 +61,17 @@ fn bytes(text: &str, range: Range<usize>) -> Range<usize> {
 /// How long composed text stands still before a search box hears of it.
 const SETTLE: Duration = Duration::from_millis(250);
 
-/// Whether a search box should hear of this composed text: it ends with a whole Korean syllable, or it is gone after one was told. The
+/// Whether a search box should hear of this composed text: it ends with a whole Korean syllable, or it changed after one was told. The
 /// letters of Pinyin and kana on the way to a word are no text to search for, and neither is a single Korean letter.
 fn tells(marked: &str, told: bool) -> bool {
-    match marked.chars().next_back() {
-        Some(c) => ('\u{AC00}'..='\u{D7A3}').contains(&c),
-        None => told,
+    told || marked.chars().next_back().is_some_and(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c))
+}
+
+/// `text` without the single Korean letter that `marked` ends with, if it does. Backspace leaves one of a syllable: 티 becomes ㅌ.
+fn without_letter(text: &SharedString, marked: &Range<usize>) -> SharedString {
+    match text[marked.clone()].char_indices().next_back() {
+        Some((at, '\u{3131}'..='\u{318E}')) => format!("{}{}", &text[..marked.start + at], &text[marked.end..]).into(),
+        _ => text.clone(),
     }
 }
 
@@ -106,16 +111,65 @@ impl Value {
     }
 }
 
+/// Where an edit without an explicit platform range lands: the active preedit, or the selection.
+fn target_range(value: &Value, composition: Option<&Composition>, range: Option<Range<usize>>) -> Range<usize> {
+    range.map(|r| bytes(&value.text, r))
+        .or_else(|| composition.map(|c| c.marked.clone()))
+        .unwrap_or_else(|| value.range())
+}
+
+/// Applies an IME preedit update. Returns the pre-composition value when an empty preedit
+/// ends the composition, or `None` while marked text stays active.
+fn apply_preedit(
+    value: &mut Value,
+    composition: &mut Option<Composition>,
+    range: Option<Range<usize>>,
+    text: &str,
+    selection: Option<Range<usize>>,
+) -> Option<Value> {
+    let target = target_range(value, composition.as_ref(), range);
+    let before = composition.take().map_or_else(|| value.clone(), |c| c.before);
+    let marked = value.preedit(target, text, selection);
+    if marked.is_empty() {
+        Some(before)
+    } else {
+        *composition = Some(Composition { before, marked });
+        None
+    }
+}
+
+/// Caret bounds from the element's painted rect when shaped layout has been cleared
+/// and an input method asks for the caret before the next paint.
+fn fallback_bounds(element_bounds: Bounds<Pixels>, line_height: Pixels, multiline: bool, rtl: bool) -> Option<Bounds<Pixels>> {
+    let (w, h) = (f32::from(element_bounds.size.width), f32::from(element_bounds.size.height));
+    if !(w > 0. && h > 0. && w.is_finite() && h.is_finite()) {
+        return None;
+    }
+    let height = if multiline && line_height > Pixels::ZERO {
+        element_bounds.size.height.min(line_height)
+    } else {
+        element_bounds.size.height
+    };
+    let x = if rtl {
+        (element_bounds.right() - BORDER).max(element_bounds.left())
+    } else {
+        element_bounds.left()
+    };
+    Some(Bounds::new(point(x, element_bounds.top()), size(BORDER, height)))
+}
+
 impl InputState {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle().tab_stop(true);
         let enter = cx.on_focus(&focus, window, |s, _, cx| {
+            s.ime_target = None;
             s.reset_blink(cx);
             cx.emit(InputEvent::Focus);
             cx.notify();
         });
         let leave = cx.on_blur(&focus, window, |s, window, cx| {
             s.unmark_text(window, cx);
+            s.ime_target = None;
             s.dragging = false;
             s.thumb_grab = None;
             s.typing = None;
@@ -125,6 +179,7 @@ impl InputState {
         });
         let activation = cx.observe_window_activation(window, |s, window, cx| {
             if s.focus.is_focused(window) {
+                s.ime_target = None;
                 if window.is_window_active() { s.reset_blink(cx); } else { s.blink = None; }
                 cx.notify();
             }
@@ -132,7 +187,7 @@ impl InputState {
         Self {
             focus, _listeners: [enter, leave, activation], value: Value::default(), placeholder: SharedString::default(),
             rows: None, masked: false, menu_enabled: true, composition: None, settling: None, told: false,
-            undo: Vec::new(), redo: Vec::new(), replaced: None, typing: None, layout: None, visual_path: Default::default(), scroll: Point::default(),
+            undo: Vec::new(), redo: Vec::new(), replaced: None, typing: None, layout: None, ime_target: None, visual_path: Default::default(), scroll: Point::default(),
             reveal: false, goal_x: None, dragging: false, thumb_grab: None, blink: None, caret_visible: true,
         }
     }
@@ -193,6 +248,14 @@ impl InputState {
     }
 
     pub fn value(&self) -> SharedString { self.value.text.clone() }
+    /// The text a search box searches for after `Change` or `Composing`. It is `value`, except when Backspace took a composed syllable
+    /// apart that was searched for already: 러스티 is then 러스ㅌ, which finds nothing, so the search goes back to 러스 (issue 7824).
+    pub fn search_text(&self) -> SharedString {
+        match &self.composition {
+            Some(c) if self.told => without_letter(&self.value.text, &c.marked),
+            _ => self.value(),
+        }
+    }
     pub fn selected_range(&self) -> Range<usize> { self.value.range() }
     pub fn cursor(&self) -> usize { self.value.head }
     /// The text the edit behind the last `Change` took out: the selection that was typed over, for one. A subscriber cannot tell it from
@@ -320,9 +383,7 @@ impl InputState {
     }
 
     fn target(&self, range: Option<Range<usize>>) -> Range<usize> {
-        range.map(|r| bytes(&self.value.text, r))
-            .or_else(|| self.composition.as_ref().map(|c| c.marked.clone()))
-            .unwrap_or_else(|| self.selected_range())
+        target_range(&self.value, self.composition.as_ref(), range)
     }
 
     fn units(&self, r: Range<usize>) -> Range<usize> {
@@ -382,17 +443,27 @@ impl EntityInputHandler for InputState {
     }
 
     fn replace_and_mark_text_in_range(&mut self, range: Option<Range<usize>>, text: &str, selection: Option<Range<usize>>, window: &mut Window, cx: &mut Context<Self>) {
-        let target = self.target(range);
-        let before = self.composition.take().map_or_else(|| self.value.clone(), |c| c.before);
-        let marked = self.value.preedit(target, &plain(text, self.rows, false), selection);
-        self.composition = Some(Composition { before, marked });
-        self.tell_composing(cx);
-        self.changed(window, cx);
+        let text = plain(text, self.rows, false);
+        if let Some(before) = apply_preedit(&mut self.value, &mut self.composition, range, &text, selection) {
+            // An empty preedit (for example after backspacing all Pinyin letters) ends
+            // the composition instead of leaving an invisible mark behind.
+            if before.text != self.value.text {
+                self.replaced = Some(before.text[before.range()].to_owned().into());
+            }
+            self.commit(before, false, window, cx);
+        } else {
+            self.tell_composing(cx);
+            self.changed(window, cx);
+        }
     }
 
-    fn bounds_for_range(&mut self, range: Range<usize>, _: Bounds<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<Bounds<Pixels>> {
-        let r = bytes(&self.value.text, range);
-        Some(self.layout.as_ref()?.bounds(r))
+    fn bounds_for_range(&mut self, range: Range<usize>, element_bounds: Bounds<Pixels>, window: &mut Window, _: &mut Context<Self>) -> Option<Bounds<Pixels>> {
+        if let Some(layout) = &self.layout {
+            return Some(layout.bounds(bytes(&self.value.text, range)));
+        }
+        // Clear the cached target so the next paint replaces these approximate bounds with exact layout bounds.
+        self.ime_target = None;
+        fallback_bounds(element_bounds, input::LINE.to_pixels(window.rem_size()), self.rows.is_some(), window.is_layout_rtl())
     }
 
     fn selection_bounds_for_range(&mut self, range: Range<usize>, _: Bounds<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Vec<Bounds<Pixels>> {
@@ -465,11 +536,26 @@ mod tests {
         assert!(tells("티", false));
         assert!(tells("러스티", false), "Some input methods compose a whole word");
         assert!(!tells("ㅌ", false), "A single letter is no syllable yet");
-        assert!(!tells("ㅌ", true));
         assert!(!tells("zhang", false), "Pinyin before the characters are chosen");
         assert!(!tells("ち", false), "Kana before the word is chosen");
         assert!(tells("", true), "The syllable a search box has was deleted");
         assert!(!tells("", false));
+    }
+
+    #[test]
+    fn deleting_part_of_a_searched_korean_syllable_searches_for_the_text_before_it() {
+        let mut v = Value { text: "러스.txt".into(), anchor: 6, head: 6, extra: None };
+        let mut composition = None;
+        assert!(apply_preedit(&mut v, &mut composition, None, "티", None).is_none());
+        let marked = composition.as_ref().unwrap().marked.clone();
+        assert_eq!(without_letter(&v.text, &marked).as_str(), "러스티.txt", "A whole syllable is searched for");
+
+        assert!(apply_preedit(&mut v, &mut composition, None, "ㅌ", None).is_none());
+        let marked = composition.as_ref().unwrap().marked.clone();
+        assert_eq!(v.text.as_str(), "러스ㅌ.txt", "The box still shows the letter");
+        assert!(tells(&v.text[marked.clone()], true), "The search box hears that the syllable is gone");
+        assert_eq!(without_letter(&v.text, &marked).as_str(), "러스.txt", "The search leaves the letter out");
+        assert_eq!(without_letter(&"러스ㅌ".into(), &(0..9)).as_str(), "러스", "Some input methods compose a whole word");
     }
 
     #[test]
@@ -482,5 +568,84 @@ mod tests {
         assert_eq!(v.text.as_str(), "a文b");
         assert_eq!(v.range(), 4..4);
         assert_eq!(original.range(), 1..5);
+    }
+
+    #[test]
+    fn clearing_preedit_ends_composition_and_inserts_at_the_moved_caret() {
+        let mut v = Value { text: "hello.txt".into(), anchor: 5, head: 5, extra: None };
+        let mut composition = None;
+        assert!(apply_preedit(&mut v, &mut composition, None, "a", None).is_none());
+        assert_eq!(v.text.as_str(), "helloa.txt");
+        assert!(composition.is_some());
+
+        let before = apply_preedit(&mut v, &mut composition, None, "", None)
+            .expect("An empty preedit ends the composition");
+        assert_eq!(before.text.as_str(), "hello.txt");
+        assert_eq!(v.text.as_str(), "hello.txt");
+        assert!(composition.is_none());
+
+        v.select(0..0, false);
+        let target = target_range(&v, composition.as_ref(), None);
+        assert_eq!(target, 0..0);
+        v.replace(target, "X");
+        assert_eq!(v.text.as_str(), "Xhello.txt");
+    }
+
+    #[test]
+    fn clearing_preedit_over_a_selection_returns_the_original_text_for_undo() {
+        let mut v = Value { text: "hello.txt".into(), anchor: 0, head: 5, extra: None };
+        let mut composition = None;
+        assert!(apply_preedit(&mut v, &mut composition, None, "a", None).is_none());
+        assert_eq!(v.text.as_str(), "a.txt");
+
+        let before = apply_preedit(&mut v, &mut composition, None, "", None)
+            .expect("An empty preedit ends the composition");
+        assert!(composition.is_none());
+        assert_eq!(v.text.as_str(), ".txt");
+        assert_eq!(before.text.as_str(), "hello.txt");
+        assert_eq!(before.range(), 0..5);
+    }
+
+    #[test]
+    fn filtered_empty_preedit_also_ends_composition() {
+        let mut v = Value { text: "hello".into(), anchor: 5, head: 5, extra: None };
+        let mut composition = None;
+        assert!(apply_preedit(&mut v, &mut composition, None, "ni", None).is_none());
+        let filtered = plain("\r\n", None, false);
+        assert!(apply_preedit(&mut v, &mut composition, None, &filtered, None).is_some());
+        assert!(composition.is_none());
+        assert_eq!(v.text.as_str(), "hello");
+    }
+
+    #[test]
+    fn ime_bounds_fall_back_to_element_bounds_before_layout_is_ready() {
+        use gpui::px;
+        let single = Bounds::new(point(px(120.), px(40.)), size(px(200.), px(20.)));
+        assert_eq!(
+            fallback_bounds(single, px(20.), false, false),
+            Some(Bounds::new(point(px(120.), px(40.)), size(BORDER, px(20.)))),
+            "Single-line LTR fallback starts at the element's left edge",
+        );
+        assert_eq!(
+            fallback_bounds(single, px(20.), false, true),
+            Some(Bounds::new(point(px(319.), px(40.)), size(BORDER, px(20.)))),
+            "Single-line RTL fallback starts inside the element's right edge",
+        );
+        let multi = Bounds::new(point(px(50.), px(80.)), size(px(240.), px(160.)));
+        assert_eq!(
+            fallback_bounds(multi, px(20.), true, false),
+            Some(Bounds::new(point(px(50.), px(80.)), size(BORDER, px(20.)))),
+            "Multiline fallback stays on the first line instead of the box's middle",
+        );
+        assert_eq!(
+            fallback_bounds(Bounds::default(), px(20.), false, false),
+            None,
+            "An empty element box does not report (0, 0) to the input method",
+        );
+        assert_eq!(
+            fallback_bounds(Bounds::new(point(px(10.), px(20.)), size(px(f32::NAN), px(20.))), px(20.), false, false),
+            None,
+            "A non-finite element size does not report bogus coordinates",
+        );
     }
 }
