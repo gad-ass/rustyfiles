@@ -333,11 +333,24 @@ pub fn break_long_lines(text: String, max: usize) -> String {
         if i > 0 {
             out.push('\n');
         }
-        for (n, c) in line.chars().enumerate() {
-            if n > 0 && n % max == 0 {
-                out.push('\n');
+        // Most lines need no wrapping even when another line in the text does. ASCII
+        // lines can also be split by byte offsets without decoding each character.
+        if line.len() <= max {
+            out.push_str(line);
+        } else if line.is_ascii() {
+            for start in (0..line.len()).step_by(max) {
+                if start > 0 {
+                    out.push('\n');
+                }
+                out.push_str(&line[start..start.saturating_add(max).min(line.len())]);
             }
-            out.push(c);
+        } else {
+            for (n, c) in line.chars().enumerate() {
+                if n > 0 && n % max == 0 {
+                    out.push('\n');
+                }
+                out.push(c);
+            }
         }
     }
     out
@@ -558,6 +571,28 @@ mod tests {
         assert_eq!(f.line_count(), 1);
         drop(f);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn wrapping_ascii_and_short_lines_preserves_the_character_reference() {
+        for text in ["short\n0123456789\r\n終わり\n", "\nabcdef\n\n", "a\r\nbbbbbbbbbbb\r\n", "é🙂é🙂\nshort\nabcdefghijklmnop", ""] {
+            for max in 1..=12 {
+                let expected = if text.lines().all(|line| line.len() <= max) {
+                    text.to_string()
+                } else {
+                    let mut out = String::new();
+                    for (i, line) in text.lines().enumerate() {
+                        if i > 0 { out.push('\n'); }
+                        for (n, c) in line.chars().enumerate() {
+                            if n > 0 && n % max == 0 { out.push('\n'); }
+                            out.push(c);
+                        }
+                    }
+                    out
+                };
+                assert_eq!(break_long_lines(text.to_string(), max), expected, "{text:?} max {max}");
+            }
+        }
     }
 
     #[test]

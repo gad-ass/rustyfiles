@@ -293,7 +293,7 @@ pub fn sort_order(entries: &[Entry], values: &[PropValue], spec: &SortSpec) -> V
     let mut idx: Vec<u32> = (0..entries.len() as u32).collect();
     // (a property is never the name: see `set_folders_first_by_name_only`)
     let mixed = crate::sort::folders_first_by_name_only();
-    idx.sort_unstable_by(|&x, &y| {
+    let cmp = |&x: &u32, &y: &u32| {
         let (a, b) = (&entries[x as usize], &entries[y as usize]);
         if spec.dirs_first && !mixed && a.is_dir() != b.is_dir() {
             return if a.is_dir() { Ordering::Less } else { Ordering::Greater };
@@ -302,11 +302,23 @@ pub fn sort_order(entries: &[Entry], values: &[PropValue], spec: &SortSpec) -> V
             return if a.is_dir() { Ordering::Greater } else { Ordering::Less };
         }
         let (va, vb) = (values.get(x as usize).unwrap_or(&empty), values.get(y as usize).unwrap_or(&empty));
-        compare_values(va, vb, spec.dir).then_with(|| {
-            let o = natural_cmp(a.shown(), b.shown());
-            if spec.dir == SortDir::Desc { o.reverse() } else { o }
-        })
-    });
+        compare_values(va, vb, spec.dir)
+            .then_with(|| {
+                let o = natural_cmp(a.shown(), b.shown());
+                if spec.dir == SortDir::Desc { o.reverse() } else { o }
+            })
+            // entries the values and names cannot tell apart stay in listing order, on one
+            // core and on several alike, as the main sort already keeps them
+            .then_with(|| x.cmp(&y))
+    };
+    // A big folder's property sort is spread over the cores like sorting by name is
+    // (the same 10,000-entry threshold sort.rs measured); below it the path is unchanged.
+    if idx.len() >= 10_000 && rayon::current_num_threads() > 1 {
+        use rayon::slice::ParallelSliceMut as _;
+        idx.par_sort_unstable_by(cmp);
+    } else {
+        idx.sort_unstable_by(cmp);
+    }
     idx
 }
 
@@ -323,14 +335,27 @@ pub fn group_keys(cells: &[PropCell], kind: PropKind, month_name: &dyn Fn(u32) -
     let none = (u32::MAX, UNSPECIFIED.to_string());
     if kind == PropKind::DateTime {
         use chrono::{Datelike, TimeZone};
+        // Thousands of files share a month, and its label was formatted again for each of
+        // them: the labels are kept by year and month, the last one first, since files
+        // often arrive sorted by date.
+        let mut labels: std::collections::HashMap<(u32, u32), (u32, String)> = std::collections::HashMap::new();
+        let mut last: Option<((u32, u32), (u32, String))> = None;
         return cells
             .iter()
             .map(|c| match &c.value {
                 // Only 0 is "no time": a negative one is a real date before 1970 (issue 2615).
                 PropValue::Int(ms) if *ms != 0 => match chrono::Local.timestamp_millis_opt(*ms).single() {
                     Some(t) => {
-                        let (y, m) = (t.year().clamp(0, 9999) as u32, t.month());
-                        ((10_000 - y) * 12 + (12 - m), format!("{} {y}", month_name(m)))
+                        let key = (t.year().clamp(0, 9999) as u32, t.month());
+                        if let Some((k, v)) = &last {
+                            if *k == key {
+                                return v.clone();
+                            }
+                        }
+                        let (y, m) = key;
+                        let label = labels.entry(key).or_insert_with(|| ((10_000 - y) * 12 + (12 - m), format!("{} {y}", month_name(m)))).clone();
+                        last = Some((key, label.clone()));
+                        label
                     }
                     None => none.clone(),
                 },
